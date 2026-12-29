@@ -5877,9 +5877,20 @@ export default function App() {
           if (fatal) {
             liveClientRef.current?.disconnect();
             liveClientRef.current = null;
-            setVoiceSessionState("ERROR");
-            setVoicePhase("idle");
-            setCallStatus("Voice error — check microphone or API key");
+            if (inVoiceCallRef.current && !voiceMutedRef.current) {
+              setCallStatus("Live unavailable — Browser Mic Listening...");
+              setVoiceSessionState("LISTENING");
+              setVoicePhase("listening");
+              window.setTimeout(() => {
+                if (inVoiceCallRef.current && !voiceMutedRef.current) {
+                  startVoiceRecognitionRef.current();
+                }
+              }, 120);
+            } else {
+              setVoiceSessionState("ERROR");
+              setVoicePhase("idle");
+              setCallStatus("Voice error — check microphone or API key");
+            }
           }
         },
         onClose: (reason) => {

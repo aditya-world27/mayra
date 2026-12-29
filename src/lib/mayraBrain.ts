@@ -74,8 +74,8 @@ export const DEFAULT_BRAIN_RULES: MayraBrainRule[] = [
 export const DEFAULT_MAYRA_BRAIN_CONFIG: MayraBrainConfig = {
   voiceAutoCutEnabled: false,
   voiceAutoCutMinutes: 0,
-  humanVoiceOnly: true,
-  noiseSensitivity: "strict",
+  humanVoiceOnly: false,
+  noiseSensitivity: "sensitive",
   ignoreEchoWhileSpeaking: true,
   minSpeechWords: 1,
   contextPriorityMode: "conversation_first",

@@ -22,28 +22,28 @@ interface SensitivityThresholds {
 
 const THRESHOLD_PRESETS: Record<NoiseSensitivity, SensitivityThresholds> = {
   strict: {
-    minRms: 0.022,
-    minSnr: 3.1,
-    minVocalRatio: 0.42,
-    maxZcr: 0.24,
-    attackFrames: 2,
-    hangoverMs: 750,
-  },
-  balanced: {
-    minRms: 0.015,
-    minSnr: 2.4,
-    minVocalRatio: 0.34,
-    maxZcr: 0.29,
-    attackFrames: 2,
-    hangoverMs: 850,
-  },
-  sensitive: {
-    minRms: 0.009,
-    minSnr: 1.8,
-    minVocalRatio: 0.26,
+    minRms: 0.011,
+    minSnr: 2.0,
+    minVocalRatio: 0.25,
     maxZcr: 0.36,
     attackFrames: 1,
     hangoverMs: 950,
+  },
+  balanced: {
+    minRms: 0.007,
+    minSnr: 1.5,
+    minVocalRatio: 0.18,
+    maxZcr: 0.42,
+    attackFrames: 1,
+    hangoverMs: 1050,
+  },
+  sensitive: {
+    minRms: 0.004,
+    minSnr: 1.2,
+    minVocalRatio: 0.12,
+    maxZcr: 0.48,
+    attackFrames: 1,
+    hangoverMs: 1200,
   },
 };
 
@@ -62,7 +62,7 @@ export class HumanVoiceActivityDetector {
   private lpLowPrev = 0; // ~250 Hz low-pass (tracks rumble/hum)
   private lpMidPrev = 0; // ~3400 Hz low-pass (human speech upper bound)
 
-  constructor(sensitivity: NoiseSensitivity = "strict") {
+  constructor(sensitivity: NoiseSensitivity = "sensitive") {
     this.sensitivity = sensitivity;
   }
 
@@ -93,7 +93,7 @@ export class HumanVoiceActivityDetector {
       };
     }
 
-    const cfg = THRESHOLD_PRESETS[this.sensitivity] || THRESHOLD_PRESETS.strict;
+    const cfg = THRESHOLD_PRESETS[this.sensitivity] || THRESHOLD_PRESETS.sensitive;
 
     // 1-pole smoothing coefficients
     const dt = 1 / Math.max(8000, sampleRate);

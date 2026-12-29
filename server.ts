@@ -16,6 +16,7 @@ import {
   type LiveServerMessage,
   Modality,
   type Part,
+  ThinkingLevel,
   Type,
 } from "@google/genai";
 import {
@@ -716,6 +717,9 @@ async function callGeminiWithTools(params: {
       ? `${params.systemInstruction}\n${planDirective}`
       : params.systemInstruction,
   };
+  if (/^gemini-(3|4).*(flash|lite)/i.test(params.model) && !params.executionPlan?.isComplex) {
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
   if (tools.length > 0) {
     config.tools = tools;
     if (useMapsGrounding) {
@@ -4571,7 +4575,7 @@ echo "============================================================"
             },
             store: false,
           }),
-          useHorrorVoice ? 10000 : 7500,
+          useHorrorVoice ? 7000 : 3800,
           "primary-tts"
         );
         if (interaction.output_audio?.data) {
@@ -4606,7 +4610,7 @@ echo "============================================================"
                   },
                 },
               }),
-              useHorrorVoice ? 6500 : 5500,
+              useHorrorVoice ? 4500 : 2500,
               "fallback-tts"
             );
             const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
@@ -5125,6 +5129,7 @@ export class ErrorOverlay extends HTMLElement {}
           model: "gemini-4-live",
           config: {
             responseModalities: [Modality.AUDIO],
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
@@ -5314,7 +5319,7 @@ export class ErrorOverlay extends HTMLElement {}
       if (!liveSession && !sessionClosed) {
         void startLiveWithTools();
       }
-    }, 350);
+    }, 150);
 
     // Keepalive ping/pong prevents idle proxy/firewall drops during long voice conversations
     let wsAlive = true;

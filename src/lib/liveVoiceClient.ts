@@ -78,6 +78,23 @@ export interface LiveVoiceConnectOptions {
   hauntedMode?: boolean;
 }
 
+function resampleFloat32(samples: Float32Array, fromRate: number, toRate: number): Float32Array {
+  if (!Number.isFinite(fromRate) || fromRate <= 0 || Math.abs(fromRate - toRate) < 100) {
+    return samples;
+  }
+  const ratio = fromRate / toRate;
+  const outLength = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = i * ratio;
+    const idx0 = Math.floor(srcIdx);
+    const idx1 = Math.min(samples.length - 1, idx0 + 1);
+    const frac = srcIdx - idx0;
+    out[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
+  }
+  return out;
+}
+
 function float32ToBase64Pcm16(samples: Float32Array): string {
   const buf = new ArrayBuffer(samples.length * 2);
   const view = new DataView(buf);
@@ -151,8 +168,9 @@ export class LiveVoiceClient {
   private lastDiagEmitMs = 0;
   private micDeviceLabel = "Default Microphone";
   private activeDeviceId = "";
-  private vad = new HumanVoiceActivityDetector("strict");
-  private humanVoiceOnly = true;
+  private vad = new HumanVoiceActivityDetector("sensitive");
+  private humanVoiceOnly = false;
+  private bargeInFrames = 0;
   private callbacks: LiveVoiceCallbacks;
 
   constructor(callbacks: LiveVoiceCallbacks) {
@@ -240,9 +258,11 @@ export class LiveVoiceClient {
     this.cleanupAudioOnly();
 
     const brainCfg = loadMayraBrainConfig();
-    this.humanVoiceOnly = brainCfg.humanVoiceOnly;
-    this.vad.setSensitivity(brainCfg.noiseSensitivity);
+    this.humanVoiceOnly = Boolean(brainCfg.humanVoiceOnly);
+    // Keep Gemini Live's native VAD in control unless user specifically picks a gentler filter
+    this.vad.setSensitivity(brainCfg.noiseSensitivity === "strict" ? "balanced" : brainCfg.noiseSensitivity);
     this.vad.reset();
+    this.bargeInFrames = 0;
 
     if (typeof options.outputVolume === "number") {
       this.outputVolume = Math.max(0, Math.min(1, options.outputVolume));
@@ -287,7 +307,7 @@ export class LiveVoiceClient {
         noiseSuppression: true,
         autoGainControl: true,
         channelCount: 1,
-        ...(options.micDeviceId ? { deviceId: { exact: options.micDeviceId } } : {}),
+        ...(options.micDeviceId ? { deviceId: { ideal: options.micDeviceId } } : {}),
       };
       this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       const activeTrack = this.mediaStream.getAudioTracks()[0];
@@ -561,39 +581,61 @@ export class LiveVoiceClient {
 
   private startMicStreaming(): void {
     if (!this.inputCtx || !this.mediaStream) return;
+    if (this.inputCtx.state === "suspended") {
+      void this.inputCtx.resume().catch(() => {});
+    }
     this.sourceNode = this.inputCtx.createMediaStreamSource(this.mediaStream);
-    this.processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
+    // 1024 samples (~64ms at 16kHz, ~21ms at 48kHz) keeps pickup snappy and turn latency low
+    this.processor = this.inputCtx.createScriptProcessor(1024, 1, 1);
     this.silentGain = this.inputCtx.createGain();
     this.silentGain.gain.value = 0;
 
     this.processor.onaudioprocess = (ev) => {
       if (this.closed || this.manualDisconnect || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-      const samples = ev.inputBuffer.getChannelData(0);
+      const rawSamples = ev.inputBuffer.getChannelData(0);
+      const actualRate = this.inputCtx?.sampleRate || ev.inputBuffer.sampleRate || 16000;
+      const samples = actualRate !== 16000 ? resampleFloat32(rawSamples, actualRate, 16000) : rawSamples;
       const isAssistantSpeaking = this.activeSources.size > 0;
 
-      // Hard Pause Mic While Speaking (honoring user preference: eliminate echo & self-triggers)
-      if (isAssistantSpeaking) {
-        this.emitDiagnostics(0, 0);
-        return;
-      }
-
       let peak = 0;
+      let sumSq = 0;
       for (let i = 0; i < samples.length; i++) {
-        const abs = Math.abs(samples[i]);
+        const s = samples[i];
+        sumSq += s * s;
+        const abs = Math.abs(s);
         if (abs > peak) peak = abs;
       }
+      const rawRms = samples.length > 0 ? Math.sqrt(sumSq / samples.length) : 0;
 
-      const vadRes = this.vad.process(samples, this.inputCtx?.sampleRate || 16000);
-      this.emitDiagnostics(this.micEnabled ? vadRes.rms : 0, this.micEnabled ? peak : 0);
+      // Support natural barge-in while MAYRA speaks (echoCancellation protects against speaker feedback)
+      if (isAssistantSpeaking) {
+        this.emitDiagnostics(this.micEnabled ? rawRms : 0, this.micEnabled ? peak : 0);
+        if (this.micEnabled && rawRms > 0.035) {
+          this.bargeInFrames += 1;
+          if (this.bargeInFrames >= 3) {
+            this.bargeInFrames = 0;
+            this.interruptPlayback();
+            this.callbacks.onBargeIn?.();
+            const base64 = float32ToBase64Pcm16(samples);
+            this.ws.send(JSON.stringify({ type: "audio", audio: base64 }));
+          }
+        } else {
+          this.bargeInFrames = 0;
+        }
+        return;
+      }
+      this.bargeInFrames = 0;
 
-      const uiLevel =
-        this.micEnabled && (!this.humanVoiceOnly || vadRes.gateOpen)
-          ? Math.min(1, vadRes.rms * 6)
-          : 0;
+      const vadRes = this.vad.process(samples, 16000);
+      this.emitDiagnostics(this.micEnabled ? rawRms : 0, this.micEnabled ? peak : 0);
+
+      // Always reflect actual mic energy so users get immediate visual confirmation
+      const uiLevel = this.micEnabled ? Math.min(1, rawRms * 10) : 0;
       this.callbacks.onAudioLevel(uiLevel);
 
       if (!this.micEnabled) return;
-      if (this.humanVoiceOnly && !vadRes.gateOpen) return;
+      // Only gate if user explicitly enabled strict noise filter AND it is dead silence/hiss
+      if (this.humanVoiceOnly && !vadRes.gateOpen && rawRms < 0.012) return;
 
       const base64 = float32ToBase64Pcm16(samples);
       this.ws.send(JSON.stringify({ type: "audio", audio: base64 }));
@@ -672,12 +714,14 @@ export class LiveVoiceClient {
     this.nextStartTime = startAt + buffer.duration / rate;
 
     this.activeSources.add(source);
-    // Pause microphone track immediately while MAYRA speaks
-    this.applyMicTrackPause(true);
+    // Keep mic track live (echoCancellation enabled) so user can naturally interrupt while MAYRA speaks
+    this.applyMicTrackPause(false);
     this.startOutputPump();
     this.setState("SPEAKING");
     this.callbacks.onSpeakingChange(true);
-    this.callbacks.onStatusChange("MAYRA is speaking (Mic paused)");
+    this.callbacks.onStatusChange(
+      this.micEnabled ? "MAYRA is speaking · Speak to interrupt" : "MAYRA is speaking (Mic muted)"
+    );
 
     source.onended = () => {
       this.activeSources.delete(source);
@@ -685,7 +729,6 @@ export class LiveVoiceClient {
         this.stopOutputPump();
         this.callbacks.onAudioLevel(0);
         this.callbacks.onSpeakingChange(false);
-        // Resume microphone immediately right after playback finishes (unless user muted mic)
         this.applyMicTrackPause(false);
         this.setState(this.micEnabled ? "LISTENING" : "MUTED");
         this.callbacks.onStatusChange(
@@ -700,7 +743,7 @@ export class LiveVoiceClient {
   public setMicEnabled(enabled: boolean): void {
     this.micEnabled = enabled;
     const isSpeaking = this.activeSources.size > 0;
-    this.applyMicTrackPause(isSpeaking);
+    this.applyMicTrackPause(false);
     this.callbacks.onListeningChange(enabled && !isSpeaking);
     if (!enabled) {
       this.callbacks.onAudioLevel(0);
