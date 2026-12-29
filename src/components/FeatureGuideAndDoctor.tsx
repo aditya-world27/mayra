@@ -27,6 +27,7 @@ import {
   setAlwaysAllowAll,
 } from "../lib/permissionPrefs";
 import { loadMayraBrainConfig, saveMayraBrainConfig } from "../lib/mayraBrain";
+import { playSoftTestTone, unlockSharedAudioContext } from "../lib/audioUnlock";
 
 export type GuideDoctorTab = "guide" | "permissions" | "doctor";
 
@@ -153,22 +154,70 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
     // 4. Backend Health Check
     try {
       const t0 = performance.now();
-      const r = await fetch("/api/auth/admin-status");
+      const r = await fetch("/api/diagnostics/scan");
       const ms = Math.round(performance.now() - t0);
       out.push({
         id: "backend",
-        label: "MAYRA Server API",
+        label: "MAYRA Server & Self-Heal API",
         status: r.ok ? "ok" : "error",
-        detail: r.ok ? `Connected (${ms}ms).` : `HTTP ${r.status}`,
+        detail: r.ok ? `Healthy (${ms}ms).` : `HTTP ${r.status}`,
       });
     } catch {
       out.push({
         id: "backend",
-        label: "MAYRA Server API",
+        label: "MAYRA Server & Self-Heal API",
         status: "error",
         detail: "Server unreachable — check dev server or network.",
       });
     }
+
+    // 4b. Multi-Agent Backend Check
+    try {
+      const t0 = performance.now();
+      const r = await fetch("/api/ai/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: "gemini", modelId: "gemini-3.5-flash-lite", systemInstruction: "Reply OK", prompt: "OK" }),
+      });
+      const ms = Math.round(performance.now() - t0);
+      out.push({
+        id: "multi_agent",
+        label: "Multi-Agent Orchestrator API",
+        status: r.ok ? "ok" : "warn",
+        detail: r.ok ? `Gemini agent runner responding (${ms}ms).` : `HTTP ${r.status}`,
+      });
+    } catch {
+      out.push({
+        id: "multi_agent",
+        label: "Multi-Agent Orchestrator API",
+        status: "warn",
+        detail: "Multi-Agent endpoint unreachable.",
+      });
+    }
+
+    // 4c. Speaker Mute / Volume Check
+    try {
+      const mutedRaw = window.localStorage.getItem("mayra_voice_speaker_muted");
+      const volRaw = window.localStorage.getItem("mayra_voice_volume");
+      const isMuted = mutedRaw ? JSON.parse(mutedRaw) === true : false;
+      const vol = volRaw ? Number(JSON.parse(volRaw)) : 0.9;
+      if (isMuted || vol < 0.25) {
+        out.push({
+          id: "speaker_vol",
+          label: "Speaker Mute / Volume",
+          status: "warn",
+          detail: isMuted ? "Speaker is MUTED in saved settings!" : `Volume is very low (${Math.round(vol * 100)}%).`,
+          autoFixable: true,
+        });
+      } else {
+        out.push({
+          id: "speaker_vol",
+          label: "Speaker Mute / Volume",
+          status: "ok",
+          detail: `Unmuted (${Math.round(vol * 100)}%).`,
+        });
+      }
+    } catch {}
 
     // 5. Visual Image Search Check
     try {
@@ -218,17 +267,16 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
       });
     }
 
-    // 7. Browser AudioContext Unlock Check
+    // 7. Browser AudioContext Unlock Check (check shared unlocked context)
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      const state = ctx.state;
-      void ctx.close().catch(() => {});
+      const ctx = unlockSharedAudioContext();
+      const state = ctx?.state || "unavailable";
       out.push({
         id: "audio_ctx",
         label: "Audio Output Engine",
         status: state === "running" ? "ok" : "warn",
-        detail: state === "running" ? "AudioContext active." : "Click anywhere once on the page to unlock audio playback.",
+        detail: state === "running" ? "Shared AudioContext active & unlocked." : "Click 'Auto-Fix All Problems' to unlock audio playback.",
+        autoFixable: state !== "running",
       });
     } catch {
       out.push({
@@ -264,7 +312,15 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
       fixed.push("Strict mic filter disabled -> Sensitive mode");
     }
 
-    // Fix 2: Enable Always Allow safe permissions
+    // Fix 2: Unmute speakers, raise volume, clear TTS cooldown in live app state
+    try {
+      window.localStorage.setItem("mayra_voice_speaker_muted", JSON.stringify(false));
+      window.localStorage.setItem("mayra_voice_volume", JSON.stringify(0.92));
+      window.dispatchEvent(new CustomEvent("mayra:auto-fix-applied"));
+      fixed.push("Speakers unmuted (92%) & TTS cooldown reset");
+    } catch {}
+
+    // Fix 3: Enable Always Allow safe permissions
     const p = loadPermissionPrefs();
     if (!p.alwaysAllowAll) {
       const next = setAlwaysAllowAll(true);
@@ -272,18 +328,12 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
       fixed.push("Always Allow enabled for safe actions");
     }
 
-    // Fix 3: Resume AudioContext unlock
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      if (ctx.state === "suspended") {
-        await ctx.resume().catch(() => {});
-      }
-      await ctx.close().catch(() => {});
-      fixed.push("Audio playback context refreshed");
-    } catch {}
+    // Fix 4: Unlock shared AudioContext & play soft confirmation chime
+    if (playSoftTestTone(0.16)) {
+      fixed.push("Audio unlocked (confirmation chime played)");
+    }
 
-    // Fix 4: Re-trigger healthy overlay check
+    // Fix 5: Re-trigger healthy cursor overlay demo
     window.dispatchEvent(new CustomEvent("mayra:visual-demo"));
     fixed.push("AI Cursor & overlay refreshed");
 

@@ -249,35 +249,48 @@ export const MultiAgentOrchestratorPanel: React.FC<MultiAgentOrchestratorPanelPr
           }
 
           const headers = await getAuthHeaders();
-          const resp = await fetch(resolveApiUrl("/api/ai/complete"), {
-            method: "POST",
-            credentials: "include",
-            headers: { ...headers, "Content-Type": "application/json" },
-            signal,
-            body: JSON.stringify({
-              providerId: targetProvider,
-              ...(targetModel ? { modelId: targetModel } : {}),
-              systemInstruction: `${agent.systemInstructions}\nReply in ${language} unless the task specifies another language.`,
-              prompt: enrichedPrompt,
-              temperature: agent.temperature,
-              maxTokens: agent.maxTokens,
-            }),
-          });
-          const data = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            text?: string;
-            providerUsed?: string;
-            modelUsed?: string;
-            error?: string;
+          const callComplete = async (pid: string, mid?: string) => {
+            const resp = await fetch(resolveApiUrl("/api/ai/complete"), {
+              method: "POST",
+              credentials: "include",
+              headers: { ...headers, "Content-Type": "application/json" },
+              signal,
+              body: JSON.stringify({
+                providerId: pid,
+                ...(mid ? { modelId: mid } : {}),
+                systemInstruction: `${agent.systemInstructions}\nReply in ${language} unless the task specifies another language.`,
+                prompt: enrichedPrompt,
+                temperature: agent.temperature,
+                maxTokens: agent.maxTokens,
+                autoFailover: true,
+              }),
+            });
+            const data = (await resp.json().catch(() => ({}))) as {
+              ok?: boolean;
+              text?: string;
+              providerUsed?: string;
+              modelUsed?: string;
+              error?: string;
+            };
+            if (!resp.ok || !data.text) {
+              throw new Error(data.error || `Agent request failed (HTTP ${resp.status})`);
+            }
+            return {
+              output: data.text,
+              providerUsed: data.providerUsed,
+              modelUsed: data.modelUsed,
+            };
           };
-          if (!resp.ok || !data.text) {
-            throw new Error(data.error || `Agent request failed (HTTP ${resp.status})`);
+
+          try {
+            return await callComplete(targetProvider, targetModel || undefined);
+          } catch (firstErr) {
+            if (signal?.aborted) throw firstErr;
+            if (targetProvider !== "gemini" || targetModel !== "gemini-3.5-flash-lite") {
+              return await callComplete("gemini", "gemini-3.5-flash-lite");
+            }
+            throw firstErr;
           }
-          return {
-            output: data.text,
-            providerUsed: data.providerUsed,
-            modelUsed: data.modelUsed,
-          };
         },
       });
 

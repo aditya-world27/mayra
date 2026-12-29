@@ -303,7 +303,7 @@ const FILE_CMDS: Seed[] = [
   ["Open Chat History", "Open past chats", ["open history", "chat history dikhao", "purani chats"], "navigate", "history", "Opening Chat History."],
   ["Open Mission Control", "Open Mission Control", ["open mission control", "mission control"], "navigate", "mission_control", "Opening Mission Control."],
   ["Open MAYRA Brain", "Open Brain settings", ["open brain", "mayra brain"], "navigate", "brain", "Opening MAYRA Brain."],
-  ["Open Multi-Agent Hub", "Open Multi-Agent view", ["open agents", "multi agent"], "navigate", "agents", "Opening Multi-Agent Hub."],
+  ["Open Multi-Agent Hub", "Open Multi-Agent view", ["open agents", "multi agent"], "navigate", "agents_hub", "Opening Multi-Agent Hub."],
   ["Open Plugins", "Open Plugins manager", ["open plugins", "plugins dikhao"], "navigate", "plugins", "Opening Plugins."],
   ["Open Maps View", "Open interactive maps", ["open map view", "maps page"], "navigate", "maps", "Opening Maps."],
   ["Open Settings", "Open Settings page", ["open settings", "settings kholo"], "navigate", "settings", "Opening Settings."],

@@ -1,5 +1,14 @@
 export interface SmartWebAction {
-  type: "open_url" | "type_text" | "open_keyboard" | "close_keyboard" | "open_vision" | "open_guide" | "run_doctor";
+  type:
+    | "open_url"
+    | "type_text"
+    | "open_keyboard"
+    | "close_keyboard"
+    | "open_vision"
+    | "open_guide"
+    | "run_doctor"
+    | "open_agents"
+    | "test_cursor";
   label: string;
   url?: string;
   text?: string;
@@ -34,6 +43,24 @@ export function matchSmartWebOrUiAction(raw: string): SmartWebAction | null {
   const q = original.toLowerCase();
   if (!q) return null;
 
+  // AI Cursor commands
+  if (/(cursor\s+(demo|test|chalao|move|dikhao)|test\s+(ai\s+)?cursor|show\s+(ai\s+)?cursor|khud\s+ka\s+cursor)/i.test(q)) {
+    return {
+      type: "test_cursor",
+      label: "Run AI Cursor Demo",
+      spokenReply: "AI Cursor screen par chal raha hai.",
+    };
+  }
+
+  // Multi-Agent Hub
+  if (/(multi\s*-?\s*agent|agent\s+hub|agents\s+(kholo|open|dikhao))/i.test(q)) {
+    return {
+      type: "open_agents",
+      label: "Open Multi-Agent Hub",
+      spokenReply: "Multi-Agent Hub open kar diya hai. Yahan goal likh kar Run dabao.",
+    };
+  }
+
   // Virtual Keyboard controls
   if (/(close|hide|band\s+karo|hatao)\s+(virtual\s+)?keyboard/i.test(q) || /keyboard\s+(band\s+karo|hide|close)/i.test(q)) {
     return {
@@ -42,11 +69,11 @@ export function matchSmartWebOrUiAction(raw: string): SmartWebAction | null {
       spokenReply: "Virtual keyboard band kar diya hai.",
     };
   }
-  if (/(show|open|kholo|dikhao|chalu)\s+(the\s+)?(virtual\s+)?keyboard/i.test(q) || /(virtual\s+)?keyboard\s+(kholo|dikhao|open|show)/i.test(q)) {
+  if (/(show|open|kholo|dikhao|chalu)\s+(the\s+)?(virtual\s+)?keyboard/i.test(q) || /(virtual\s+)?keyboard\s+(kholo|dikhao|open|show|chalao)/i.test(q)) {
     return {
       type: "open_keyboard",
       label: "Open Virtual Keyboard",
-      spokenReply: "Virtual keyboard open kar diya hai. Ab aap yahan se ya voice se type kar sakte ho.",
+      spokenReply: "Virtual keyboard open kar diya hai. Ab keys click karo ya 'type hello' bolo.",
     };
   }
 
@@ -55,25 +82,25 @@ export function matchSmartWebOrUiAction(raw: string): SmartWebAction | null {
     return {
       type: "open_vision",
       label: "Open Phone Webcam Vision",
-      spokenReply: "Phone Webcam Vision open kar diya hai. Apna DroidCam ya Iriun camera select karke mujhe dikha sakte ho.",
+      spokenReply: "Phone Webcam Vision open kar diya hai. DroidCam ya Iriun camera select karo.",
     };
   }
 
-  // Feature Guide ("Kaise use karein")
+  // Feature Guide
   if (/(how\s+to\s+use|kaise\s+use|guide\s+dikhao|help\s+guide|feature\s+guide)/i.test(q)) {
     return {
       type: "open_guide",
       label: "Open How-to-Use Guide",
-      spokenReply: "Feature guide open kar diya hai. Yahan har feature ko use karne ka step-by-step tareeka hai.",
+      spokenReply: "Feature guide open kar diya hai.",
     };
   }
 
   // Self-Doctor / Auto-Fix
-  if (/(self\s*fix|auto\s*fix|doctor|problem\s+fix|khud\s+fix|diagnose|check\s+health)/i.test(q)) {
+  if (/(self\s*fix|auto\s*fix|doctor|problem\s+fix|khud\s+fix|diagnose|check\s+health|khud\s+ko\s+thik)/i.test(q)) {
     return {
       type: "run_doctor",
       label: "Run Self-Doctor & Auto-Fix",
-      spokenReply: "Self-Doctor open kar diya hai. Main mic, camera, voice aur permissions check karke auto-fix kar rahi hoon.",
+      spokenReply: "Self-Doctor open kar diya hai. Auto-Fix dabate hi voice, mic, permissions aur cursor repair ho jayenge.",
     };
   }
 
@@ -89,10 +116,54 @@ export function matchSmartWebOrUiAction(raw: string): SmartWebAction | null {
     };
   }
 
+  // Site-specific searches (YouTube, Google, Flipkart, Amazon, Maps)
+  const ytSearch = original.match(/(?:youtube|yt)\s+(?:par|on|pe|mein)?\s*(.+?)\s*(?:search|chalao|play|bajao|dikhao|kholo)$/i);
+  if (ytSearch && ytSearch[1].trim().length >= 2) {
+    const term = ytSearch[1].trim();
+    return {
+      type: "open_url",
+      label: `YouTube: ${term}`,
+      url: `https://www.youtube.com/results?search_query=${encodeURIComponent(term)}`,
+      spokenReply: `YouTube par "${term}" search open kar diya hai.`,
+    };
+  }
+
+  const fkSearch = original.match(/flipkart\s+(?:par|on|pe|mein)?\s*(.+?)\s*(?:search|dikhao|kholo|dhundho)$/i);
+  if (fkSearch && fkSearch[1].trim().length >= 2) {
+    const term = fkSearch[1].trim();
+    return {
+      type: "open_url",
+      label: `Flipkart: ${term}`,
+      url: `https://www.flipkart.com/search?q=${encodeURIComponent(term)}`,
+      spokenReply: `Flipkart par "${term}" search open kar diya hai.`,
+    };
+  }
+
+  const amzSearch = original.match(/amazon\s+(?:par|on|pe|mein)?\s*(.+?)\s*(?:search|dikhao|kholo|dhundho)$/i);
+  if (amzSearch && amzSearch[1].trim().length >= 2) {
+    const term = amzSearch[1].trim();
+    return {
+      type: "open_url",
+      label: `Amazon: ${term}`,
+      url: `https://www.amazon.in/s?k=${encodeURIComponent(term)}`,
+      spokenReply: `Amazon par "${term}" search open kar diya hai.`,
+    };
+  }
+
+  const gSearch = original.match(/(?:google\s+(?:par|on|pe|mein)\s+(.+?)\s*(?:search|dikhao|kholo)?|search\s+google\s+(?:for\s+)?(.+))$/i);
+  const gTerm = (gSearch?.[1] || gSearch?.[2] || "").trim();
+  if (gTerm.length >= 2) {
+    return {
+      type: "open_url",
+      label: `Google: ${gTerm}`,
+      url: `https://www.google.com/search?q=${encodeURIComponent(gTerm)}`,
+      spokenReply: `Google par "${gTerm}" search open kar diya hai.`,
+    };
+  }
+
   // Open Web App commands ("youtube kholo", "open github", "whatsapp web open karo", "open example.com")
   const wantsOpen = /\b(open|kholo|khol|launch|chalu\s+karo|jao|go\s+to)\b/i.test(q);
   if (wantsOpen) {
-    // Explicit domain URL e.g. "open notion.so" or "open https://example.com"
     const urlMatch = original.match(/https?:\/\/[^\s]+|\b([a-z0-9-]+\.(?:com|in|org|io|net|ai|app|dev|co)(?:\/[^\s]*)?)\b/i);
     if (urlMatch) {
       const candidate = urlMatch[0].startsWith("http") ? urlMatch[0] : `https://${urlMatch[0]}`;

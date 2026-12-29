@@ -18,7 +18,7 @@ export const VISUAL_SETTINGS_STORAGE_KEY = "mayra.visual_intelligence.settings.v
 
 /** Privacy-first defaults: Vision, OCR, Automation & Wake Word are strictly OFF by default. */
 export const DEFAULT_VISUAL_SETTINGS: VisualFeatureFlags = {
-  visual_cursor: false,
+  visual_cursor: true,
   screen_overlay: false,
   screen_vision: false,
   ocr: false,

@@ -21,6 +21,11 @@ import { PhoneVisionModal } from "./components/PhoneVisionModal";
 import { FeatureGuideAndDoctor, type GuideDoctorTab } from "./components/FeatureGuideAndDoctor";
 import { matchSmartWebOrUiAction, openWebAppSafely } from "./lib/smartWebActions";
 import {
+  attachGlobalAudioUnlockListeners,
+  ensureRunningAudioContext,
+  unlockSharedAudioContext,
+} from "./lib/audioUnlock";
+import {
   loadVisualSettings,
   previewVoiceIntent,
   saveVisualSettings,
@@ -916,6 +921,7 @@ export default function App() {
     }, 1050);
   }, [visualSettings]);
   useEffect(() => {
+    attachGlobalAudioUnlockListeners();
     const onVisualDemo = () => handleTriggerVisualDemo();
     const onOpenKeyboard = () => setVirtualKeyboardOpen(true);
     const onOpenVision = () => setPhoneVisionOpen(true);
@@ -923,15 +929,32 @@ export default function App() {
       const tab = (ev as CustomEvent<{ tab?: GuideDoctorTab }>).detail?.tab || "guide";
       setGuideDoctorState({ open: true, tab });
     };
+    const onAutoFixApplied = () => {
+      setVoiceSpeakerMuted(false);
+      voiceSpeakerMutedRef.current = false;
+      setVoiceVolume(0.92);
+      voiceVolumeRef.current = 0.92;
+      ttsSkipServerUntilRef.current = 0;
+      setTtsFallbackNotice(null);
+      setVisualSettings((prev) => ({
+        ...prev,
+        visual_cursor: true,
+        cursor_animation: true,
+        visual_explanation: true,
+      }));
+      unlockSharedAudioContext();
+    };
     window.addEventListener("mayra:visual-demo", onVisualDemo);
     window.addEventListener("mayra:open-keyboard", onOpenKeyboard);
     window.addEventListener("mayra:open-vision", onOpenVision);
     window.addEventListener("mayra:open-guide-doctor", onOpenGuideDoctor);
+    window.addEventListener("mayra:auto-fix-applied", onAutoFixApplied);
     return () => {
       window.removeEventListener("mayra:visual-demo", onVisualDemo);
       window.removeEventListener("mayra:open-keyboard", onOpenKeyboard);
       window.removeEventListener("mayra:open-vision", onOpenVision);
       window.removeEventListener("mayra:open-guide-doctor", onOpenGuideDoctor);
+      window.removeEventListener("mayra:auto-fix-applied", onAutoFixApplied);
     };
   }, [handleTriggerVisualDemo]);
   const handleRunVisualCommand = useCallback(
@@ -2548,13 +2571,13 @@ export default function App() {
         typeof opts?.speed === "number"
           ? opts.speed
           : isHaunted
-            ? 0.74
+            ? 0.88
             : voiceSpec.defaultRate ?? voiceSpeed;
       const effPitch =
         typeof opts?.pitch === "number"
           ? opts.pitch
           : isHaunted
-            ? 0.28
+            ? 0.65
             : voiceSpec.defaultPitch ?? voicePitch;
       const rawVolume =
         voiceSpeakerMutedRef.current && !opts?.bypassMute
@@ -2815,76 +2838,83 @@ export default function App() {
       if (inVoiceCallRef.current || isCompanionWindowMode) setVoicePhase("speaking");
 
       const playAudioBlobWithLipSync = async (blob: Blob): Promise<boolean> => {
+        const useHauntedDsp = hauntedModeRef.current || activeVoiceId === "bhoot_hunter";
+
+        // 1) For Hunter Mode: try decoded BufferSource through clean dark DSP ONLY if shared AudioContext is genuinely running.
+        //    Never hijack <audio> with createMediaElementSource into a suspended AudioContext!
+        if (useHauntedDsp) {
+          const sharedCtx = await ensureRunningAudioContext(350);
+          if (sharedCtx && sharedCtx.state === "running") {
+            try {
+              const arrayBuf = await blob.arrayBuffer();
+              const decoded = await sharedCtx.decodeAudioData(arrayBuf.slice(0));
+              if (speakReqIdRef.current !== myReqId) return true;
+              const src = sharedCtx.createBufferSource();
+              src.buffer = decoded;
+              src.playbackRate.value = Math.min(effSpeed, 0.89);
+              const gainNode = sharedCtx.createGain();
+              gainNode.gain.value = Math.min(1, effVolume * 1.1);
+              attachHauntedVoiceDsp(sharedCtx, src, gainNode);
+              gainNode.connect(sharedCtx.destination);
+
+              let pulseCursor = 0;
+              const pulseFallback = window.setInterval(() => {
+                pulseCursor = (pulseCursor + 2) % Math.max(1, clean.length);
+                const vis = estimateVisemeFromTextWindow(clean, pulseCursor, effVolume * 0.9);
+                updateLiveAudioLevelUi(vis.level);
+              }, 110);
+
+              const finishBuf = () => {
+                window.clearInterval(pulseFallback);
+                updateLiveAudioLevelUi(0, true);
+                setIsSpeaking(false);
+                if (!inVoiceCallRef.current && isCompanionWindowMode) setVoicePhase("idle");
+                onEnd?.();
+              };
+              src.onended = finishBuf;
+              // Allow stopSpeaking() to stop this AudioBufferSource cleanly
+              (audioRef as unknown as { current: { pause: () => void } | null }).current = {
+                pause: () => {
+                  try {
+                    src.stop();
+                  } catch {}
+                  window.clearInterval(pulseFallback);
+                },
+              };
+              src.start(0);
+              return true;
+            } catch {
+              // Fall through smoothly to direct <audio> playback below
+            }
+          }
+        }
+
+        // 2) Direct guaranteed-audible <audio> playback (NO createMediaElementSource hijacking!)
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
-        const useHauntedDsp = hauntedModeRef.current || activeVoiceId === "bhoot_hunter";
         const pitchAudio = audio as HTMLAudioElement & {
           preservesPitch?: boolean;
           webkitPreservesPitch?: boolean;
         };
         if (useHauntedDsp) {
-          // Deep natural pitch-down (~4 semitones) without choppy metallic vocoder artifacts
           pitchAudio.preservesPitch = false;
           pitchAudio.webkitPreservesPitch = false;
-          audio.playbackRate = Math.min(effSpeed, 0.81);
+          audio.playbackRate = Math.min(effSpeed, 0.89);
         } else {
           pitchAudio.preservesPitch = true;
           pitchAudio.webkitPreservesPitch = true;
-          audio.playbackRate = effSpeed;
+          audio.playbackRate = Math.max(0.75, Math.min(1.4, effSpeed));
         }
         audio.volume = effVolume;
         audioRef.current = audio;
 
-        let pulseFallback: number | null = null;
         let pulseCursor = 0;
-
-        try {
-          const ctx = new AudioContext();
-          if (ctx.state === "suspended") {
-            await Promise.race([
-              ctx.resume().catch(() => {}),
-              new Promise<void>((resolve) => window.setTimeout(resolve, 250)),
-            ]);
-          }
-          if (ctx.state === "running" || useHauntedDsp) {
-            outputMeterCtxRef.current = ctx;
-            const source = ctx.createMediaElementSource(audio);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            if (useHauntedDsp) {
-              attachHauntedVoiceDsp(ctx, source, analyser);
-            } else {
-              source.connect(analyser);
-            }
-            analyser.connect(ctx.destination);
-            const dataArr = new Uint8Array(analyser.frequencyBinCount);
-            const freqArr = new Uint8Array(analyser.frequencyBinCount);
-            const pump = () => {
-              if (!outputMeterCtxRef.current || audio.paused || audio.ended) return;
-              analyser.getByteFrequencyData(freqArr);
-              analyser.getByteTimeDomainData(dataArr);
-              const visemes = computeVisemesFromFft(freqArr, dataArr, ctx.sampleRate, analyser.fftSize);
-              updateLiveAudioLevelUi(visemes.level);
-              outputMeterRafRef.current = window.requestAnimationFrame(pump);
-            };
-            outputMeterRafRef.current = window.requestAnimationFrame(pump);
-          } else {
-            void ctx.close().catch(() => {});
-            pulseFallback = window.setInterval(() => {
-              if (audio.paused || audio.ended) return;
-              pulseCursor = (pulseCursor + 2) % Math.max(1, clean.length);
-              const vis = estimateVisemeFromTextWindow(clean, pulseCursor, effVolume * 0.9);
-              updateLiveAudioLevelUi(vis.level);
-            }, 110);
-          }
-        } catch {
-          pulseFallback = window.setInterval(() => {
-            if (audio.paused || audio.ended) return;
-            pulseCursor = (pulseCursor + 2) % Math.max(1, clean.length);
-            const vis = estimateVisemeFromTextWindow(clean, pulseCursor, effVolume * 0.9);
-            updateLiveAudioLevelUi(vis.level);
-          }, 110);
-        }
+        let pulseFallback: number | null = window.setInterval(() => {
+          if (audio.paused || audio.ended) return;
+          pulseCursor = (pulseCursor + 2) % Math.max(1, clean.length);
+          const vis = estimateVisemeFromTextWindow(clean, pulseCursor, effVolume * 0.9);
+          updateLiveAudioLevelUi(vis.level);
+        }, 110);
 
         const finishPlayback = () => {
           if (pulseFallback !== null) {
@@ -2893,6 +2923,7 @@ export default function App() {
           }
           stopOutputMeter();
           URL.revokeObjectURL(url);
+          if (audioRef.current === audio) audioRef.current = null;
           updateLiveAudioLevelUi(0, true);
           setIsSpeaking(false);
           if (!inVoiceCallRef.current && isCompanionWindowMode) setVoicePhase("idle");
@@ -2912,7 +2943,7 @@ export default function App() {
           }
           stopOutputMeter();
           URL.revokeObjectURL(url);
-          audioRef.current = null;
+          if (audioRef.current === audio) audioRef.current = null;
           return false;
         }
       };
@@ -3124,13 +3155,15 @@ export default function App() {
   );
 
   const handleTestVoice = (overrideVoiceId?: VoiceModelId) => {
+    // Unlock shared AudioContext synchronously inside click handler so browser never mutes playback
+    unlockSharedAudioContext();
     const targetId = overrideVoiceId || voiceModelRef.current;
     const spec = getVoiceSpec(targetId);
     if (overrideVoiceId) {
       handleSelectVoiceModelSync(overrideVoiceId);
     }
     if (spec.id === "bhoot_hunter" || hauntedModeRef.current) {
-      playHauntedActivationSting(0.45);
+      playHauntedActivationSting(0.2);
     }
     const sample =
       spec.sampleLine ||
@@ -4446,6 +4479,10 @@ export default function App() {
           setGuideDoctorState({ open: true, tab: "guide" });
         } else if (smartAction.type === "run_doctor") {
           setGuideDoctorState({ open: true, tab: "doctor" });
+        } else if (smartAction.type === "open_agents") {
+          setActivePage("agents_hub");
+        } else if (smartAction.type === "test_cursor") {
+          handleTriggerVisualDemo();
         } else if (smartAction.type === "type_text" && smartAction.text) {
           setVirtualKeyboardOpen(true);
           window.setTimeout(() => {

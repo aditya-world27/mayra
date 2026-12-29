@@ -134,7 +134,7 @@ export const MayraVirtualKeyboard: React.FC<MayraVirtualKeyboardProps> = ({
 
   return (
     <div
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[115] w-[min(760px,calc(100vw-1rem))] rounded-2xl border border-sky-400/35 bg-slate-950/95 backdrop-blur-xl shadow-2xl p-3 text-slate-100"
+      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[140] w-[min(760px,calc(100vw-1rem))] rounded-2xl border border-sky-400/50 bg-slate-950/95 backdrop-blur-xl shadow-[0_20px_70px_rgba(0,0,0,0.85)] p-3 text-slate-100"
       role="region"
       aria-label="MAYRA Virtual Keyboard"
     >
@@ -153,18 +153,30 @@ export const MayraVirtualKeyboard: React.FC<MayraVirtualKeyboardProps> = ({
               )}
             </div>
             <div className="text-[10px] text-slate-400 truncate">
-              Click keys or say &ldquo;type hello world&rdquo; to watch MAYRA type with its AI Cursor
+              Click keys or &ldquo;Test AI Typing&rdquo; to watch MAYRA type with its AI Cursor
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
-          aria-label="Close Virtual Keyboard"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(new CustomEvent("mayra:vkey-type", { detail: { text: "Hello MAYRA!" } }))
+            }
+            className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/50 text-[10px] font-bold text-sky-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>Test AI Typing</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
+            aria-label="Close Virtual Keyboard"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Live text buffer */}

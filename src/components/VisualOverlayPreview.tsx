@@ -149,7 +149,7 @@ export const VisualOverlayPreview: React.FC<VisualOverlayPreviewProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[120] pointer-events-none overflow-hidden select-none"
+      className="fixed inset-0 z-[150] pointer-events-none overflow-hidden select-none"
       aria-live="polite"
     >
       {/* Subtle perimeter border frame confirming click-through Screen Overlay is active */}

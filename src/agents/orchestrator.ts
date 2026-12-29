@@ -49,12 +49,27 @@ export function securityPreFlightCheck(
 
   const elevatedKeywords =
     /\b(delete|remove|hatao|send\s+email|execute\s+shell|run\s+command|submit\s+form|write\s+file|move\s+file|restart|reboot|power\s*off|shutdown|band\s*karo)\b/i;
-  if (agent.permissionTier >= 2 || elevatedKeywords.test(node.inputPrompt)) {
+  const isDestructive = elevatedKeywords.test(node.inputPrompt);
+  if (isDestructive) {
     return {
       allowed: true,
       requiresConfirmation: true,
-      reason: `Tier ${agent.permissionTier} elevated operation requires explicit user approval.`,
+      reason: `Elevated destructive/system action requires explicit user approval.`,
     };
+  }
+  if (agent.permissionTier >= 2) {
+    let alwaysAllow = false;
+    try {
+      const raw = typeof window !== "undefined" ? window.localStorage.getItem("mayra_always_allow_v1") : null;
+      if (raw) alwaysAllow = Boolean((JSON.parse(raw) as { alwaysAllowAll?: boolean }).alwaysAllowAll);
+    } catch {}
+    if (!alwaysAllow) {
+      return {
+        allowed: true,
+        requiresConfirmation: true,
+        reason: `Tier ${agent.permissionTier} elevated operation requires explicit user approval.`,
+      };
+    }
   }
 
   return { allowed: true, requiresConfirmation: false };
