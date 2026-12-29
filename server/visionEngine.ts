@@ -78,7 +78,7 @@ export async function analyzeScreenImageWithAi(params: {
 
   try {
     const response = await params.aiClient.models.generateContent({
-      model: params.model || "gemini-4-hydrogen",
+      model: params.model && !/gemini-4-hydrogen/i.test(params.model) ? params.model : "gemini-3.5-flash-lite",
       contents: {
         parts: [
           {

@@ -111,6 +111,30 @@ export function detectVisualExplainer(text: string): VisualExplainerPayload | nu
     }
   }
 
+  // Auto-visual explanations for factual/educational questions ("what is black hole", "taj mahal kya hai", "who is einstein")
+  const isCommandOrGreeting =
+    /^(hi|hello|hey|hii+|namaste|ok|okay|thanks|thank you|bye|good|stop|pause|resume|mute|unmute|dance|wave|spin|jump|open|kholo|type|likho|close|hide|band)\b/.test(q);
+  if (
+    !isCommandOrGreeting &&
+    q.length >= 8 &&
+    q.length <= 120 &&
+    /\b(what\s+is|what\s+are|who\s+is|where\s+is|how\s+does|how\s+do|explain|tell\s+me\s+about|history\s+of|kya\s+hai|kya\s+hota|kaun\s+hai|kahan\s+hai|kaise\s+kaam|ke\s+bare\s+mein|batao)\b/.test(q)
+  ) {
+    const cleaned = q
+      .replace(/\b(what\s+is|what\s+are|who\s+is|where\s+is|how\s+does|how\s+do|explain|tell\s+me\s+about|history\s+of|kya\s+hai|kya\s+hota\s+hai|kya\s+hota|kaun\s+hai|kahan\s+hai|kaise\s+kaam\s+karta\s+hai|kaise\s+kaam|ke\s+bare\s+mein|batao|mujhe|please|a|an|the|hai|mein|ka|ki|ke)\b/g, " ")
+      .replace(/[?!.,]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned.length >= 3 && cleaned.split(" ").length <= 6) {
+      return {
+        kind: "web_visual",
+        query: cleaned,
+        title: `Visual Answer: ${cleaned.charAt(0).toUpperCase() + cleaned.slice(1)}`,
+        subtitle: "Automatic image cards & quick facts fetched live for easier understanding",
+      };
+    }
+  }
+
   return null;
 }
 

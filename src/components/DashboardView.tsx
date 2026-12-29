@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowRight,
   Bell,
+  BookOpen,
   Brain,
   Calendar,
   CalendarCheck,
@@ -17,6 +18,7 @@ import {
   GraduationCap,
   GripVertical,
   ImagePlus,
+  Keyboard,
   Languages,
   LayoutGrid,
   MessageSquare,
@@ -27,6 +29,7 @@ import {
   Save,
   Sliders,
   Sparkles,
+  Stethoscope,
   Target,
   Terminal,
   Timer,
@@ -558,6 +561,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               <Sparkles className="w-3.5 h-3.5 text-sky-300" />
               <span>Test AI Cursor</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("mayra:open-keyboard"))}
+              className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-400/45 text-xs font-semibold text-emerald-100 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Open MAYRA's Virtual Keyboard with live AI typing"
+            >
+              <Keyboard className="w-3.5 h-3.5 text-emerald-300" />
+              <span>Virtual Keyboard</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("mayra:open-vision"))}
+              className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-400/45 text-xs font-semibold text-cyan-100 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Connect your Phone as Webcam so MAYRA can see"
+            >
+              <Eye className="w-3.5 h-3.5 text-cyan-300" />
+              <span>Phone Vision</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("mayra:open-guide-doctor", { detail: { tab: "guide" } }))}
+              className="px-3 py-1.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/30 border border-violet-400/45 text-xs font-semibold text-violet-100 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="See how to use every new feature + Always Allow settings"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-violet-300" />
+              <span>Guide &amp; Permissions</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("mayra:open-guide-doctor", { detail: { tab: "doctor" } }))}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/45 text-xs font-semibold text-amber-100 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Diagnose and auto-fix voice, mic, camera & API issues"
+            >
+              <Stethoscope className="w-3.5 h-3.5 text-amber-300" />
+              <span>Self-Doctor</span>
             </button>
             {quickChips.map((chip) => {
               const Icon = chip.icon;

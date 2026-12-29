@@ -283,93 +283,93 @@ export function attachHauntedVoiceDsp(
   source: AudioNode,
   destination: AudioNode
 ): void {
-  // Heavy terrifying subterranean chest resonance (82Hz +11dB)
+  // Clean deep chest resonance (95Hz +5.5dB — scary without muddying Hindi/English words)
   const lowBoost = ctx.createBiquadFilter();
   lowBoost.type = "lowshelf";
-  lowBoost.frequency.value = 82;
-  lowBoost.gain.value = 11.0;
+  lowBoost.frequency.value = 95;
+  lowBoost.gain.value = 5.5;
 
-  // Hollow spectral mid scoop (420Hz -5.5dB) for haunting empty-crypt tone
+  // Gentle hollow scoop (400Hz -2.5dB) keeps vocals clear & natural
   const midScoop = ctx.createBiquadFilter();
   midScoop.type = "peaking";
-  midScoop.frequency.value = 420;
-  midScoop.Q.value = 1.15;
-  midScoop.gain.value = -5.5;
+  midScoop.frequency.value = 400;
+  midScoop.Q.value = 1.1;
+  midScoop.gain.value = -2.5;
 
-  // Crisp eerie whisper presence (2850Hz +4.5dB) so every word stays chillingly clear
+  // Crisp speech articulation boost (2650Hz +4.0dB) so every word cuts through cleanly
   const eeriePresence = ctx.createBiquadFilter();
   eeriePresence.type = "peaking";
-  eeriePresence.frequency.value = 2850;
-  eeriePresence.Q.value = 1.0;
-  eeriePresence.gain.value = 4.5;
+  eeriePresence.frequency.value = 2650;
+  eeriePresence.Q.value = 0.95;
+  eeriePresence.gain.value = 4.0;
 
   const highCut = ctx.createBiquadFilter();
   highCut.type = "lowpass";
-  highCut.frequency.value = 6900;
+  highCut.frequency.value = 8200;
 
-  // Subtle dark analog grit (no harsh robotic clipping)
+  // Very subtle analog warmth (never distorts consonants)
   const shaper = ctx.createWaveShaper();
-  shaper.curve = createSoftSaturationCurve(9.5);
+  shaper.curve = createSoftSaturationCurve(3.2);
   shaper.oversample = "none";
 
-  // Mix bus -> smooth glue compressor -> clean makeup -> soft limiter
+  // Balanced mix bus -> gentle glue compressor -> safe makeup -> brickwall limiter
   const mixBus = ctx.createGain();
-  mixBus.gain.value = 0.90;
+  mixBus.gain.value = 0.92;
 
   const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.value = -20;
+  compressor.threshold.value = -18;
   compressor.knee.value = 12;
-  compressor.ratio.value = 4.5;
-  compressor.attack.value = 0.008;
-  compressor.release.value = 0.18;
+  compressor.ratio.value = 3.2;
+  compressor.attack.value = 0.01;
+  compressor.release.value = 0.16;
 
   const makeupGain = ctx.createGain();
-  makeupGain.gain.value = 1.72;
+  makeupGain.gain.value = 1.16;
 
   const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -1.2;
+  limiter.threshold.value = -2.0;
   limiter.knee.value = 4;
-  limiter.ratio.value = 14;
+  limiter.ratio.value = 12;
   limiter.attack.value = 0.003;
   limiter.release.value = 0.08;
 
   const dryGain = ctx.createGain();
-  dryGain.gain.value = 0.96;
+  dryGain.gain.value = 1.0;
 
-  // Spectral whisper shadow #1: airy ghost breath lagging right behind
+  // Subtle whisper shadow #1 (keeps speech crisp while adding ghostly double)
   const ghostDelay1 = ctx.createDelay(0.5);
-  ghostDelay1.delayTime.value = 0.044;
+  ghostDelay1.delayTime.value = 0.036;
   const ghostHp1 = ctx.createBiquadFilter();
   ghostHp1.type = "highpass";
-  ghostHp1.frequency.value = 420;
+  ghostHp1.frequency.value = 500;
   const ghostGain1 = ctx.createGain();
-  ghostGain1.gain.value = 0.30;
+  ghostGain1.gain.value = 0.13;
 
-  // Spectral whisper shadow #2: darker lurking shadow underneath
+  // Subtle dark shadow #2 underneath
   const ghostDelay2 = ctx.createDelay(0.5);
-  ghostDelay2.delayTime.value = 0.165;
+  ghostDelay2.delayTime.value = 0.14;
   const ghostLp2 = ctx.createBiquadFilter();
   ghostLp2.type = "lowpass";
-  ghostLp2.frequency.value = 780;
+  ghostLp2.frequency.value = 650;
   const ghostGain2 = ctx.createGain();
-  ghostGain2.gain.value = 0.30;
+  ghostGain2.gain.value = 0.11;
 
-  // Deep cavernous crypt reverb (3.2s dark decay)
+  // Controlled dark hall reverb (2.1s decay, audible mood without swallowing words)
   const reverb = ctx.createConvolver();
-  reverb.buffer = createDarkReverbImpulse(ctx, 3.2, 2.35);
+  reverb.buffer = createDarkReverbImpulse(ctx, 2.1, 2.6);
   const reverbGain = ctx.createGain();
-  reverbGain.gain.value = 0.48;
+  reverbGain.gain.value = 0.22;
 
-  // Distant haunted hallway echo
+  // Light distant hallway echo
   const echoDelay = ctx.createDelay(0.9);
-  echoDelay.delayTime.value = 0.36;
+  echoDelay.delayTime.value = 0.34;
   const echoFeedback = ctx.createGain();
-  echoFeedback.gain.value = 0.28;
+  echoFeedback.gain.value = 0.18;
   const echoLp = ctx.createBiquadFilter();
   echoLp.type = "lowpass";
-  echoLp.frequency.value = 1900;
+  echoLp.frequency.value = 2100;
   const echoOut = ctx.createGain();
-  echoOut.gain.value = 0.26;
+  echoOut.gain.value = 0.12;
 
   // Main voice shaping chain
   source.connect(lowBoost);

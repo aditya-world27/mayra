@@ -590,7 +590,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
               {onSelectVoiceModel && voiceModels && voiceModels.length > 0 && (
                 <div className="sm:col-span-3 space-y-1.5">
                   <span className="text-[11px] text-zinc-400">
-                    Choose Voice ({voiceModels.length} Voices · 5 Girl · 4 Boy · 1 ☠ Bhoot)
+                    Choose Voice (15 Voices: 3 HI · 3 JA · 3 EN Girls · 6 Boys + ☠ Hunter)
                   </span>
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
                     {voiceModels.map((vm) => {

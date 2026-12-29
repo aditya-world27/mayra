@@ -694,7 +694,7 @@ export class LiveVoiceClient {
 
     const source = this.outputCtx.createBufferSource();
     source.buffer = buffer;
-    const rate = this.outputHauntedActive ? 0.89 : 1.0;
+    const rate = this.outputHauntedActive ? 0.94 : 1.0;
     source.playbackRate.value = rate;
     if (this.outputInputNode) {
       source.connect(this.outputInputNode);

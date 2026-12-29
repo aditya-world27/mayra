@@ -323,13 +323,19 @@ export type ProviderId = AiProviderId;
 export type LanguageId = "Hindi" | "English" | "Japanese";
 export type VoiceModelId =
   | "hindi_girl"
-  | "english_girl"
-  | "japanese_girl"
   | "romantic_girl"
+  | "hindi_cute_girl"
+  | "japanese_girl"
+  | "japanese_soft_girl"
+  | "japanese_bright_girl"
+  | "english_girl"
   | "pro_girl"
+  | "english_cute_girl"
   | "hindi_boy"
-  | "english_boy"
+  | "hindi_cute_boy"
   | "anime_boy"
+  | "japanese_cute_boy"
+  | "english_boy"
   | "command_boy"
   | "bhoot_hunter";
 export type ResponseStyleMode = "adaptive" | "concise" | "detailed";

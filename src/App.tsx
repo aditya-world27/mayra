@@ -16,6 +16,10 @@ import {
 import { FloatingVoiceOrb, useFloatingVoicePip } from "./components/FloatingVoiceOrb";
 import { VisualOverlayPreview } from "./components/VisualOverlayPreview";
 import { MayraHudWidget } from "./components/MayraHudWidget";
+import { MayraVirtualKeyboard } from "./components/MayraVirtualKeyboard";
+import { PhoneVisionModal } from "./components/PhoneVisionModal";
+import { FeatureGuideAndDoctor, type GuideDoctorTab } from "./components/FeatureGuideAndDoctor";
+import { matchSmartWebOrUiAction, openWebAppSafely } from "./lib/smartWebActions";
 import {
   loadVisualSettings,
   previewVoiceIntent,
@@ -650,6 +654,12 @@ export default function App() {
   const [geminiModels, setGeminiModels] = useState<GeminiModelInfo[]>(FALLBACK_GEMINI_MODELS);
   const [groqModels, setGroqModels] = useState<GroqModelInfo[]>(FALLBACK_GROQ_MODELS);
   const [voiceModels, setVoiceModels] = useState<VoiceModelInfo[]>(FALLBACK_VOICE_MODELS);
+  const [virtualKeyboardOpen, setVirtualKeyboardOpen] = useState(false);
+  const [phoneVisionOpen, setPhoneVisionOpen] = useState(false);
+  const [guideDoctorState, setGuideDoctorState] = useState<{ open: boolean; tab: GuideDoctorTab }>({
+    open: false,
+    tab: "guide",
+  });
   const [geminiConfigured, setGeminiConfigured] = useState(true);
   const [groqConfigured, setGroqConfigured] = useState(false);
   const [autoFailover, setAutoFailover] = useState<boolean>(() =>
@@ -907,8 +917,22 @@ export default function App() {
   }, [visualSettings]);
   useEffect(() => {
     const onVisualDemo = () => handleTriggerVisualDemo();
+    const onOpenKeyboard = () => setVirtualKeyboardOpen(true);
+    const onOpenVision = () => setPhoneVisionOpen(true);
+    const onOpenGuideDoctor = (ev: Event) => {
+      const tab = (ev as CustomEvent<{ tab?: GuideDoctorTab }>).detail?.tab || "guide";
+      setGuideDoctorState({ open: true, tab });
+    };
     window.addEventListener("mayra:visual-demo", onVisualDemo);
-    return () => window.removeEventListener("mayra:visual-demo", onVisualDemo);
+    window.addEventListener("mayra:open-keyboard", onOpenKeyboard);
+    window.addEventListener("mayra:open-vision", onOpenVision);
+    window.addEventListener("mayra:open-guide-doctor", onOpenGuideDoctor);
+    return () => {
+      window.removeEventListener("mayra:visual-demo", onVisualDemo);
+      window.removeEventListener("mayra:open-keyboard", onOpenKeyboard);
+      window.removeEventListener("mayra:open-vision", onOpenVision);
+      window.removeEventListener("mayra:open-guide-doctor", onOpenGuideDoctor);
+    };
   }, [handleTriggerVisualDemo]);
   const handleRunVisualCommand = useCallback(
     (rawCommand: string): string => {
@@ -4405,6 +4429,47 @@ export default function App() {
       if (/^(?:hide\s+cursor|cursor\s+band\s+karo|clear\s+overlay)$/i.test(lowCmd)) {
         if (!overrideText) setInputText("");
         handleClearVisualOverlay();
+        return;
+      }
+
+      // Smart Zero-LLM Web Apps, Virtual Keyboard, Phone Webcam, Guide & Self-Doctor router
+      const smartAction = matchSmartWebOrUiAction(prompt);
+      if (smartAction) {
+        if (!overrideText) setInputText("");
+        if (smartAction.type === "open_keyboard") {
+          setVirtualKeyboardOpen(true);
+        } else if (smartAction.type === "close_keyboard") {
+          setVirtualKeyboardOpen(false);
+        } else if (smartAction.type === "open_vision") {
+          setPhoneVisionOpen(true);
+        } else if (smartAction.type === "open_guide") {
+          setGuideDoctorState({ open: true, tab: "guide" });
+        } else if (smartAction.type === "run_doctor") {
+          setGuideDoctorState({ open: true, tab: "doctor" });
+        } else if (smartAction.type === "type_text" && smartAction.text) {
+          setVirtualKeyboardOpen(true);
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent("mayra:vkey-type", { detail: { text: smartAction.text } }));
+          }, 120);
+        } else if (smartAction.type === "open_url" && smartAction.url) {
+          openWebAppSafely(smartAction.url);
+        }
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `u-sa-${Date.now()}`,
+            role: "user",
+            content: prompt,
+            timestamp: new Date().toISOString(),
+          },
+          {
+            id: `a-sa-${Date.now() + 1}`,
+            role: "assistant",
+            content: smartAction.spokenReply,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        void speakText(smartAction.spokenReply);
         return;
       }
 
@@ -9971,6 +10036,41 @@ export default function App() {
         settings={visualSettings}
         onToggleFeature={handleToggleVisualFeature}
         onTriggerDemoCursor={handleTriggerVisualDemo}
+      />
+      <MayraVirtualKeyboard
+        visible={virtualKeyboardOpen}
+        onClose={() => setVirtualKeyboardOpen(false)}
+        onSendToChat={(txt) => void sendMessage(txt)}
+        onCursorMove={(x, y, label) => {
+          setVisualSettings((prev) => ({ ...prev, visual_cursor: true, cursor_animation: true }));
+          setVisualCursorState({ visible: true, x, y, label });
+        }}
+      />
+      <PhoneVisionModal
+        open={phoneVisionOpen}
+        onClose={() => setPhoneVisionOpen(false)}
+        language={language}
+        onAnalysisResult={(q, analysis, spoken) => {
+          setMessages((prev) => [
+            ...prev,
+            { id: `u-cam-${Date.now()}`, role: "user", content: `[Phone Vision] ${q}`, timestamp: new Date().toISOString() },
+            { id: `a-cam-${Date.now() + 1}`, role: "assistant", content: analysis, timestamp: new Date().toISOString() },
+          ]);
+          void speakText(spoken || analysis);
+        }}
+      />
+      <FeatureGuideAndDoctor
+        open={guideDoctorState.open}
+        initialTab={guideDoctorState.tab}
+        onClose={() => setGuideDoctorState((s) => ({ ...s, open: false }))}
+        onTryCursor={handleTriggerVisualDemo}
+        onOpenKeyboard={() => setVirtualKeyboardOpen(true)}
+        onOpenVision={() => setPhoneVisionOpen(true)}
+        onOpenVoices={() => setActivePage("voice")}
+        onTryImageAnswer={() => {
+          setActivePage("chat");
+          void sendMessage("Taj Mahal kya hai aur photos dikhao");
+        }}
       />
       {ttsFallbackNotice && activePage !== "voice" && (
         <div

@@ -3098,7 +3098,7 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
 
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold" style={{ color: "var(--m-muted)" }}>
-                    Select Voice ({props.voiceModels.length} Voices · 5 Girl · 4 Boy · 1 ☠ Bhoot Darawani)
+                    Select Voice (15 Voices: 3 Hindi · 3 Japanese · 3 English Girls · 6 Boys + ☠ Hunter Mode)
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
                     {props.voiceModels.map((vm) => {

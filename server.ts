@@ -309,6 +309,7 @@ async function fetchLiveGeminiModels(overrideKey?: string | null): Promise<Array
 }
 
 export const VOICE_MODELS = [
+  // === 3 HINDI GIRL VOICES ===
   {
     id: "hindi_girl",
     label: "Swara · Hindi Girl (Warm)",
@@ -317,22 +318,35 @@ export const VOICE_MODELS = [
     geminiVoice: "Kore",
     bcp47: "hi-IN",
     gender: "female",
-    desc: "Warm, natural Indian girl voice for Hindi & Hinglish.",
+    desc: "Warm, sweet natural Indian girl voice for Hindi & Hinglish.",
     style:
-      "Warm, affectionate, soft romantic Indian girl voice speaking natural Hindi or Hinglish smoothly with gentle human closeness and crystal-clear diction without reading punctuation.",
+      "Warm, affectionate, soft natural Indian girl voice speaking smooth Hindi or Hinglish with crystal-clear diction. Never read punctuation.",
   },
   {
-    id: "english_girl",
-    label: "Aria · English Girl (Studio)",
-    language: "English",
-    pythonEngine: "edge-tts (en-US-AriaNeural)",
-    geminiVoice: "Leda",
-    bcp47: "en-US",
+    id: "romantic_girl",
+    label: "Meera · Hindi Girl (Soft)",
+    language: "Hindi",
+    pythonEngine: "edge-tts (hi-IN-SwaraNeural)",
+    geminiVoice: "Zephyr",
+    bcp47: "hi-IN",
     gender: "female",
-    desc: "Crisp, expressive modern studio woman voice.",
+    desc: "Calm, soft, soothing late-night companion voice.",
     style:
-      "Warm, charming, affectionate young woman studio voice with crisp articulation, gentle romantic warmth, and zero robotic pauses.",
+      "Velvet-soft, calming young Indian woman voice with gentle relaxed pacing, warmth, and crisp Hindi or Hinglish clarity.",
   },
+  {
+    id: "hindi_cute_girl",
+    label: "Ananya · Hindi Girl (Cute)",
+    language: "Hindi",
+    pythonEngine: "edge-tts (hi-IN-SwaraNeural)",
+    geminiVoice: "Autonoe",
+    bcp47: "hi-IN",
+    gender: "female",
+    desc: "Playful, cheerful, super cute Hindi & Hinglish girl voice.",
+    style:
+      "Cheerful, cute, bubbly young Indian girl voice with lively expressive energy and crystal-clear Hindi and Hinglish speech.",
+  },
+  // === 3 JAPANESE GIRL VOICES ===
   {
     id: "japanese_girl",
     label: "Nanami · Japanese Girl (Cute)",
@@ -341,45 +355,119 @@ export const VOICE_MODELS = [
     geminiVoice: "Aoede",
     bcp47: "ja-JP",
     gender: "female",
-    desc: "Sweet anime-inspired gentle Japanese voice.",
+    desc: "Sweet anime-inspired Japanese girl voice.",
     style:
-      "Gentle, sweet, affectionate Japanese girl voice with smooth native cadence and warm conversational intonation.",
+      "Sweet, bright, gentle young Japanese girl voice with smooth anime-style warmth and crisp natural intonation.",
   },
   {
-    id: "romantic_girl",
-    label: "Meera · Soft Romantic Girl",
-    language: "Hindi",
-    pythonEngine: "edge-tts (hi-IN-SwaraNeural)",
-    geminiVoice: "Zephyr",
-    bcp47: "hi-IN",
+    id: "japanese_soft_girl",
+    label: "Aoi · Japanese Girl (Soft)",
+    language: "Japanese",
+    pythonEngine: "edge-tts (ja-JP-NanamiNeural)",
+    geminiVoice: "Callirrhoe",
+    bcp47: "ja-JP",
     gender: "female",
-    desc: "Calm, close, soothing late-night companion voice.",
+    desc: "Quiet, silky, gentle slice-of-life Japanese voice.",
     style:
-      "Intimate, velvet-soft, calming young woman voice with relaxed gentle pacing, reassuring warmth, and silky smooth phrasing.",
+      "Gentle, silky-soft young Japanese woman voice with soothing polite tone and natural clarity.",
+  },
+  {
+    id: "japanese_bright_girl",
+    label: "Hina · Japanese Girl (Genki)",
+    language: "Japanese",
+    pythonEngine: "edge-tts (ja-JP-NanamiNeural)",
+    geminiVoice: "Erinome",
+    bcp47: "ja-JP",
+    gender: "female",
+    desc: "Energetic, cute, sparkling anime genki girl voice.",
+    style:
+      "Bright, energetic, smiling young Japanese girl voice with upbeat anime genki rhythm and clear pronunciation.",
+  },
+  // === 3 ENGLISH GIRL VOICES ===
+  {
+    id: "english_girl",
+    label: "Aria · English Girl (Studio)",
+    language: "English",
+    pythonEngine: "edge-tts (en-US-AriaNeural)",
+    geminiVoice: "Leda",
+    bcp47: "en-US",
+    gender: "female",
+    desc: "Crisp, expressive modern studio English woman voice.",
+    style:
+      "Warm, charming, modern young woman studio voice with crisp articulation and zero robotic pauses.",
   },
   {
     id: "pro_girl",
-    label: "Elena · Bold Confident Girl",
+    label: "Elena · English Girl (Bold)",
     language: "English",
     pythonEngine: "edge-tts (en-GB-SoniaNeural)",
     geminiVoice: "Despina",
     bcp47: "en-GB",
     gender: "female",
-    desc: "Sharp, confident executive assistant voice.",
+    desc: "Sharp, confident executive British-neutral voice.",
     style:
-      "Sharp, confident, poised executive woman voice with clear British-neutral articulation, crisp pacing, and commanding warmth.",
+      "Sharp, confident, poised executive woman voice with clear British-neutral articulation and commanding warmth.",
   },
   {
+    id: "english_cute_girl",
+    label: "Chloe · English Girl (Cute)",
+    language: "English",
+    pythonEngine: "edge-tts (en-US-JennyNeural)",
+    geminiVoice: "Vindemiatrix",
+    bcp47: "en-US",
+    gender: "female",
+    desc: "Friendly, bubbly, cute everyday English companion voice.",
+    style:
+      "Cute, warm, sparkling young woman voice with natural smiling energy and effortless English clarity.",
+  },
+  // === 6 CUTE & MAST MEN / BOY VOICES ===
+  {
     id: "hindi_boy",
-    label: "Aarav · Hindi Boy (Friendly)",
+    label: "Aarav · Hindi Boy (Mast)",
     language: "Hindi",
     pythonEngine: "edge-tts (hi-IN-MadhurNeural)",
     geminiVoice: "Puck",
     bcp47: "hi-IN",
     gender: "male",
-    desc: "Natural Indian male voice for Hindi & Hinglish chat.",
+    desc: "Friendly, confident Indian boy voice for Hindi & Hinglish.",
     style:
-      "Friendly, grounded, natural young Indian man voice speaking Hindi and Hinglish with energetic clarity and relaxed confidence.",
+      "Friendly, energetic, natural young Indian man voice speaking Hindi and Hinglish with relaxed clarity.",
+  },
+  {
+    id: "hindi_cute_boy",
+    label: "Kabir · Hindi Boy (Cute Smooth)",
+    language: "Hindi",
+    pythonEngine: "edge-tts (hi-IN-MadhurNeural)",
+    geminiVoice: "Achird",
+    bcp47: "hi-IN",
+    gender: "male",
+    desc: "Soft, cute, charming Indian boy companion voice.",
+    style:
+      "Charming, soft, warm young Indian guy voice with gentle friendly warmth and crisp Hindi and Hinglish diction.",
+  },
+  {
+    id: "anime_boy",
+    label: "Ren · Japanese Boy (Cool)",
+    language: "Japanese",
+    pythonEngine: "edge-tts (ja-JP-KeitaNeural)",
+    geminiVoice: "Orus",
+    bcp47: "ja-JP",
+    gender: "male",
+    desc: "Cool, composed anime hero male voice.",
+    style:
+      "Cool, composed, charismatic young Japanese male voice with calm intensity and sharp natural diction.",
+  },
+  {
+    id: "japanese_cute_boy",
+    label: "Haru · Japanese Boy (Cute)",
+    language: "Japanese",
+    pythonEngine: "edge-tts (ja-JP-KeitaNeural)",
+    geminiVoice: "Zubenelgenubi",
+    bcp47: "ja-JP",
+    gender: "male",
+    desc: "Warm, sweet, gentle anime friend boy voice.",
+    style:
+      "Warm, cute, approachable young Japanese guy voice with friendly smile and crystal-clear pacing.",
   },
   {
     id: "english_boy",
@@ -389,21 +477,9 @@ export const VOICE_MODELS = [
     geminiVoice: "Charon",
     bcp47: "en-US",
     gender: "male",
-    desc: "Deep, smooth studio male narrator voice.",
+    desc: "Smooth studio baritone narrator voice.",
     style:
-      "Smooth, warm, deep baritone young man voice with clean podcast clarity and calm conversational rhythm.",
-  },
-  {
-    id: "anime_boy",
-    label: "Ren · Anime Boy (Calm)",
-    language: "Japanese",
-    pythonEngine: "edge-tts (ja-JP-KeitaNeural)",
-    geminiVoice: "Orus",
-    bcp47: "ja-JP",
-    gender: "male",
-    desc: "Cool, composed anime protagonist male voice.",
-    style:
-      "Cool, composed, charismatic young Japanese male voice with calm intensity and sharp anime hero diction.",
+      "Smooth, warm, deep studio young man voice with clean podcast clarity and calm rhythm.",
   },
   {
     id: "command_boy",
@@ -413,21 +489,22 @@ export const VOICE_MODELS = [
     geminiVoice: "Enceladus",
     bcp47: "en-IN",
     gender: "male",
-    desc: "Authoritative deep bass Jarvis-style male voice.",
+    desc: "Deep bass Jarvis-style command male voice.",
     style:
-      "Deep, authoritative, resonant heavy bass male voice with cinematic commander precision and unmistakable gravitas.",
+      "Deep, authoritative, resonant heavy bass male voice with cinematic clarity and zero distortion.",
   },
+  // === DEDICATED HUNTER MODE VOICE ===
   {
     id: "bhoot_hunter",
-    label: "☠ Bhoot Hunter (Bahut Darawani)",
+    label: "☠ Bhoot Hunter (Clear Horror)",
     language: "Hindi",
-    pythonEngine: "edge-tts (en-US-DavisNeural + Demon DSP)",
+    pythonEngine: "edge-tts (hi-IN-MadhurNeural + Clean Dark DSP)",
     geminiVoice: "Fenrir",
     bcp47: "hi-IN",
     gender: "horror",
-    desc: "Soul-chilling deep demonic horror voice with growl & crypt echo.",
+    desc: "Clear, deep, chilling horror voice tuned so every Hindi/English word is easy to understand.",
     style:
-      "Extremely terrifying, soul-chilling, guttural supernatural demon-ghost voice echoing from a pitch-black haunted basement at 3 AM. Heavy raspy growl, agonizingly slow ominous drawl, eerie choking whispers, sudden thunderous resonance, pure cinematic horror dread.",
+      "Deep, calm, spine-chilling supernatural baritone voice speaking slowly and clearly in natural Hindi, Hinglish, or English. Keep every syllable crystal-clear, never mumble, never distort, never read punctuation or say dot dot.",
   },
 ];
 
@@ -1787,7 +1864,7 @@ async function startServer() {
         imageBase64,
         mimeType = "image/png",
         question = "Inspect this screen capture and list visible UI elements, text, and next steps.",
-        model = "gemini-4-hydrogen",
+        model = "gemini-3.5-flash-lite",
         language = "English",
       } = req.body || {};
 
@@ -4528,7 +4605,7 @@ echo "============================================================"
         VOICE_MODELS.find((v) => v.id === voiceModel) || VOICE_MODELS[1];
       const useHorrorVoice = Boolean(hauntedMode) || voiceSpec.id === "bhoot_hunter";
       const activeSpeechStyle = useHorrorVoice
-        ? "Terrifying deep supernatural demon-ghost voice speaking softly and slowly from a pitch-black basement at 3 AM. Heavy chilling chest voice, natural Hindi or English diction, eerie calm dread, never robotic, never clipping, never say dot or punctuation."
+        ? "Deep, calm, spine-chilling supernatural baritone voice speaking slowly and clearly in natural Hindi, Hinglish, or English. Keep every syllable crystal-clear, never mumble, never clip or distort, never say dot or punctuation."
         : voiceSpec.style;
       const activeVoiceName = useHorrorVoice ? "Fenrir" : voiceSpec.geminiVoice;
 
