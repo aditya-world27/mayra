@@ -2,6 +2,7 @@ import { FunctionDeclaration, Type } from "@google/genai";
 import { desktopBridge, getDesktopHelperSnapshot } from "../lib/desktopBridge";
 import { isDesktopToolName } from "../lib/desktopTools";
 import { isCapacitorAndroid } from "../lib/mobileRuntime";
+import { isHardDestructiveTool, shouldBypassToolConfirm } from "../lib/permissionPrefs";
 import {
   connectGoogleService,
   disconnectAllGoogleServices,
@@ -408,11 +409,17 @@ export async function executePluginToolCall(
     };
   }
 
-  // Safety rule: high-risk (`confirm-required`) tools can NEVER run silently on first execution
-  const needsFirstConfirm =
-    tool.riskTier === "confirm-required" && !hasToolFirstConfirmation(plugin.id, tool.name);
+  const bypassedByAlwaysAllow =
+    !isHardDestructiveTool(tool.name) && shouldBypassToolConfirm(tool.name, plugin.id);
 
-  if (perm === "ask" || needsFirstConfirm) {
+  // Safety rule: truly destructive tools ALWAYS confirm on first execution;
+  // safe click/scroll/type/open tools honor the user's Always Allow preference.
+  const needsFirstConfirm =
+    !bypassedByAlwaysAllow &&
+    tool.riskTier === "confirm-required" &&
+    !hasToolFirstConfirmation(plugin.id, tool.name);
+
+  if (!bypassedByAlwaysAllow && (perm === "ask" || needsFirstConfirm)) {
     const preview = tool.previewBuilder
       ? tool.previewBuilder(args)
       : {

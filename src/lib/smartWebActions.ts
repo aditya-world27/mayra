@@ -8,10 +8,15 @@ export interface SmartWebAction {
     | "open_guide"
     | "run_doctor"
     | "open_agents"
-    | "test_cursor";
+    | "test_cursor"
+    | "open_showcase"
+    | "close_showcase"
+    | "showcase_nav";
   label: string;
   url?: string;
   text?: string;
+  mode?: "shopping" | "visual";
+  navDir?: "next" | "prev" | "open" | "flipkart" | "amazon" | "myntra" | "images" | "detail" | "autotour" | "stop_tour";
   spokenReply: string;
 }
 
@@ -38,10 +43,115 @@ const KNOWN_WEB_APPS: Array<{ keys: string[]; label: string; url: string }> = [
   { keys: ["wikipedia", "wiki"], label: "Wikipedia", url: "https://en.wikipedia.org" },
 ];
 
-export function matchSmartWebOrUiAction(raw: string): SmartWebAction | null {
+const SHOPPING_ITEM_RE =
+  /\b(shoes?|sneakers?|joota|joote|laptops?|phones?|mobile|smartphone|headphones?|earbuds?|tws|watches?|smartwatch|ghadi|keyboard|mouse|monitor|jacket|t-?shirt|shirt|jeans|kurta|bag|backpack|chair|camera|tablet|hoodie|perfume|sunglasses|speaker)\b/i;
+
+export function matchSmartWebOrUiAction(
+  raw: string,
+  options?: { showcaseOpen?: boolean }
+): SmartWebAction | null {
   const original = (raw || "").trim();
   const q = original.toLowerCase();
   if (!q) return null;
+
+  // Smart Visual Showcase follow-up commands (active when tour is open, or explicit Hinglish phrases)
+  if (/(showcase|tour|visual\s+finder)\s*(band\s+karo|close|hide|hatao)|close\s+(showcase|tour)/i.test(q)) {
+    return {
+      type: "close_showcase",
+      label: "Close Smart Showcase",
+      spokenReply: "Smart visual tour band kar diya hai.",
+    };
+  }
+  if (
+    options?.showcaseOpen ||
+    /\b(dusra\s+dikhao|doosra\s+dikhao|agla\s+dikhao|aur\s+dikhao|next\s+dikhao|next\s+option|auto\s+tour)\b/i.test(q)
+  ) {
+    if (/\b(dusra|doosra|agla|next|aur\s+dikhao|another|next\s+one|next\s+option|dusre)\b/i.test(q)) {
+      return {
+        type: "showcase_nav",
+        navDir: "next",
+        label: "Next Item",
+        spokenReply: "Agla option scroll karke open kar rahi hoon.",
+      };
+    }
+    if (/\b(pichla|previous|prev|peeche|back|last\s+option)\b/i.test(q)) {
+      return {
+        type: "showcase_nav",
+        navDir: "prev",
+        label: "Previous Item",
+        spokenReply: "Pichla option dikha rahi hoon.",
+      };
+    }
+    if (/\b(auto\s+tour|auto\s+browse|sab\s+dikhao)\b/i.test(q)) {
+      return {
+        type: "showcase_nav",
+        navDir: "autotour",
+        label: "Start Auto Tour",
+        spokenReply: "Auto tour chalu kar diya hai.",
+      };
+    }
+    if (options?.showcaseOpen) {
+      if (/\b(detail|details|aur\s+batao|explain|samjhao|feature|features|spec|specs)\b/i.test(q)) {
+        return {
+          type: "showcase_nav",
+          navDir: "detail",
+          label: "Explain Details",
+          spokenReply: "Is option ki detail bata rahi hoon.",
+        };
+      }
+      if (/\b(flipkart)\b/i.test(q)) {
+        return {
+          type: "showcase_nav",
+          navDir: "flipkart",
+          label: "Open on Flipkart",
+          spokenReply: "Flipkart par open kar rahi hoon.",
+        };
+      }
+      if (/\b(amazon)\b/i.test(q)) {
+        return {
+          type: "showcase_nav",
+          navDir: "amazon",
+          label: "Open on Amazon",
+          spokenReply: "Amazon par open kar rahi hoon.",
+        };
+      }
+      if (/\b(myntra)\b/i.test(q)) {
+        return {
+          type: "showcase_nav",
+          navDir: "myntra",
+          label: "Open on Myntra",
+          spokenReply: "Myntra par open kar rahi hoon.",
+        };
+      }
+      if (/\b(open\s+karo|isko\s+kholo|ise\s+kholo|buy|khareed|website\s+kholo|link\s+kholo)\b/i.test(q)) {
+        return {
+          type: "showcase_nav",
+          navDir: "open",
+          label: "Open Store Page",
+          spokenReply: "Is option ka website page open kar rahi hoon.",
+        };
+      }
+    }
+  }
+
+  // Smart Shopping / Visual Product Tour ("shoes dikhao", "show me running shoes", "best laptop dikhao", "earbuds search karo")
+  const hasShopItem = SHOPPING_ITEM_RE.test(q);
+  const wantsShowOrSearch =
+    /\b(dikhao|dikha|show|photo|image|pic|search|khareed|buy|price|best|sasta|recommend|compare|scroll|find|dhundho|dhoondo)\b/i.test(q);
+  if (hasShopItem && wantsShowOrSearch && !/\b(flipkart|amazon)\s+(par|pe|mein|on)\b/i.test(q)) {
+    const cleaned = q
+      .replace(/\b(mujhe|please|dikhao|dikha|show|me|karo|bhai|yaar|photo|photos|image|images|pic|search|scroll|karke|open|aur|detail|details|batao|ek|achha|ache|acche|wala|wale)\b/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const finalQuery = cleaned.length >= 3 ? cleaned : (q.match(SHOPPING_ITEM_RE)?.[0] || "shoes");
+    return {
+      type: "open_showcase",
+      mode: "shopping",
+      text: finalQuery,
+      label: `Smart Shop Tour: ${finalQuery}`,
+      spokenReply: `"${finalQuery}" search karke scroll kar rahi hoon — abhi options khol kar detail mein dikhati hoon.`,
+    };
+  }
 
   // AI Cursor commands
   if (/(cursor\s+(demo|test|chalao|move|dikhao)|test\s+(ai\s+)?cursor|show\s+(ai\s+)?cursor|khud\s+ka\s+cursor)/i.test(q)) {

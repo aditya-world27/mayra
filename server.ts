@@ -4502,7 +4502,7 @@ echo "============================================================"
   const TTS_CACHE_MAX_CHARS = 260;
   let ttsCooldownUntil = 0;
 
-  // Real key-free visual search endpoint (Wikimedia/Wikipedia images + summaries + official page links)
+  // Real key-free visual search endpoint (Wikipedia + Wikimedia Commons photos, highlights & store links)
   app.get("/api/visual-search", optionalAuth, async (req: AuthRequest, res: Response) => {
     const rawQ = String(req.query.q || "").trim();
     if (!rawQ || rawQ.length < 2) {
@@ -4510,47 +4510,186 @@ echo "============================================================"
       return;
     }
     const q = rawQ.slice(0, 120);
+    const mode = String(req.query.mode || "").toLowerCase();
+    const isShopping =
+      mode === "shopping" ||
+      /\b(shoes?|sneakers?|joota|joote|running|sports?\s+shoes|laptops?|phones?|mobile|smartphone|headphones?|earbuds?|tws|watches?|smartwatch|ghadi|keyboard|mouse|monitor|jacket|t-?shirt|shirt|jeans|kurta|bag|backpack|chair|camera|tablet|hoodie|perfume|sunglasses|speaker|bottle|desk)\b/i.test(
+        q
+      );
+
+    const buildStoreLinks = (term: string) => {
+      const enc = encodeURIComponent(term);
+      return [
+        { label: "Flipkart", url: `https://www.flipkart.com/search?q=${enc}`, kind: "flipkart" },
+        { label: "Amazon", url: `https://www.amazon.in/s?k=${enc}`, kind: "amazon" },
+        { label: "Myntra", url: `https://www.myntra.com/${enc.replace(/%20/g, "-")}`, kind: "myntra" },
+        { label: "Google Images", url: `https://www.google.com/search?tbm=isch&q=${enc}`, kind: "images" },
+        { label: "YouTube Reviews", url: `https://www.youtube.com/results?search_query=${enc}%20review`, kind: "youtube" },
+      ];
+    };
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 5500);
     try {
-      const url = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=4&prop=pageimages|extracts|info&piprop=thumbnail&pithumbsize=560&exintro=1&explaintext=1&exchars=240&inprop=url&format=json&origin=*`;
-      const wpRes = await fetch(url, {
-        signal: controller.signal,
-        headers: { "User-Agent": "MAYRA-AI-Assistant/1.0" },
-      });
-      if (!wpRes.ok) {
-        res.json({ ok: false, query: q, items: [] });
-        return;
-      }
-      const data = (await wpRes.json()) as {
-        query?: {
-          pages?: Record<
-            string,
-            {
-              pageid?: number;
-              title?: string;
-              extract?: string;
-              fullurl?: string;
-              index?: number;
-              thumbnail?: { source?: string; width?: number; height?: number };
-            }
-          >;
-        };
+      const wpUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=6&prop=pageimages|extracts|info&piprop=thumbnail&pithumbsize=640&exintro=1&explaintext=1&exchars=320&inprop=url&format=json&origin=*`;
+      const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrnamespace=6&gsrlimit=8&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=640&format=json&origin=*`;
+
+      const [wpResp, commonsResp] = await Promise.allSettled([
+        fetch(wpUrl, {
+          signal: controller.signal,
+          headers: { "User-Agent": "MAYRA-AI-Assistant/1.0" },
+        }),
+        isShopping
+          ? fetch(commonsUrl, {
+              signal: controller.signal,
+              headers: { "User-Agent": "MAYRA-AI-Assistant/1.0" },
+            })
+          : Promise.resolve(null),
+      ]);
+
+      type VisualItemOut = {
+        id: string;
+        title: string;
+        summary: string;
+        imageUrl: string | null;
+        url: string;
+        source: string;
+        highlights: string[];
+        storeLinks?: Array<{ label: string; url: string; kind: string }>;
       };
-      const pages = Object.values(data.query?.pages || {})
-        .sort((a, b) => (a.index ?? 99) - (b.index ?? 99))
-        .slice(0, 4)
-        .map((p) => ({
-          id: String(p.pageid || p.title || Math.random()),
-          title: String(p.title || q),
-          summary: String(p.extract || "").trim(),
-          imageUrl: p.thumbnail?.source || null,
-          url: p.fullurl || `https://en.wikipedia.org/wiki/${encodeURIComponent(String(p.title || q))}`,
-          source: "Wikipedia",
-        }));
-      res.json({ ok: true, query: q, items: pages });
+
+      const items: VisualItemOut[] = [];
+      const seenImages = new Set<string>();
+
+      if (wpResp.status === "fulfilled" && wpResp.value.ok) {
+        const data = (await wpResp.value.json()) as {
+          query?: {
+            pages?: Record<
+              string,
+              {
+                pageid?: number;
+                title?: string;
+                extract?: string;
+                fullurl?: string;
+                index?: number;
+                thumbnail?: { source?: string };
+              }
+            >;
+          };
+        };
+        const pages = Object.values(data.query?.pages || {})
+          .sort((a, b) => (a.index ?? 99) - (b.index ?? 99))
+          .slice(0, 6);
+        for (const p of pages) {
+          const title = String(p.title || q);
+          const rawExtract = String(p.extract || "").trim();
+          const img = p.thumbnail?.source || null;
+          if (img) seenImages.add(img);
+          const sentences = rawExtract
+            .split(/(?<=[.!?])\s+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length > 18)
+            .slice(0, 3);
+          items.push({
+            id: `wp-${String(p.pageid || title)}`,
+            title,
+            summary: rawExtract || `Overview and visual details for ${title}.`,
+            imageUrl: img,
+            url: p.fullurl || `https://en.wikipedia.org/wiki/${encodeURIComponent(title)}`,
+            source: "Wikipedia",
+            highlights:
+              sentences.length > 0
+                ? sentences
+                : [
+                    `Topic matched for "${q}"`,
+                    isShopping ? "Compare live prices & ratings on Flipkart or Amazon" : "Open source article for deeper facts",
+                  ],
+            storeLinks: isShopping ? buildStoreLinks(title) : undefined,
+          });
+        }
+      }
+
+      if (commonsResp.status === "fulfilled" && commonsResp.value && commonsResp.value.ok) {
+        const cData = (await commonsResp.value.json()) as {
+          query?: {
+            pages?: Record<
+              string,
+              {
+                pageid?: number;
+                title?: string;
+                imageinfo?: Array<{
+                  thumburl?: string;
+                  url?: string;
+                  mime?: string;
+                  descriptionurl?: string;
+                  extmetadata?: {
+                    ImageDescription?: { value?: string };
+                    ObjectName?: { value?: string };
+                  };
+                }>;
+              }
+            >;
+          };
+        };
+        const cPages = Object.values(cData.query?.pages || {});
+        for (const p of cPages) {
+          const info = p.imageinfo?.[0];
+          if (!info) continue;
+          const mime = String(info.mime || "");
+          if (!/^image\/(jpeg|jpg|png|webp)$/i.test(mime)) continue;
+          const imgUrl = info.thumburl || info.url || null;
+          if (!imgUrl || seenImages.has(imgUrl)) continue;
+          seenImages.add(imgUrl);
+          const cleanTitle = String(p.title || q)
+            .replace(/^File:/i, "")
+            .replace(/\.[a-z0-9]+$/i, "")
+            .replace(/[_-]+/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 68);
+          const rawDesc = String(info.extmetadata?.ImageDescription?.value || "")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 260);
+          if (!cleanTitle || cleanTitle.length < 3) continue;
+          items.push({
+            id: `cm-${String(p.pageid || cleanTitle)}`,
+            title: cleanTitle,
+            summary: rawDesc || `Real photo match for "${q}" — inspect details and compare live listings on Flipkart, Amazon & Myntra.`,
+            imageUrl: imgUrl,
+            url: info.descriptionurl || `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(cleanTitle)}`,
+            source: "Wikimedia Commons",
+            highlights: [
+              rawDesc ? rawDesc.slice(0, 120) : `Visual style reference matching "${q}"`,
+              "Check exact size chart, sole/build material & customer reviews before ordering",
+              "Compare live INR price & delivery ETA across Flipkart, Amazon & Myntra",
+            ],
+            storeLinks: buildStoreLinks(`${q} ${cleanTitle.split(" ").slice(0, 3).join(" ")}`),
+          });
+          if (items.length >= 6) break;
+        }
+      }
+
+      // Prioritize items that actually have real images first so the visual tour pops immediately
+      items.sort((a, b) => Number(Boolean(b.imageUrl)) - Number(Boolean(a.imageUrl)));
+      const finalItems = items.slice(0, 6);
+
+      res.json({
+        ok: true,
+        query: q,
+        mode: isShopping ? "shopping" : "visual",
+        storeLinks: isShopping ? buildStoreLinks(q) : undefined,
+        items: finalItems,
+      });
     } catch {
-      res.json({ ok: false, query: q, items: [] });
+      res.json({
+        ok: false,
+        query: q,
+        mode: isShopping ? "shopping" : "visual",
+        storeLinks: isShopping ? buildStoreLinks(q) : undefined,
+        items: [],
+      });
     } finally {
       clearTimeout(timer);
     }

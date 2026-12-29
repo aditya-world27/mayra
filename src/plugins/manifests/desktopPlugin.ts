@@ -27,12 +27,12 @@ const DESKTOP_RISK_TIERS: Record<string, PluginRiskTier> = {
   desktop_delete_path: "confirm-required",
   desktop_write_file: "confirm-required",
   desktop_organize_dir: "confirm-required",
-  desktop_clipboard_write: "confirm-required",
-  desktop_type_text: "confirm-required",
-  desktop_press_key: "confirm-required",
-  desktop_click: "confirm-required",
+  desktop_clipboard_write: "reversible",
+  desktop_type_text: "reversible",
+  desktop_press_key: "reversible",
+  desktop_click: "reversible",
   desktop_browser_task: "reversible",
-  desktop_automation_routines: "confirm-required",
+  desktop_automation_routines: "reversible",
   desktop_run_shell: "confirm-required",
 };
 

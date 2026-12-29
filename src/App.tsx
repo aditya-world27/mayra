@@ -19,6 +19,13 @@ import { MayraHudWidget } from "./components/MayraHudWidget";
 import { MayraVirtualKeyboard } from "./components/MayraVirtualKeyboard";
 import { PhoneVisionModal } from "./components/PhoneVisionModal";
 import { FeatureGuideAndDoctor, type GuideDoctorTab } from "./components/FeatureGuideAndDoctor";
+import { SmartWebShowcase, type SmartShowcaseState } from "./components/SmartWebShowcase";
+import {
+  allowAllSafeDesktopTools,
+  allowToolAlways,
+  isHardDestructiveTool,
+  shouldBypassDesktopEndpointConfirm,
+} from "./lib/permissionPrefs";
 import { matchSmartWebOrUiAction, openWebAppSafely } from "./lib/smartWebActions";
 import {
   attachGlobalAudioUnlockListeners,
@@ -261,8 +268,10 @@ import {
 import { registerPluginMemoryBridge } from "./plugins/manifests/memoryPlugin";
 import { registerPluginVoiceBridge } from "./plugins/manifests/voicePlugin";
 import {
+  markToolFirstConfirmed,
   registerPluginConfirmHandler,
   registerPluginSmartActivityBridge,
+  setToolPermission,
 } from "./plugins/store";
 import { PluginConfirmationRequest } from "./plugins/types";
 
@@ -819,6 +828,30 @@ export default function App() {
   });
   const [visualShapes, setVisualShapes] = useState<OverlayShape[]>([]);
   const [visualCard, setVisualCard] = useState<ExplanationCardData | null>(null);
+  const [smartShowcase, setSmartShowcase] = useState<SmartShowcaseState | null>(null);
+  const smartShowcaseOpenRef = useRef(false);
+  useEffect(() => {
+    smartShowcaseOpenRef.current = Boolean(smartShowcase?.open);
+  }, [smartShowcase?.open]);
+  useEffect(() => {
+    const onOpenShowcase = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ query?: string; mode?: "shopping" | "visual" }>).detail;
+      if (!detail?.query) return;
+      setVisualSettings((prev) => ({
+        ...prev,
+        visual_cursor: true,
+        cursor_animation: true,
+        screen_overlay: true,
+      }));
+      setSmartShowcase({
+        open: true,
+        query: detail.query,
+        mode: detail.mode || "shopping",
+      });
+    };
+    window.addEventListener("mayra:open-showcase", onOpenShowcase);
+    return () => window.removeEventListener("mayra:open-showcase", onOpenShowcase);
+  }, []);
   const handleClearVisualOverlay = useCallback(() => {
     setVisualCard(null);
     setVisualShapes([]);
@@ -2086,6 +2119,9 @@ export default function App() {
     });
 
     registerDesktopConfirmationHandler((prompt) => {
+      if (shouldBypassDesktopEndpointConfirm(prompt.endpoint, prompt.riskLevel)) {
+        return Promise.resolve(true);
+      }
       const queued = desktopSafetyQueueRef.current
         .catch(() => true)
         .then(
@@ -4466,10 +4502,30 @@ export default function App() {
       }
 
       // Smart Zero-LLM Web Apps, Virtual Keyboard, Phone Webcam, Guide & Self-Doctor router
-      const smartAction = matchSmartWebOrUiAction(prompt);
+      const smartAction = matchSmartWebOrUiAction(prompt, {
+        showcaseOpen: smartShowcaseOpenRef.current,
+      });
       if (smartAction) {
         if (!overrideText) setInputText("");
-        if (smartAction.type === "open_keyboard") {
+        if (smartAction.type === "open_showcase" && smartAction.text) {
+          setVisualSettings((prev) => ({
+            ...prev,
+            visual_cursor: true,
+            cursor_animation: true,
+            screen_overlay: true,
+          }));
+          setSmartShowcase({
+            open: true,
+            query: smartAction.text,
+            mode: smartAction.mode || "shopping",
+          });
+        } else if (smartAction.type === "close_showcase") {
+          setSmartShowcase(null);
+        } else if (smartAction.type === "showcase_nav" && smartAction.navDir) {
+          window.dispatchEvent(
+            new CustomEvent("mayra:showcase-nav", { detail: { dir: smartAction.navDir } })
+          );
+        } else if (smartAction.type === "open_keyboard") {
           setVirtualKeyboardOpen(true);
         } else if (smartAction.type === "close_keyboard") {
           setVirtualKeyboardOpen(false);
@@ -4506,7 +4562,9 @@ export default function App() {
             timestamp: new Date().toISOString(),
           },
         ]);
-        void speakText(smartAction.spokenReply);
+        if (smartAction.type !== "open_showcase" && smartAction.type !== "showcase_nav") {
+          void speakText(smartAction.spokenReply);
+        }
         return;
       }
 
@@ -8376,7 +8434,7 @@ export default function App() {
                 <span>Emergency Stop Bridge</span>
               </button>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => desktopSafetyPrompt.resolve(false)}
@@ -8384,6 +8442,18 @@ export default function App() {
                 >
                   Block / Cancel
                 </button>
+                {desktopSafetyPrompt.prompt.riskLevel !== "high" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      allowAllSafeDesktopTools();
+                      desktopSafetyPrompt.resolve(true);
+                    }}
+                    className="px-3.5 py-2 rounded-lg text-xs font-bold cursor-pointer border border-emerald-400/50 bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-100"
+                  >
+                    Always Allow Safe
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => desktopSafetyPrompt.resolve(true)}
@@ -8498,30 +8568,90 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => pendingPluginConfirm.resolve(false)}
-                className="px-3 py-1.5 rounded-lg text-xs border cursor-pointer hover:bg-white/5"
-                style={{ borderColor: "var(--m-border)" }}
-              >
-                Deny
-              </button>
-              <button
-                type="button"
-                onClick={() => pendingPluginConfirm.resolve(true)}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer"
-                style={{
-                  backgroundColor:
-                    pendingPluginConfirm.req.riskTier === "confirm-required"
-                      ? "#ef4444"
-                      : "var(--m-accent)",
-                  color:
-                    pendingPluginConfirm.req.riskTier === "confirm-required" ? "#ffffff" : "#0b0b0f",
-                }}
-              >
-                Allow Action
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {!isHardDestructiveTool(pendingPluginConfirm.req.toolName) &&
+              pendingPluginConfirm.req.pluginId === "desktop" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    allowAllSafeDesktopTools();
+                    setToolPermission(
+                      pendingPluginConfirm.req.pluginId,
+                      pendingPluginConfirm.req.toolName,
+                      "always_allow"
+                    );
+                    markToolFirstConfirmed(
+                      pendingPluginConfirm.req.pluginId,
+                      pendingPluginConfirm.req.toolName
+                    );
+                    pendingPluginConfirm.resolve(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/30 text-sky-100"
+                >
+                  Always Allow All Safe Desktop
+                </button>
+              ) : (
+                <span className="text-[10px]" style={{ color: "var(--m-muted)" }}>
+                  {isHardDestructiveTool(pendingPluginConfirm.req.toolName)
+                    ? "High-risk action always asks."
+                    : ""}
+                </span>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => pendingPluginConfirm.resolve(false)}
+                  className="px-3 py-1.5 rounded-lg text-xs border cursor-pointer hover:bg-white/5"
+                  style={{ borderColor: "var(--m-border)" }}
+                >
+                  Deny
+                </button>
+                {!isHardDestructiveTool(pendingPluginConfirm.req.toolName) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      allowToolAlways(pendingPluginConfirm.req.toolName);
+                      setToolPermission(
+                        pendingPluginConfirm.req.pluginId,
+                        pendingPluginConfirm.req.toolName,
+                        "always_allow"
+                      );
+                      markToolFirstConfirmed(
+                        pendingPluginConfirm.req.pluginId,
+                        pendingPluginConfirm.req.toolName
+                      );
+                      pendingPluginConfirm.resolve(true);
+                    }}
+                    className="px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer border border-emerald-400/50 bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-100"
+                  >
+                    Always Allow
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isHardDestructiveTool(pendingPluginConfirm.req.toolName)) {
+                      markToolFirstConfirmed(
+                        pendingPluginConfirm.req.pluginId,
+                        pendingPluginConfirm.req.toolName
+                      );
+                    }
+                    pendingPluginConfirm.resolve(true);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      pendingPluginConfirm.req.riskTier === "confirm-required"
+                        ? "#ef4444"
+                        : "var(--m-accent)",
+                    color:
+                      pendingPluginConfirm.req.riskTier === "confirm-required" ? "#ffffff" : "#0b0b0f",
+                  }}
+                >
+                  Allow Action
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -10108,6 +10238,16 @@ export default function App() {
           setActivePage("chat");
           void sendMessage("Taj Mahal kya hai aur photos dikhao");
         }}
+      />
+      <SmartWebShowcase
+        state={smartShowcase}
+        onClose={() => setSmartShowcase(null)}
+        onSpeak={(text) => {
+          void speakText(text);
+        }}
+        onChangeQuery={(nextQuery, mode) =>
+          setSmartShowcase({ open: true, query: nextQuery, mode })
+        }
       />
       {ttsFallbackNotice && activePage !== "voice" && (
         <div

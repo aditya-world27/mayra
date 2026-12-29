@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { PageId } from "../types/mayra";
+import { shouldBypassToolConfirm } from "../lib/permissionPrefs";
 import {
   CustomPluginJsonSpec,
   PluginActivityEntry,
@@ -200,8 +201,14 @@ export function getToolPermission(
   riskTier: "read" | "reversible" | "confirm-required"
 ): ToolPermissionMode {
   const saved = currentState.toolPermissions[pluginId]?.[toolName];
-  if (saved === "always_allow" || saved === "ask" || saved === "disabled") {
-    return saved;
+  if (saved === "disabled") return "disabled";
+  if (saved === "always_allow") return "always_allow";
+  if (saved === "ask") {
+    if (shouldBypassToolConfirm(toolName, pluginId)) return "always_allow";
+    return "ask";
+  }
+  if (shouldBypassToolConfirm(toolName, pluginId)) {
+    return "always_allow";
   }
   return getDefaultToolPermission(riskTier);
 }

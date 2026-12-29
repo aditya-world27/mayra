@@ -306,15 +306,37 @@ export const VisualExplainerCard: React.FC<{
           </div>
           <div className="text-[11px] text-slate-400 truncate mt-0.5">{payload.subtitle}</div>
         </div>
-        <button
-          type="button"
-          onClick={() => handlePointCursorHere(payload.title)}
-          className="shrink-0 px-2.5 py-1 rounded-md border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-[10px] font-semibold text-sky-100 flex items-center gap-1 cursor-pointer transition-colors"
-          title="Glide MAYRA AI Cursor to highlight this card"
-        >
-          <MousePointer2 className="w-3 h-3" />
-          <span>Point Cursor</span>
-        </button>
+        <div className="shrink-0 flex items-center gap-1.5">
+          {(payload.kind === "shopping" || payload.kind === "web_visual") && (
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent("mayra:open-showcase", {
+                    detail: {
+                      query: payload.query,
+                      mode: payload.kind === "shopping" ? "shopping" : "visual",
+                    },
+                  })
+                )
+              }
+              className="px-2.5 py-1 rounded-md border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-[10px] font-semibold text-amber-100 flex items-center gap-1 cursor-pointer transition-colors"
+              title="Open autonomous scroll & AI Cursor product tour"
+            >
+              <ShoppingBag className="w-3 h-3" />
+              <span>Interactive Tour</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => handlePointCursorHere(payload.title)}
+            className="shrink-0 px-2.5 py-1 rounded-md border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-[10px] font-semibold text-sky-100 flex items-center gap-1 cursor-pointer transition-colors"
+            title="Glide MAYRA AI Cursor to highlight this card"
+          >
+            <MousePointer2 className="w-3 h-3" />
+            <span>Point Cursor</span>
+          </button>
+        </div>
       </div>
 
       <div className="p-3.5 space-y-3">
