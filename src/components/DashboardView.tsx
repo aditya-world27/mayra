@@ -548,7 +548,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               className="px-3.5 py-1.5 rounded-lg bg-white text-slate-950 hover:bg-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Zap className="w-3.5 h-3.5" />
-              <span>{POWER_500_COUNT}+ Voice Features</span>
+              <span>{POWER_500_COUNT} Voice Features</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("mayra:visual-demo"))}
+              className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/50 text-xs font-semibold text-sky-100 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Watch MAYRA's animated AI cursor glide across your screen"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-sky-300" />
+              <span>Test AI Cursor</span>
             </button>
             {quickChips.map((chip) => {
               const Icon = chip.icon;

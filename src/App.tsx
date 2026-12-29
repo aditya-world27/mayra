@@ -745,6 +745,7 @@ export default function App() {
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [voiceSessionState, setVoiceSessionState] = useState<VoiceSessionState>("INACTIVE");
   const [voiceError, setVoiceError] = useState("");
+  const [ttsFallbackNotice, setTtsFallbackNotice] = useState<string | null>(null);
   const [micDiagnostics, setMicDiagnostics] = useState<MicDiagnostics | null>(null);
   const [selectedMicDeviceId, setSelectedMicDeviceId] = useState<string>(() =>
     readStored("mayra_selected_mic_id", "")
@@ -849,12 +850,19 @@ export default function App() {
       visual_cursor: true,
       screen_overlay: true,
       visual_explanation: true,
+      cursor_animation: true,
     };
     saveVisualSettings(nextSettings);
     setVisualSettings(nextSettings);
-    const targetX = Math.max(140, Math.round(window.innerWidth * 0.56));
-    const targetY = Math.max(150, Math.round(window.innerHeight * 0.34));
-    setVisualCursorState({ visible: true, x: 160, y: 160, label: "Gliding..." });
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const startX = Math.max(48, Math.round(w * 0.14));
+    const startY = Math.max(70, Math.round(h * 0.22));
+    const midX = Math.max(120, Math.round(w * 0.36));
+    const midY = Math.max(120, Math.round(h * 0.56));
+    const targetX = Math.max(140, Math.round(w * 0.58));
+    const targetY = Math.max(150, Math.round(h * 0.34));
+    setVisualCursorState({ visible: true, x: startX, y: startY, label: "Starting AI Cursor..." });
     setVisualShapes([
       {
         kind: "rect",
@@ -862,28 +870,28 @@ export default function App() {
         y: targetY - 34,
         width: 190,
         height: 68,
-        label: "Highlighted Region",
+        label: "Target Region",
         color: "#38bdf8",
       },
       {
         kind: "arrow",
-        x1: 200,
-        y1: 190,
+        x1: midX,
+        y1: midY,
         x2: targetX - 104,
-        y2: targetY,
+        y2: targetY + 10,
         label: "Look here",
         color: "#34d399",
       },
     ]);
     setVisualCard({
       id: `demo_${Date.now()}`,
-      title: "Visual Intelligence Preview",
+      title: "AI Cursor Active",
       summary:
-        "Independent AI cursor and click-through overlay are active without moving your real mouse pointer.",
+        "Independent AI cursor gliding across your screen without moving your real mouse pointer.",
       facts: [
-        "All buttons below remain clickable (pointer-events-none).",
+        "All buttons below remain clickable (click-through overlay).",
         "Press Ctrl + Alt + H anytime to toggle the Mini HUD.",
-        "Core Edge TTS, voices, and Hunter Mode are unchanged.",
+        "Say 'hide cursor' or click X to dismiss anytime.",
       ],
       specs: [
         { label: "Privacy Mode", value: nextSettings.screen_privacy_mode ? "ON" : "OFF" },
@@ -891,9 +899,17 @@ export default function App() {
       ],
     });
     window.setTimeout(() => {
-      setVisualCursorState({ visible: true, x: targetX, y: targetY, label: "Target element" });
-    }, 100);
+      setVisualCursorState({ visible: true, x: midX, y: midY, label: "Scanning screen..." });
+    }, 320);
+    window.setTimeout(() => {
+      setVisualCursorState({ visible: true, x: targetX, y: targetY, label: "Target locked!" });
+    }, 1050);
   }, [visualSettings]);
+  useEffect(() => {
+    const onVisualDemo = () => handleTriggerVisualDemo();
+    window.addEventListener("mayra:visual-demo", onVisualDemo);
+    return () => window.removeEventListener("mayra:visual-demo", onVisualDemo);
+  }, [handleTriggerVisualDemo]);
   const handleRunVisualCommand = useCallback(
     (rawCommand: string): string => {
       const parsed = previewVoiceIntent(rawCommand);
@@ -2989,6 +3005,7 @@ export default function App() {
           const blob = await res.blob();
           if (speakReqIdRef.current !== myReqId) return;
           storeInClientCache(blob);
+          setTtsFallbackNotice(null);
           if (await playAudioBlobWithLipSync(blob)) {
             return;
           }
@@ -2997,9 +3014,10 @@ export default function App() {
         const fallbackJson = await res.json().catch(() => null);
         if (speakReqIdRef.current !== myReqId) return;
         if (fallbackJson?.fallbackBrowserTTS && !isHaunted) {
-          const reasonText = String(fallbackJson?.reason || "");
+          const reasonText = String(fallbackJson?.reason || "Server voice unavailable");
           const isHardLimit = /key missing|quota|cooldown|exhausted|invalid/i.test(reasonText);
           ttsSkipServerUntilRef.current = Date.now() + (isHardLimit ? 90 * 1000 : 20 * 1000);
+          setTtsFallbackNotice(`Browser voice fallback active (${reasonText}).`);
         }
         if (fallbackJson?.cleanText) {
           speakWithBrowserFallback(fallbackJson.cleanText, effLang, onEnd, { ...opts, voiceModel: mappedVoiceModel });
@@ -3034,6 +3052,9 @@ export default function App() {
       }
 
       if (speakReqIdRef.current === myReqId) {
+        if (!isHaunted) {
+          setTtsFallbackNotice("Browser voice fallback active (server TTS timed out or offline).");
+        }
         speakWithBrowserFallback(clean, effLang, onEnd, { ...opts, voiceModel: mappedVoiceModel });
       }
     },
@@ -4329,7 +4350,65 @@ export default function App() {
         return;
       }
 
-      // Instant Zero-LLM 1,000+ Unique Voice Feature Router (English + Hinglish, <1ms match)
+      // Phase 3 & 4 Instant Commands: Emergency STOP, AI Cursor, and 3D Avatar Actions
+      const lowCmd = prompt.trim().toLowerCase();
+      if (/^(?:stop|ruko|band\s+karo|stop\s+screen|emergency\s+stop)$/i.test(lowCmd)) {
+        window.dispatchEvent(new CustomEvent("mayra:live-agent-stop"));
+        handleInterruptCall();
+        stopSpeaking();
+        if (!overrideText) setInputText("");
+        return;
+      }
+      if (/^(?:dance\s+band\s+karo|stop\s+dance|stop\s+dancing|band\s+karo\s+dance)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        setActivePage("voice");
+        window.dispatchEvent(new CustomEvent("mayra:avatar-command", { detail: { action: "idle", show: true } }));
+        if (autoSpeak || inVoiceCallRef.current) void speakText("Okay, stopping dance.");
+        return;
+      }
+      if (/^(?:dance|dance\s+karo|naacho|nacho|nach|start\s+dancing)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        setActivePage("voice");
+        window.dispatchEvent(new CustomEvent("mayra:avatar-command", { detail: { action: "dance", show: true } }));
+        if (autoSpeak || inVoiceCallRef.current) void speakText("Chalo dance karte hain!");
+        return;
+      }
+      if (/^(?:wave|wave\s+karo|haath\s+hilao)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        setActivePage("voice");
+        window.dispatchEvent(new CustomEvent("mayra:avatar-command", { detail: { action: "wave", show: true } }));
+        return;
+      }
+      if (/^(?:spin|spin\s+karo|ghoom\s+jao|ghoomo)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        setActivePage("voice");
+        window.dispatchEvent(new CustomEvent("mayra:avatar-command", { detail: { action: "spin", show: true } }));
+        return;
+      }
+      if (/^(?:jump|jump\s+karo|koodo)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        setActivePage("voice");
+        window.dispatchEvent(new CustomEvent("mayra:avatar-command", { detail: { action: "jump", show: true } }));
+        return;
+      }
+      if (/^(?:show\s+3d\s+avatar|3d\s+avatar|open\s+avatar|avatar\s+dikhao)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        setActivePage("voice");
+        window.dispatchEvent(new CustomEvent("mayra:avatar-command", { detail: { show: true } }));
+        return;
+      }
+      if (/^(?:test\s+cursor|cursor\s+dikhao|show\s+cursor|ai\s+cursor)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        handleTriggerVisualDemo();
+        return;
+      }
+      if (/^(?:hide\s+cursor|cursor\s+band\s+karo|clear\s+overlay)$/i.test(lowCmd)) {
+        if (!overrideText) setInputText("");
+        handleClearVisualOverlay();
+        return;
+      }
+
+      // Instant Zero-LLM 1,000 Unique Voice Feature Router (English + Hinglish, <1ms match)
       const isCustomSongReq =
         /^(?:play|chalao|bajao|lagao|sunao)\s+.+/i.test(prompt) &&
         /\b(?:song|music|gaana|gana|track|video|youtube|bhajan|rap|lofi|lo-fi|beats)\b/i.test(prompt) &&
@@ -9090,6 +9169,16 @@ export default function App() {
               onChangeVoicePitch={setVoicePitch}
               voiceVolume={voiceVolume}
               onChangeVoiceVolume={setVoiceVolume}
+              onSendVideoFrame={(base64Jpeg) =>
+                Boolean(liveClientRef.current?.sendVideoFrame(base64Jpeg))
+              }
+              onEmergencyStop={() => {
+                handleInterruptCall();
+                stopSpeaking();
+                setCallStatus("Stopped by emergency STOP.");
+              }}
+              ttsFallbackNotice={ttsFallbackNotice}
+              onDismissTtsFallback={() => setTtsFallbackNotice(null)}
             />
           )}
 
@@ -9872,6 +9961,22 @@ export default function App() {
         onToggleFeature={handleToggleVisualFeature}
         onTriggerDemoCursor={handleTriggerVisualDemo}
       />
+      {ttsFallbackNotice && activePage !== "voice" && (
+        <div
+          role="status"
+          className="fixed bottom-4 left-4 z-[110] max-w-sm px-3 py-2 rounded-xl border border-amber-400/45 bg-amber-950/90 text-amber-100 text-[11px] flex items-center gap-2 shadow-xl"
+        >
+          <span className="truncate">{ttsFallbackNotice}</span>
+          <button
+            type="button"
+            onClick={() => setTtsFallbackNotice(null)}
+            className="text-amber-200 hover:text-white font-bold cursor-pointer shrink-0"
+            aria-label="Dismiss voice notice"
+          >
+            ×
+          </button>
+        </div>
+      )}
     </div>
   );
 }

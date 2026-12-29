@@ -838,6 +838,19 @@ export class LiveVoiceClient {
     this.callbacks.onAudioLevel(0);
   }
 
+  /** Sends a single base64 JPEG frame (without data URL prefix) to the active Gemini Live session. */
+  public sendVideoFrame(base64Jpeg: string): boolean {
+    if (!base64Jpeg || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      this.ws.send(JSON.stringify({ video: base64Jpeg }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public disconnect(): void {
     this.manualDisconnect = true;
     this.closed = true;

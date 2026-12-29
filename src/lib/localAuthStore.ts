@@ -237,7 +237,7 @@ export async function registerLocalAccount(
     passwordHash,
     pinSalt,
     pinHash,
-    role: accounts.length === 0 ? "admin" : "user",
+    role: "user",
     onboardingCompleted: true,
     createdAt: now,
     lastLoginAt: now,
@@ -383,8 +383,13 @@ export async function loginLocalAdminByPassword(
     };
   }
   const adminCandidates = accounts.filter((a) => a.role === "admin");
-  const pool = adminCandidates.length > 0 ? adminCandidates : accounts;
-  for (const target of pool) {
+  if (adminCandidates.length === 0) {
+    return {
+      ok: false,
+      error: "No local admin account exists on this device.",
+    };
+  }
+  for (const target of adminCandidates) {
     const candidate = await hashWithSalt(password, target.salt);
     if (candidate === target.passwordHash) {
       const idx = accounts.findIndex((a) => a.uid === target.uid);

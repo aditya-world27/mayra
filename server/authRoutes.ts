@@ -29,20 +29,24 @@ import {
   requireAuth,
 } from "../src/middleware/auth.ts";
 import {
-  BOOTSTRAP_ADMIN_EMAIL,
   clearSessionCookie,
   createRateLimiter,
   decryptSecret,
   encryptSecret,
   generateNumericCode,
   generateSecureToken,
+  getAdminBootstrapSecret,
   getClientIp,
+  getConfiguredAdminEmail,
+  getEnvAdminSecret,
   hashPassword,
   hashToken,
   maskApiKey,
   recordAudit,
   SESSION_TTL_MS,
   setSessionCookie,
+  verifyAdminBootstrapSecret,
+  verifyEnvAdminSecret,
   verifyPassword,
 } from "./security.ts";
 import {
@@ -139,18 +143,6 @@ async function withSchemaRetry<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function getEnvAdminPassword(): string {
-  return (process.env.ADMIN_PASSWORD || "").trim();
-}
-
-function verifyEnvAdminPassword(candidate: string): boolean {
-  const expected = getEnvAdminPassword();
-  if (!expected || !candidate) return false;
-  const a = crypto.createHash("sha256").update(candidate, "utf8").digest();
-  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
 async function findExistingAdminUsers() {
   return await withSchemaRetry(() =>
     db
@@ -163,11 +155,12 @@ async function findExistingAdminUsers() {
 }
 
 async function findOrCreateEnvAdminUser() {
+  const adminEmail = getConfiguredAdminEmail();
   const existing = await withSchemaRetry(() =>
     db
       .select()
       .from(users)
-      .where(sql`lower(${users.email}) = ${BOOTSTRAP_ADMIN_EMAIL.toLowerCase()}`)
+      .where(sql`lower(${users.email}) = ${adminEmail}`)
       .limit(1)
   );
   if (existing[0]) {
@@ -190,7 +183,7 @@ async function findOrCreateEnvAdminUser() {
     .insert(users)
     .values({
       uid: `admin:${generateSecureToken(12)}`,
-      email: BOOTSTRAP_ADMIN_EMAIL.toLowerCase(),
+      email: adminEmail,
       displayName: "Admin",
       passwordHash: null,
       role: "admin",
@@ -211,8 +204,8 @@ async function authenticateAdminPasswordOnly(rawPassword: string): Promise<
     return { ok: false, status: 400, error: "Admin password is required." };
   }
 
-  const hasEnvPassword = Boolean(getEnvAdminPassword());
-  if (hasEnvPassword && verifyEnvAdminPassword(rawPassword)) {
+  const hasEnvPassword = Boolean(getEnvAdminSecret());
+  if (hasEnvPassword && verifyEnvAdminSecret(rawPassword)) {
     const adminUser = await findOrCreateEnvAdminUser();
     if (adminUser.suspended) {
       return { ok: false, status: 403, error: "Your account is suspended. Please contact support." };
@@ -224,11 +217,14 @@ async function authenticateAdminPasswordOnly(rawPassword: string): Promise<
   const adminsWithHash = admins.filter((u) => Boolean(u.passwordHash));
 
   if (!hasEnvPassword && adminsWithHash.length === 0) {
+    const hasBootstrapSecret = Boolean(getAdminBootstrapSecret());
     return {
       ok: false,
-      status: 409,
-      setupRequired: true,
-      error: "Admin password is not set yet. Choose your Admin password first.",
+      status: hasBootstrapSecret ? 409 : 403,
+      setupRequired: hasBootstrapSecret,
+      error: hasBootstrapSecret
+        ? "Admin password is not initialized yet. Provide the server bootstrap secret to create it."
+        : "Admin access is disabled until ADMIN_PASSWORD or ADMIN_BOOTSTRAP_SECRET is configured on the server.",
     };
   }
 
@@ -599,14 +595,6 @@ export function registerPlatformRoutes(app: Express) {
         return res.status(409).json({ error: "An account with this email already exists." });
       }
 
-      const adminCheck = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(users)
-        .where(eq(users.role, "admin"));
-      const hasAdmin = Number(adminCheck[0]?.count || 0) > 0;
-      const role =
-        cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() || !hasAdmin ? "admin" : "user";
-
       const verifyCode = generateNumericCode();
       const verificationCodeHash = hashToken(verifyCode);
       const verificationExpiresAt = new Date(Date.now() + 1000 * 60 * 30);
@@ -618,7 +606,7 @@ export function registerPlatformRoutes(app: Express) {
           email: cleanEmail,
           displayName: cleanName.slice(0, 80),
           passwordHash: hashPassword(rawPassword),
-          role,
+          role: "user",
           emailVerified: false,
           verificationCodeHash,
           verificationExpiresAt,
@@ -639,7 +627,6 @@ export function registerPlatformRoutes(app: Express) {
         verificationRequired: true,
         deliveryMode: mailRes.mode,
         emailDelivered: mailRes.delivered,
-        verificationPreviewCode: isSmtpConfigured() ? undefined : verifyCode,
       });
     } catch (err: unknown) {
       console.error("[Auth Register] Error:", err);
@@ -648,9 +635,10 @@ export function registerPlatformRoutes(app: Express) {
     }
   });
 
-  // Admin password-only status check
+  // Admin password-only status check (does not expose admin email addresses)
   app.get("/api/auth/admin-status", async (_req: AuthRequest, res: Response) => {
-    const hasEnvPassword = Boolean(getEnvAdminPassword());
+    const hasEnvPassword = Boolean(getEnvAdminSecret());
+    const hasBootstrapSecret = Boolean(getAdminBootstrapSecret());
     try {
       const admins = await findExistingAdminUsers();
       const hasDbAdminHash = admins.some((u) => Boolean(u.passwordHash));
@@ -659,7 +647,7 @@ export function registerPlatformRoutes(app: Express) {
           configured: true,
           mode: "env",
           dbReady: true,
-          adminEmailHint: BOOTSTRAP_ADMIN_EMAIL,
+          bootstrapSecretConfigured: hasBootstrapSecret,
         });
       }
       if (hasDbAdminHash) {
@@ -667,14 +655,14 @@ export function registerPlatformRoutes(app: Express) {
           configured: true,
           mode: "db_admin",
           dbReady: true,
-          adminEmailHint: admins.find((u) => Boolean(u.passwordHash))?.email || BOOTSTRAP_ADMIN_EMAIL,
+          bootstrapSecretConfigured: hasBootstrapSecret,
         });
       }
       return res.json({
         configured: false,
-        mode: "setup_required",
+        mode: hasBootstrapSecret ? "bootstrap_required" : "secret_missing",
         dbReady: true,
-        adminEmailHint: BOOTSTRAP_ADMIN_EMAIL,
+        bootstrapSecretConfigured: hasBootstrapSecret,
       });
     } catch {
       return res.status(503).json({
@@ -682,15 +670,26 @@ export function registerPlatformRoutes(app: Express) {
         mode: hasEnvPassword ? "env" : "db_unavailable",
         dbReady: false,
         dbUnavailable: true,
+        bootstrapSecretConfigured: hasBootstrapSecret,
       });
     }
   });
 
-  // One-time Admin password claim (only when ADMIN_PASSWORD is unset and no admin password hash exists)
+  // One-time Admin password claim (requires ADMIN_BOOTSTRAP_SECRET set on server and verified)
   app.post("/api/auth/admin-setup", authLimiter, async (req: AuthRequest, res: Response) => {
     try {
-      if (getEnvAdminPassword()) {
+      if (getEnvAdminSecret()) {
         return res.status(403).json({ error: "Admin password is already configured on the server." });
+      }
+      if (!getAdminBootstrapSecret()) {
+        return res.status(403).json({
+          error: "Admin setup is disabled until ADMIN_BOOTSTRAP_SECRET or ADMIN_PASSWORD is set on the server.",
+        });
+      }
+      const suppliedSecret = String(req.body?.bootstrapSecret || "").trim();
+      if (!verifyAdminBootstrapSecret(suppliedSecret)) {
+        await recordAudit(null, "auth.admin_setup_denied", "Invalid or missing admin bootstrap secret", getClientIp(req));
+        return res.status(403).json({ error: "Invalid server bootstrap secret." });
       }
       const rawPassword = String(req.body?.password || "");
       if (rawPassword.length < 8) {
@@ -702,11 +701,12 @@ export function registerPlatformRoutes(app: Express) {
         return res.status(403).json({ error: "Admin password is already claimed. Use Admin Sign In." });
       }
 
+      const adminEmail = getConfiguredAdminEmail();
       const existingBootstrap = await withSchemaRetry(() =>
         db
           .select()
           .from(users)
-          .where(sql`lower(${users.email}) = ${BOOTSTRAP_ADMIN_EMAIL.toLowerCase()}`)
+          .where(sql`lower(${users.email}) = ${adminEmail}`)
           .limit(1)
       );
 
@@ -730,7 +730,7 @@ export function registerPlatformRoutes(app: Express) {
           .insert(users)
           .values({
             uid: `admin:${generateSecureToken(12)}`,
-            email: BOOTSTRAP_ADMIN_EMAIL.toLowerCase(),
+            email: adminEmail,
             displayName: "Admin",
             passwordHash: hashPassword(rawPassword),
             role: "admin",
@@ -744,7 +744,7 @@ export function registerPlatformRoutes(app: Express) {
       }
 
       await issueSession(req, res, adminUser.id);
-      await recordAudit(adminUser.id, "auth.admin_setup", "Claimed initial admin password", getClientIp(req));
+      await recordAudit(adminUser.id, "auth.admin_setup", "Claimed initial admin password with bootstrap secret", getClientIp(req));
       res.status(201).json({ user: serializeUser(adminUser) });
     } catch (err: unknown) {
       console.error("[Auth Admin Setup] Error:", err);
@@ -975,24 +975,23 @@ export function registerPlatformRoutes(app: Express) {
       ok: true,
       deliveryMode: mailRes.mode,
       emailDelivered: mailRes.delivered,
-      verificationPreviewCode: isSmtpConfigured() ? undefined : code,
     });
   });
 
-  // Password recovery flow
+  // Password recovery flow (never returns reset codes in API responses or reveals whether an email exists)
   app.post("/api/auth/forgot-password", authLimiter, async (req: AuthRequest, res: Response) => {
     const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
     if (!cleanEmail) return res.status(400).json({ error: "Email is required." });
 
-    const found = await db
-      .select()
-      .from(users)
-      .where(sql`lower(${users.email}) = ${cleanEmail}`)
-      .limit(1);
+    const found = await withSchemaRetry(() =>
+      db
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${cleanEmail}`)
+        .limit(1)
+    );
 
-    let previewCode: string | undefined;
-    let emailDelivered = false;
-    if (found[0]) {
+    if (found[0] && isSmtpConfigured()) {
       const code = generateNumericCode();
       await db
         .update(users)
@@ -1003,19 +1002,16 @@ export function registerPlatformRoutes(app: Express) {
         })
         .where(eq(users.id, found[0].id));
       await recordAudit(found[0].id, "auth.password_reset_requested", "Password reset code issued", getClientIp(req));
-      const mailRes = await sendPasswordResetEmail(found[0].email, found[0].displayName || found[0].email, code);
-      emailDelivered = mailRes.delivered;
-      if (!isSmtpConfigured()) previewCode = code;
+      await sendPasswordResetEmail(found[0].email, found[0].displayName || found[0].email, code);
     }
 
     res.json({
       ok: true,
       deliveryMode: getEmailDeliveryMode(),
-      emailDelivered,
+      emailDelivered: isSmtpConfigured(),
       message: isSmtpConfigured()
-        ? "If an account exists for that email, a password reset code has been sent via SMTP."
-        : "Development preview mode: reset code generated below because SMTP is not configured.",
-      resetPreviewCode: previewCode,
+        ? "If an account exists for that email, a password reset code has been sent."
+        : "Email delivery is not configured on this server. Configure SMTP_* settings to receive password reset codes.",
     });
   });
 

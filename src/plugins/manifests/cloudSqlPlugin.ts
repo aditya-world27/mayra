@@ -141,26 +141,12 @@ export const cloudSqlPlugin: PluginManifest = {
         description: "Verify the SQL query before running against PostgreSQL.",
         payloadPreview: String(args.sqlQuery || ""),
       }),
-      execute: async (args, ctx) => {
-        if (!ctx.settings.allowCustomReadQuery) {
-          return {
-            toolResponse: {
-              ok: false,
-              error: "Custom read-only SELECT queries are disabled in Cloud SQL Plugin Settings.",
-            },
-          };
-        }
-        const limit = Number(ctx.settings.maxRowsPreview || 20);
-        const data = await sqlFetch<{ ok: boolean; rowCount: number; rows: unknown[] }>(
-          "/api/plugins/cloudsql/query",
-          {
-            method: "POST",
-            body: JSON.stringify({ sqlQuery: String(args.sqlQuery || ""), limit }),
-          }
-        );
+      execute: async () => {
         return {
-          summary: `SQL returned ${data.rowCount} row(s)`,
-          toolResponse: data,
+          toolResponse: {
+            ok: false,
+            error: "Custom SQL queries are disabled for security. Use cloudsql_query_table to inspect your own workspace records.",
+          },
         };
       },
     },

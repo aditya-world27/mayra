@@ -58,7 +58,7 @@ export const VoiceCommands520Panel: React.FC<VoiceCommands520PanelProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-cyan-300" />
             <h2 className="text-base font-bold">
-              {POWER_500_COUNT}+ Executable Voice Commands
+              {POWER_500_COUNT} Executable Voice Commands
             </h2>
           </div>
           <p className="text-xs mt-0.5" style={{ color: "var(--m-muted)" }}>

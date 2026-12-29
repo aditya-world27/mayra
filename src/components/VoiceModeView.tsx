@@ -27,6 +27,8 @@ import {
 } from "../types/mayra";
 import { MicDiagnostics, VoiceSessionState } from "../lib/liveVoiceClient";
 import { isDocumentPipSupported } from "./FloatingVoiceOrb";
+import { MayraAvatar3D, type AvatarAnimAction } from "./MayraAvatar3D";
+import { LiveScreenAgentBar } from "./LiveScreenAgentBar";
 
 interface VoiceModeViewProps {
   aiName: string;
@@ -66,6 +68,10 @@ interface VoiceModeViewProps {
   onChangeVoicePitch?: (n: number) => void;
   voiceVolume?: number;
   onChangeVoiceVolume?: (n: number) => void;
+  onSendVideoFrame?: (base64Jpeg: string) => boolean;
+  onEmergencyStop?: () => void;
+  ttsFallbackNotice?: string | null;
+  onDismissTtsFallback?: () => void;
 }
 
 const QUICK_VOICE_CHIPS = [
@@ -118,15 +124,32 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
   onChangeVoicePitch,
   voiceVolume = 1.0,
   onChangeVoiceVolume,
+  onSendVideoFrame,
+  onEmergencyStop,
+  ttsFallbackNotice = null,
+  onDismissTtsFallback,
 }) => {
   const [cueInput, setCueInput] = useState("");
   const [showTextCue, setShowTextCue] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [showQuickSettings, setShowQuickSettings] = useState(false);
+  const [showAvatar3D, setShowAvatar3D] = useState(false);
+  const [avatarAction, setAvatarAction] = useState<AvatarAnimAction>("idle");
   const [audioDevices, setAudioDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const feedBottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onAvatarCmd = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ action?: AvatarAnimAction; show?: boolean }>).detail;
+      if (!detail) return;
+      if (detail.show !== false) setShowAvatar3D(true);
+      if (detail.action) setAvatarAction(detail.action);
+    };
+    window.addEventListener("mayra:avatar-command", onAvatarCmd);
+    return () => window.removeEventListener("mayra:avatar-command", onAvatarCmd);
+  }, []);
 
   const derivedState: VoiceSessionState =
     sessionState ||
@@ -253,6 +276,18 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowAvatar3D((v) => !v)}
+            className="h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+            style={{
+              backgroundColor: showAvatar3D ? "rgba(56, 189, 248, 0.25)" : "rgba(255,255,255,0.07)",
+              color: showAvatar3D ? "#bae6fd" : "#f4f4f5",
+            }}
+            title="Switch between Voice Orb and animated 3D Avatar"
+          >
+            <span>{showAvatar3D ? "3D Avatar" : "Orb"}</span>
+          </button>
           {onSelectVoiceModel && voiceModels && voiceModels.length > 0 && (
             <button
               type="button"
@@ -326,9 +361,30 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
           )}
         </div>
       )}
+      {ttsFallbackNotice && (
+        <div className="mx-auto max-w-md px-3.5 py-1.5 rounded-xl bg-amber-950/80 border border-amber-400/40 text-amber-100 text-[11px] flex items-center gap-2 z-10">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+          <span className="truncate">{ttsFallbackNotice}</span>
+          {onDismissTtsFallback && (
+            <button type="button" onClick={onDismissTtsFallback} className="cursor-pointer opacity-75 hover:opacity-100">
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      )}
 
-      {/* Main Centered ChatGPT Voice Orb Stage */}
+      {/* Main Centered Stage: Voice Orb or 3D Animated Avatar */}
       <main className="flex-1 min-h-0 flex flex-col items-center justify-center px-6 relative">
+        {showAvatar3D ? (
+          <MayraAvatar3D
+            action={avatarAction}
+            audioLevel={audioLevel}
+            speaking={phase === "speaking"}
+            hauntedMode={hauntedMode}
+            onActionChange={setAvatarAction}
+            size={260}
+          />
+        ) : (
         <button
           type="button"
           onClick={() => {
@@ -395,6 +451,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
             />
           </div>
         </button>
+        )}
 
         {/* Clean Minimal Caption */}
         <div className="mt-5 text-center space-y-1.5 max-w-lg px-4">
@@ -477,8 +534,15 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
         )}
       </main>
 
-      {/* Bottom Minimal ChatGPT Dock */}
+      {/* Bottom Minimal Dock + Live Screen Agent Strip */}
       <footer className="px-4 pb-6 pt-2 flex flex-col items-center gap-3 shrink-0 z-10">
+        {onSendVideoFrame && onEmergencyStop && (
+          <LiveScreenAgentBar
+            isLiveConnected={isLive}
+            onSendVideoFrame={onSendVideoFrame}
+            onEmergencyStop={onEmergencyStop}
+          />
+        )}
         {showQuickSettings && (
           <div className="w-full max-w-xl rounded-2xl border border-white/12 bg-zinc-900/95 p-3.5 space-y-3 text-xs">
             <div className="flex items-center justify-between">

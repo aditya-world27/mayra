@@ -4110,9 +4110,9 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                               });
                               const data = await res.json();
                               setSecurityMsg(
-                                data.verificationPreviewCode
-                                  ? `Verification code generated (no SMTP): ${data.verificationPreviewCode}`
-                                  : "Verification code sent."
+                                data.emailDelivered
+                                  ? "Verification code sent to your email."
+                                  : "Verification requested, but SMTP is not configured on this server."
                               );
                             }}
                             className="mayra-accent-btn px-3 py-1.5 text-xs font-bold cursor-pointer"

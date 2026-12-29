@@ -66,6 +66,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [savedLocalAccounts, setSavedLocalAccounts] = useState<LocalAccountSummary[]>([]);
   const [adminSetupNeeded, setAdminSetupNeeded] = useState(false);
+  const [adminSecretMissing, setAdminSecretMissing] = useState(false);
+  const [adminBootstrapSecret, setAdminBootstrapSecret] = useState("");
   const [adminStatusChecked, setAdminStatusChecked] = useState(false);
   const [code, setCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -113,9 +115,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }>(res);
         if (cancelled) return;
         if (!res.ok || data?.dbUnavailable) {
+          setAdminSecretMissing(false);
           setAdminSetupNeeded(!hasLocalAdminAccount());
+        } else if (data?.mode === "secret_missing") {
+          setAdminSecretMissing(true);
+          setAdminSetupNeeded(false);
+        } else if (data?.mode === "bootstrap_required") {
+          setAdminSecretMissing(false);
+          setAdminSetupNeeded(true);
         } else {
-          setAdminSetupNeeded(data?.mode === "setup_required" || data?.configured === false);
+          setAdminSecretMissing(false);
+          setAdminSetupNeeded(false);
         }
         setAdminStatusChecked(true);
       } catch {
@@ -186,7 +196,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           method: "POST",
           credentials: "include",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ password }),
+          body: JSON.stringify(
+            adminSetupNeeded ? { password, bootstrapSecret: adminBootstrapSecret.trim() } : { password }
+          ),
         });
       } catch {
         await finishLocalAdmin();
@@ -314,7 +326,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         error?: string;
         user?: UserAccount;
         deliveryMode?: "production_smtp" | "development_preview";
-        verificationPreviewCode?: string;
         emailDelivered?: boolean;
       }>(res);
       if (!res.ok && isDbUnavailableResponse(res.status, data?.error)) {
@@ -327,15 +338,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setLocalAuthMode(false);
       setAccount(data.user);
       if (data.deliveryMode) setDeliveryModeState(data.deliveryMode);
-      if (data.verificationPreviewCode) {
-        setPreviewCode(String(data.verificationPreviewCode));
-      } else {
-        setPreviewCode(null);
-      }
+      setPreviewCode(null);
       setStatusMsg(
         data.emailDelivered
           ? "Account created! Check your email inbox for the 6-digit verification code."
-          : "Account created! Enter the 6-digit verification code below to verify your email."
+          : "Account created! Verification codes require SMTP to be configured on the server."
       );
       setMode("verify");
       onAuthenticated?.(data.user);
@@ -383,19 +390,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const data = await readJsonSafe<{
         error?: string;
         deliveryMode?: "production_smtp" | "development_preview";
-        verificationPreviewCode?: string;
         emailDelivered?: boolean;
       }>(res);
       if (!res.ok || !data) {
         throw new Error(data?.error || `Failed to resend (${res.status}).`);
       }
       if (data.deliveryMode) setDeliveryModeState(data.deliveryMode);
-      if (data.verificationPreviewCode) setPreviewCode(String(data.verificationPreviewCode));
-      else setPreviewCode(null);
+      setPreviewCode(null);
       setStatusMsg(
         data.emailDelivered
           ? "Verification email delivered via SMTP."
-          : "Development preview verification code generated."
+          : "SMTP is not configured on this server; configure SMTP_* settings to deliver verification codes."
       );
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to resend.");
@@ -428,7 +433,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const data = await readJsonSafe<{
         error?: string;
         deliveryMode?: "production_smtp" | "development_preview";
-        resetPreviewCode?: string;
         message?: string;
       }>(res);
       if (!res.ok && isDbUnavailableResponse(res.status, data?.error)) {
@@ -440,9 +444,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         throw new Error(data?.error || `Request failed (${res.status}).`);
       }
       if (data.deliveryMode) setDeliveryModeState(data.deliveryMode);
-      if (data.resetPreviewCode) setPreviewCode(String(data.resetPreviewCode));
-      else setPreviewCode(null);
-      setStatusMsg(data.message || "Reset code generated.");
+      setPreviewCode(null);
+      setStatusMsg(
+        data.message || "If an account exists for that email, a password reset code has been sent."
+      );
       setMode("reset");
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "Request failed.");
@@ -638,12 +643,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </span>
           </div>
         )}
-        {previewCode && (mode === "verify" || mode === "reset") && (
+        {previewCode && localAuthMode && mode === "reset" && (
           <div
             className="p-2.5 rounded-xl border text-xs flex items-center justify-between"
             style={{ borderColor: "var(--m-accent)", backgroundColor: "var(--m-accent-soft)" }}
           >
-            <span>Dev Preview Code (SMTP unset):</span>
+            <span>Local Device Reset Code:</span>
             <span className="font-mono-tabular font-extrabold tracking-widest">{previewCode}</span>
           </div>
         )}
@@ -699,6 +704,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </label>
             )}
 
+            {adminSecretMissing && !localAuthMode && (
+              <div className="p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-200 text-[11px] leading-relaxed">
+                Server admin access is disabled until <span className="font-mono-tabular font-semibold">ADMIN_PASSWORD</span> or{" "}
+                <span className="font-mono-tabular font-semibold">ADMIN_BOOTSTRAP_SECRET</span> is set in server environment secrets.
+              </div>
+            )}
+
+            {adminSetupNeeded && !localAuthMode && (
+              <label className="block space-y-1">
+                <span className="text-[11px] font-semibold">Server Bootstrap Secret</span>
+                <div className="mayra-input flex items-center gap-2 px-3 py-2">
+                  <KeyRound className="w-3.5 h-3.5 opacity-60" />
+                  <input
+                    type="password"
+                    name="admin-bootstrap-secret"
+                    autoComplete="off"
+                    required
+                    value={adminBootstrapSecret}
+                    onChange={(e) => setAdminBootstrapSecret(e.target.value)}
+                    placeholder="Enter ADMIN_BOOTSTRAP_SECRET"
+                    className="bg-transparent w-full text-xs focus:outline-none"
+                  />
+                </div>
+              </label>
+            )}
+
             <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -711,7 +742,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <button
               type="submit"
-              disabled={busy || !adminStatusChecked}
+              disabled={busy || !adminStatusChecked || (adminSecretMissing && !localAuthMode)}
               className="w-full py-2.5 mayra-accent-btn text-xs font-bold cursor-pointer disabled:opacity-50"
             >
               {busy

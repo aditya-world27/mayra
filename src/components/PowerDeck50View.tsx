@@ -1093,10 +1093,10 @@ export const PowerDeck50View: React.FC<PowerDeck50ViewProps> = ({
         <div>
           <h2 className="text-base sm:text-lg font-bold flex items-center gap-2">
             <Zap className="w-4 h-4" style={{ color: "var(--m-accent)" }} />
-            <span>{POWER_500_COUNT}+ Voice Features &amp; Power Deck</span>
+            <span>{POWER_500_COUNT} Voice Features &amp; Power Deck</span>
           </h2>
           <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
-            {POWER_500_COUNT}+ bolkar chalane wale live features + 150 built-in mini-tools, calculators, Linux/cyber commands &amp; Hunter FX.
+            {POWER_500_COUNT} bolkar chalane wale unique features + 150 built-in mini-tools, calculators, Linux/cyber commands &amp; Hunter FX.
           </p>
         </div>
 
@@ -1114,7 +1114,7 @@ export const PowerDeck50View: React.FC<PowerDeck50ViewProps> = ({
                 color: hubMode === "voice520" ? "var(--m-text)" : "var(--m-muted)",
               }}
             >
-              {POWER_500_COUNT}+ Voice Commands
+              {POWER_500_COUNT} Voice Commands
             </button>
             <button
               type="button"

@@ -11,7 +11,6 @@ import {
   userSettings,
   users,
 } from "./schema.ts";
-import { BOOTSTRAP_ADMIN_EMAIL } from "../../server/security.ts";
 
 export interface WorkspacePayload {
   profile?: Record<string, unknown>;
@@ -88,13 +87,6 @@ export async function getOrCreateUser(
 ) {
   try {
     const cleanEmail = email.trim().toLowerCase();
-    const isAdminEmail = cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
-    const adminCheck = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(users)
-      .where(eq(users.role, "admin"));
-    const hasAdmin = Number(adminCheck[0]?.count || 0) > 0;
-    const defaultRole = isAdminEmail || !hasAdmin ? "admin" : "user";
 
     // First look up by uid or email so Google login & local account share cleanly
     const byUid = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
@@ -106,7 +98,7 @@ export async function getOrCreateUser(
           displayName: displayName || byUid[0].displayName,
           photoUrl: photoUrl || byUid[0].photoUrl,
           emailVerified: byUid[0].emailVerified || emailVerified,
-          role: isAdminEmail ? "admin" : byUid[0].role,
+          role: byUid[0].role,
           lastLoginAt: new Date(),
           updatedAt: new Date(),
         })
@@ -127,7 +119,7 @@ export async function getOrCreateUser(
           displayName: displayName || byEmail[0].displayName,
           photoUrl: photoUrl || byEmail[0].photoUrl,
           emailVerified: byEmail[0].emailVerified || emailVerified,
-          role: isAdminEmail ? "admin" : byEmail[0].role,
+          role: byEmail[0].role,
           lastLoginAt: new Date(),
           updatedAt: new Date(),
         })
@@ -143,7 +135,7 @@ export async function getOrCreateUser(
         email: cleanEmail,
         displayName: displayName || null,
         photoUrl: photoUrl || null,
-        role: defaultRole,
+        role: "user",
         emailVerified,
         lastLoginAt: new Date(),
         updatedAt: new Date(),

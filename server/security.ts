@@ -5,9 +5,40 @@ import type { NextFunction, Request, Response } from "express";
 import { db } from "../src/db/index.ts";
 import { auditLogs } from "../src/db/schema.ts";
 
-export const BOOTSTRAP_ADMIN_EMAIL = "aditya.developer.753@gmail.com";
 export const SESSION_COOKIE_NAME = "mayra_session";
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+
+function safeSecretEqual(candidate: string, expected: string): boolean {
+  if (!candidate || !expected) return false;
+  const a = crypto.createHash("sha256").update(candidate, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+/** Identifier only (never grants admin privileges by itself). */
+export function getConfiguredAdminEmail(): string {
+  const fromEnv = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  if (fromEnv && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromEnv)) {
+    return fromEnv;
+  }
+  return "admin@mayra.local";
+}
+
+export function getEnvAdminSecret(): string {
+  return (process.env.ADMIN_PASSWORD || "").trim();
+}
+
+export function getAdminBootstrapSecret(): string {
+  return (process.env.ADMIN_BOOTSTRAP_SECRET || "").trim();
+}
+
+export function verifyEnvAdminSecret(candidate: string): boolean {
+  return safeSecretEqual(candidate, getEnvAdminSecret());
+}
+
+export function verifyAdminBootstrapSecret(candidate: string): boolean {
+  return safeSecretEqual(candidate, getAdminBootstrapSecret());
+}
 
 let cachedSecret: Buffer | null = null;
 

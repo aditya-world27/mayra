@@ -50,7 +50,7 @@ export interface PowerFeature500 {
 }
 
 export const POWER_500_CATEGORIES: Array<{ id: Power500Category; label: string }> = [
-  { id: "all", label: "All 1,000+" },
+  { id: "all", label: "All 1,000" },
   { id: "linux", label: "Linux Apps" },
   { id: "terminal", label: "Terminal & Dev" },
   { id: "media", label: "Music & Media" },
@@ -734,7 +734,7 @@ for (const item of [...RAW_ALL, ...EXTRA_MERGED]) {
   });
 }
 
-export const POWER_FEATURES_500: PowerFeature500[] = DEDUPED_ALL.map((item, idx) => ({
+export const POWER_FEATURES_500: PowerFeature500[] = DEDUPED_ALL.slice(0, 1000).map((item, idx) => ({
   ...item,
   id: `f_${String(idx + 1).padStart(4, "0")}`,
   num: idx + 1,
