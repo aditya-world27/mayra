@@ -1,0 +1,74 @@
+[
+  {
+    "key": "microphone",
+    "label": "Microphone",
+    "description": "Required for Hindi, English, and Japanese voice commands and hands-free Voice Orb HUD conversations.",
+    "officialMechanism": "Browser Web Speech & MediaDevices getUserMedia API",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:04.050Z"
+  },
+  {
+    "key": "camera",
+    "label": "Camera",
+    "description": "Required when you ask MAYRA to inspect documents, objects, or faces through your webcam.",
+    "officialMechanism": "Browser MediaDevices getUserMedia video API",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  },
+  {
+    "key": "contacts",
+    "label": "Contacts",
+    "description": "Required to look up saved names/numbers (and trusted status) before opening or sending WhatsApp messages.",
+    "officialMechanism": "MAYRA Saved Contacts Directory & Confirmation Guard",
+    "status": "granted",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  },
+  {
+    "key": "screen_capture",
+    "label": "Screen Capture",
+    "description": "Required so MAYRA Screen Vision can take screenshots, read on-screen text with OCR, and locate UI buttons.",
+    "officialMechanism": "Browser getDisplayMedia API / OS screenshot utility (scrot/import)",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  },
+  {
+    "key": "accessibility",
+    "label": "Accessibility (Keyboard & Mouse)",
+    "description": "Required to type text, scroll pages, click screen coordinates, switch windows, and automate desktop UI.",
+    "officialMechanism": "Linux X11/Wayland Accessibility (xdotool / wmctrl) / OS UI Automation",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  },
+  {
+    "key": "browser_control",
+    "label": "Browser Control",
+    "description": "Required to open websites, read webpage contents, summarize search results, and control YouTube playback.",
+    "officialMechanism": "Server HTTP Reader + YouTube IFrame API + Desktop xdg-open",
+    "status": "granted",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  },
+  {
+    "key": "file_access",
+    "label": "File Access",
+    "description": "Required to list folders, read documents, or save written emails/notes inside your approved workspace or home folders.",
+    "officialMechanism": "Scoped OS Filesystem APIs with directory confinement",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:12.011Z"
+  },
+  {
+    "key": "application_control",
+    "label": "Application & System Control",
+    "description": "Required to launch or close installed apps (Chrome, VS Code, Terminal), adjust system volume, and control media.",
+    "officialMechanism": "OS Process Launcher + PulseAudio/ALSA + MPRIS playerctl",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  },
+  {
+    "key": "notifications",
+    "label": "Notifications",
+    "description": "Required to alert you when multi-step tasks finish, reminders fire, or WhatsApp confirmations are waiting.",
+    "officialMechanism": "Browser Notification API & OS notify-send",
+    "status": "prompt",
+    "updatedAt": "2026-11-22T02:46:04.051Z"
+  }
+]

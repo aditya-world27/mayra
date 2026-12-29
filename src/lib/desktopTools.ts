@@ -1,0 +1,598 @@
+import { type FunctionDeclaration, Type } from "@google/genai";
+
+export const DESKTOP_TOOL_NAMES = new Set<string>([
+  "desktop_open_app",
+  "desktop_search_apps",
+  "desktop_check_app",
+  "desktop_open_path",
+  "desktop_list_dir",
+  "desktop_read_file",
+  "desktop_find_files",
+  "desktop_move_path",
+  "desktop_delete_path",
+  "desktop_write_file",
+  "desktop_organize_dir",
+  "desktop_web_search",
+  "desktop_open_url",
+  "desktop_screen_read",
+  "desktop_screen_context",
+  "desktop_screen_region",
+  "desktop_clipboard_read",
+  "desktop_clipboard_write",
+  "desktop_clipboard_history",
+  "desktop_type_text",
+  "desktop_press_key",
+  "desktop_click",
+  "desktop_browser_task",
+  "desktop_automation_routines",
+  "desktop_list_windows",
+  "desktop_focus_window",
+  "desktop_window_control",
+  "desktop_volume",
+  "desktop_media",
+  "desktop_notify",
+  "desktop_run_shell",
+]);
+
+export function isDesktopToolName(name: string): boolean {
+  return DESKTOP_TOOL_NAMES.has(name);
+}
+
+export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: "desktop_open_app",
+    description:
+      "Open a desktop application on the user's PC (Kali Linux or Windows 10/11, e.g. firefox, chrome, edge, terminal, powershell, files, explorer, vscode, notepad, vlc, spotify, calculator).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: {
+          type: Type.STRING,
+          description: "Application name or alias (e.g. firefox, terminal, files, mousepad, vlc).",
+        },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "desktop_search_apps",
+    description:
+      "Search installed desktop applications on Kali Linux (.desktop entries, PATH binaries, aliases) or Windows Start Menu.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "Optional app name or keyword filter (leave empty to list installed apps).",
+        },
+        limit: {
+          type: Type.INTEGER,
+          description: "Maximum number of apps to return (1-200, default 60).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_check_app",
+    description:
+      "Verify whether a specific application is installed on the user's PC, returning its resolved binary path or an apt install hint if missing.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: {
+          type: Type.STRING,
+          description: "Application or command name to verify (e.g. firefox, code, wireshark, nmap).",
+        },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "desktop_open_path",
+    description:
+      "Open a local Kali Linux folder or file in the default desktop app/file manager via xdg-open (e.g. ~/Downloads, Downloads, Desktop, ~/Documents/notes.txt).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: {
+          type: Type.STRING,
+          description: "Folder or file path (supports ~, Downloads, Desktop, Documents, etc.).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "desktop_list_dir",
+    description:
+      "List files and subdirectories inside a folder on the user's Kali Linux PC.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: {
+          type: Type.STRING,
+          description: "Directory path (defaults to ~, supports Downloads, Desktop, etc.).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "desktop_read_file",
+    description:
+      "Read the text contents of a file on the user's Kali Linux PC (up to 20,000 characters).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: {
+          type: Type.STRING,
+          description: "Path to the text file to read.",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "desktop_find_files",
+    description:
+      "Recursively find files inside a Kali home directory by filename query, file extensions (e.g. '.pdf,.md'), and optional text content match.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        root: {
+          type: Type.STRING,
+          description: "Root folder inside home directory (default '~', or '~/Documents', '~/Downloads').",
+        },
+        query: {
+          type: Type.STRING,
+          description: "Optional filename or content search term.",
+        },
+        extensions: {
+          type: Type.STRING,
+          description: "Optional comma-separated extensions such as '.pdf' or '.txt,.md'.",
+        },
+        search_content: {
+          type: Type.BOOLEAN,
+          description: "Also search inside plain-text files if filename does not match (default false).",
+        },
+        max_results: {
+          type: Type.NUMBER,
+          description: "Max number of files to return (1-200, default 60).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_move_path",
+    description:
+      "Move or rename a file/folder inside the user's home directory on Kali Linux (Tier 2: requires user confirmation & Agent Mode enabled; undoable via Audit Log).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        src: { type: Type.STRING, description: "Source file or folder path." },
+        dst: { type: Type.STRING, description: "Destination path or target directory." },
+      },
+      required: ["src", "dst"],
+    },
+  },
+  {
+    name: "desktop_delete_path",
+    description:
+      "Safely delete a file or folder by moving it to ~/.local/share/mayra/trash (NEVER permanent delete; Tier 2: requires user confirmation & Agent Mode enabled; restorable via Undo).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Path inside home directory to move to MAYRA trash." },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "desktop_write_file",
+    description:
+      "Write or append text notes/content to a file inside the user's home directory (Tier 2: requires user confirmation & Agent Mode enabled; backs up overwritten files to trash for undo).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Target file path (e.g. ~/Documents/notes.md)." },
+        content: { type: Type.STRING, description: "Text or markdown content to write." },
+        append: { type: Type.BOOLEAN, description: "Append instead of overwriting (default false)." },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "desktop_organize_dir",
+    description:
+      "Organize files in a Kali directory (like ~/Downloads) by file type into Documents, Images, Videos, Audio, Archives, Code, Installers, Other. Use dry_run=true to preview (Tier 0), dry_run=false to execute moves (Tier 2, undoable).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        path: { type: Type.STRING, description: "Folder to organize (default '~/Downloads')." },
+        dry_run: { type: Type.BOOLEAN, description: "Preview moves without changing files (default false)." },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "desktop_web_search",
+    description:
+      "Open a live Google or YouTube search in the user's Kali Linux desktop browser (use engine='youtube' for YouTube searches like lo-fi music or videos, else 'google').",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Search query text." },
+        engine: {
+          type: Type.STRING,
+          description: "Optional search engine: 'google' (default) or 'youtube'.",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "desktop_open_url",
+    description:
+      "Open a specific http:// or https:// URL in the user's Kali Linux desktop browser via xdg-open.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: { type: Type.STRING, description: "Full http:// or https:// URL." },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "desktop_screen_read",
+    description:
+      "Capture a live screenshot of the user's Kali Linux X11 screen, run Tesseract OCR to extract text, and return the screenshot image so you can read and explain what is on screen.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        include_image: {
+          type: Type.BOOLEAN,
+          description: "Whether to include screenshot image for visual inspection (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_screen_context",
+    description:
+      "Capture the current Kali desktop screen along with the active window title and OCR text when Screen Context Mode is enabled (explicitly requested by user; never silently).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        include_image: {
+          type: Type.BOOLEAN,
+          description: "Whether to include screenshot image for Gemini Vision (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_screen_region",
+    description:
+      "Prompt the user on Kali Linux to drag-select a specific rectangular screen region (via slop / scrot -s), capture only that region + active window title + OCR text, and return it for analysis.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        include_image: {
+          type: Type.BOOLEAN,
+          description: "Whether to include the cropped region image for Gemini Vision (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_clipboard_read",
+    description:
+      "Read the current Kali Linux X11 clipboard text when Clipboard Tools are enabled (automatically blocks secrets, passwords, API keys, JWTs, private keys, and card numbers).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "desktop_clipboard_write",
+    description:
+      "Write cleaned, translated, or summarized text back to the Kali Linux X11 clipboard (requires Clipboard Tools enabled).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        text: { type: Type.STRING, description: "Text to copy into the Kali desktop clipboard." },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "desktop_clipboard_history",
+    description:
+      "List or clear the local-only Kali clipboard history (last 50 non-secret entries; passwords/API keys/tokens are always excluded).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "Either 'list' (default) or 'clear'.",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_type_text",
+    description:
+      "Type text into the currently focused desktop window on Kali Linux via xdotool (triggers user confirmation modal first).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        text: { type: Type.STRING, description: "Exact text to type on the keyboard." },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "desktop_press_key",
+    description:
+      "Press a keyboard key or shortcut on the desktop via xdotool (Linux) or Windows input (e.g. Return, Escape, Tab, ctrl+c, ctrl+l, alt+Tab).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        key: { type: Type.STRING, description: "Keyboard key symbol or combo." },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "desktop_click",
+    description:
+      "Click or scroll anywhere on the user's Kali Linux or Windows desktop screen. Provide either target_element (natural-language UI description like 'Submit button', 'YouTube search bar', 'Close icon') to locate visually via screen capture, OR numeric x/y pixel or x_pct/y_pct (0-100) coordinates. Triggers confirmation first.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_element: {
+          type: Type.STRING,
+          description: "Natural-language description of the UI button, link, or input box to locate on screen and click.",
+        },
+        x: {
+          type: Type.NUMBER,
+          description: "Optional exact horizontal pixel coordinate.",
+        },
+        y: {
+          type: Type.NUMBER,
+          description: "Optional exact vertical pixel coordinate.",
+        },
+        x_pct: {
+          type: Type.NUMBER,
+          description: "Optional horizontal screen percentage (0 to 100).",
+        },
+        y_pct: {
+          type: Type.NUMBER,
+          description: "Optional vertical screen percentage (0 to 100).",
+        },
+        button: {
+          type: Type.STRING,
+          description: "Mouse button: 'left' (default), 'right', or 'middle'.",
+        },
+        clicks: {
+          type: Type.INTEGER,
+          description: "Number of clicks (1 for single, 2 for double click).",
+        },
+        scroll_y: {
+          type: Type.INTEGER,
+          description: "Optional vertical scroll wheel steps (positive=up, negative=down).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_browser_task",
+    description:
+      "Perform Friday/JARVIS-level desktop browser automation on Kali Linux or Windows: open URLs, Google/Bing/YouTube search, YouTube play, read webpage text, inspect DOM buttons/links/inputs, scroll, list/switch/close tabs, click elements, fill inputs, submit forms (confirmation required), or execute multi_step workflows. Never bypasses CAPTCHA/MFA/OTP/paywalls.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description:
+            "One of: open_url, search, youtube_play, read_page, inspect_dom, click_text, click_element, fill, submit_form, scroll, list_tabs, switch_tab, close_tab, multi_step.",
+        },
+        url: {
+          type: Type.STRING,
+          description: "Target http:// or https:// URL.",
+        },
+        query: {
+          type: Type.STRING,
+          description: "Search text for action='search' or 'youtube_play'.",
+        },
+        engine: {
+          type: Type.STRING,
+          description: "Search engine for action='search': 'google' (default), 'bing', or 'youtube'.",
+        },
+        selector_or_text: {
+          type: Type.STRING,
+          description: "Visible button/link text (for click_text) or CSS selector (for click_element/fill/submit_form).",
+        },
+        input_text: {
+          type: Type.STRING,
+          description: "Text to enter when action='fill'.",
+        },
+        direction: {
+          type: Type.STRING,
+          description: "Scroll direction for action='scroll': 'up', 'down', 'top', or 'bottom'.",
+        },
+        delta_y: {
+          type: Type.INTEGER,
+          description: "Optional pixel scroll offset for action='scroll'.",
+        },
+        tab_index: {
+          type: Type.INTEGER,
+          description: "Zero-based browser tab index for switch_tab or close_tab.",
+        },
+        steps: {
+          type: Type.STRING,
+          description:
+            "JSON array string of step objects (max 10) for action='multi_step', e.g. '[{\"action\":\"open_url\",\"url\":\"https://example.com\"},{\"action\":\"read_page\"}]'.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_automation_routines",
+    description:
+      "Manage and run saved desktop automation routines in ~/.config/mayra/routines.json (list, save, run, delete). Running Tier 2 routines requires confirmation.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "One of: list, save, run, delete.",
+        },
+        id: {
+          type: Type.STRING,
+          description: "Routine ID (required for run/delete, optional for save).",
+        },
+        name: {
+          type: Type.STRING,
+          description: "Routine name (required for save).",
+        },
+        description: {
+          type: Type.STRING,
+          description: "Optional description of what the routine automates.",
+        },
+        steps: {
+          type: Type.STRING,
+          description: "JSON array string of {endpoint, payload} step objects for action='save'.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_list_windows",
+    description: "List all open X11 desktop windows on the user's Kali Linux PC (via wmctrl).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "desktop_focus_window",
+    description: "Focus and bring to front an open X11 window by title or window ID (via wmctrl).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Window title substring, e.g. Firefox or MAYRA." },
+        id: { type: Type.STRING, description: "Optional hex window ID from desktop_list_windows." },
+      },
+    },
+  },
+  {
+    name: "desktop_window_control",
+    description:
+      "Minimize, maximize, unmaximize, restore, focus, or close an open X11/OS window by title or window ID. Closing a window requires confirmed=true.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "One of: minimize, maximize, unmaximize, restore, focus, close.",
+        },
+        title: { type: Type.STRING, description: "Window title substring (e.g. Firefox)." },
+        id: { type: Type.STRING, description: "Optional hex window ID from desktop_list_windows." },
+        confirmed: {
+          type: Type.BOOLEAN,
+          description: "Explicit confirmation required only when action='close'.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_volume",
+    description:
+      "Control Kali Linux desktop speaker volume via pactl (up, down, mute, unmute, toggle, or set percentage 0-150).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "One of: up, down, mute, unmute, toggle, set",
+        },
+        value: {
+          type: Type.NUMBER,
+          description: "Step percentage (for up/down) or target volume 0-150 (for set).",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_media",
+    description:
+      "Control desktop media players on Kali Linux via playerctl (play_pause, next, prev, play, pause, stop).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "One of: play_pause, next, prev, play, pause, stop",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_notify",
+    description: "Show a desktop notification popup on Kali Linux via notify-send.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        message: { type: Type.STRING, description: "Notification body message." },
+        title: { type: Type.STRING, description: "Optional notification title (default MAYRA AI)." },
+      },
+      required: ["message"],
+    },
+  },
+  {
+    name: "desktop_run_shell",
+    description:
+      "Execute a shell command on the user's Kali Linux PC (requires user confirmation modal AND allow_shell=true in ~/.config/mayra/config.json).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        command: { type: Type.STRING, description: "Shell command to execute." },
+      },
+      required: ["command"],
+    },
+  },
+];
+
+function toJsonSchemaType(t: unknown): string {
+  if (t === Type.NUMBER) return "number";
+  if (t === Type.INTEGER) return "integer";
+  if (t === Type.BOOLEAN) return "boolean";
+  return "string";
+}
+
+export const GROQ_DESKTOP_TOOLS = DESKTOP_TOOL_DECLARATIONS.map((fn) => ({
+  type: "function" as const,
+  function: {
+    name: fn.name,
+    description: fn.description,
+    parameters: {
+      type: "object",
+      properties: Object.fromEntries(
+        Object.entries(fn.parameters?.properties || {}).map(([k, v]) => [
+          k,
+          {
+            type: toJsonSchemaType(v.type),
+            description: v.description,
+          },
+        ])
+      ),
+      required: fn.parameters?.required || [],
+    },
+  },
+}));

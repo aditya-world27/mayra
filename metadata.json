@@ -1,0 +1,6 @@
+{
+  "name": "MAYRA AI",
+  "description": "Personal Dual-API Voice & Chat AI Assistant with Hindi, English, and Japanese Natural Girl Voices",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

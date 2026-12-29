@@ -1,0 +1,5089 @@
+#!/usr/bin/env python3
+"""
+mayra-desktop: Local Kali Linux (X11/XFCE) companion HTTP daemon for MAYRA AI.
+
+Phase 1 capabilities:
+- Strict 127.0.0.1 binding, chmod 600 token, X-Mayra-Token auth + CORS / PNA headers.
+- All 15 OS/screen/audio/media/window/shell actions.
+- Shared 16kHz AudioCaptureHub driving Double-Clap trigger + offline Vosk/openWakeWord wake word ("Hey Mayra" / "Mayra").
+- Global X11 Push-to-Talk hotkey (default Super+M) via pynput.
+- Floating always-on-top mini-orb window served at http://127.0.0.1:<port>/orb + 30s silence auto-sleep.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+IS_WINDOWS = sys.platform.startswith("win")
+
+CONFIG_DIR = Path.home() / ".config" / "mayra"
+DATA_DIR = Path.home() / ".local" / "share" / "mayra"
+MODELS_DIR = DATA_DIR / "models"
+ORB_PROFILE_DIR = DATA_DIR / "orb-profile"
+TRASH_DIR = DATA_DIR / "trash"
+TOKEN_FILE = CONFIG_DIR / "token"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+INSTALL_META_FILE = CONFIG_DIR / "install_meta.json"
+AUTOSTART_DIR = Path.home() / ".config" / "autostart"
+AUTOSTART_HELPER_FILE = AUTOSTART_DIR / "mayra.desktop"
+AUTOSTART_APP_FILE = AUTOSTART_DIR / "mayra-app.desktop"
+WINDOWS_STARTUP_DIR = (
+    Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+    / "Microsoft"
+    / "Windows"
+    / "Start Menu"
+    / "Programs"
+    / "Startup"
+)
+WINDOWS_STARTUP_VBS = WINDOWS_STARTUP_DIR / "mayra-helper.vbs"
+CLIPBOARD_FILE = CONFIG_DIR / "clipboard_history.json"
+AUDIT_LOG_FILE = CONFIG_DIR / "audit_log.json"
+ROUTINES_FILE = CONFIG_DIR / "routines.json"
+LOG_FILE = CONFIG_DIR / "mayra.log"
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+MAX_READ_CHARS = 20000
+MAX_SHELL_CHARS = 12000
+MAX_CLIPBOARD_HISTORY = 50
+MAX_CLIPBOARD_ITEM_CHARS = 12000
+MAX_AUDIT_ENTRIES = 300
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "port": DEFAULT_PORT,
+    "allow_shell": False,
+    "allow_outside_home": False,
+    "open_url": "https://ais-dev-rkxwe64htapgkofvt5qpte-1004550813922.asia-southeast1.run.app",
+    "display": ":0",
+    # Double-clap trigger
+    "clap_enabled": True,
+    "clap_threshold": 0.25,
+    "clap_ratio": 6.0,
+    "clap_refractory_sec": 0.12,
+    "clap_window_min_sec": 0.15,
+    "clap_window_max_sec": 0.80,
+    "clap_cooldown_sec": 3.0,
+    # Phase 1: Offline wake word (default OFF for continuous mic privacy)
+    "wake_word_enabled": False,
+    "wake_engine": "vosk",
+    "wake_phrases": ["hey mayra", "mayra"],
+    "wake_model_path": "",
+    "wake_cooldown_sec": 3.0,
+    # Phase 1: Global push-to-talk hotkey + floating mini-orb + auto-sleep
+    "hotkey_enabled": True,
+    "hotkey_combo": "<super>+m",
+    "mini_orb_enabled": False,
+    "auto_sleep_sec": 0,
+    # Phase 2: Screen-aware assistant & clipboard tools (both default OFF for privacy)
+    "screen_context_enabled": False,
+    "clipboard_enabled": False,
+    # Phase 3: Multi-step Agent Mode (default OFF until user enables)
+    "agent_mode_enabled": False,
+    "agent_max_steps": 12,
+    "agent_task_timeout_sec": 180,
+    # PC Boot / Login Autostart
+    "autostart_enabled": True,
+    "autostart_start_server": True,
+    "autostart_open_app": False,
+}
+
+# Only safe runtime preferences can be updated over HTTP /config (never allow_shell / allow_outside_home).
+SAFE_RUNTIME_CONFIG_KEYS = {
+    "clap_enabled",
+    "clap_threshold",
+    "clap_ratio",
+    "wake_word_enabled",
+    "wake_engine",
+    "wake_phrases",
+    "wake_model_path",
+    "wake_cooldown_sec",
+    "hotkey_enabled",
+    "hotkey_combo",
+    "mini_orb_enabled",
+    "auto_sleep_sec",
+    "open_url",
+    "screen_context_enabled",
+    "clipboard_enabled",
+    "agent_mode_enabled",
+    "agent_max_steps",
+    "agent_task_timeout_sec",
+    "autostart_enabled",
+    "autostart_start_server",
+    "autostart_open_app",
+}
+
+WAKE_PHONETIC_ALIASES = [
+    "hey mayra",
+    "mayra",
+    "hey myra",
+    "myra",
+    "hey mira",
+    "mira",
+    "maira",
+    "mayara",
+]
+
+APP_ALIASES: Dict[str, List[str]] = {
+    "browser": ["firefox-esr", "firefox", "chromium", "google-chrome", "msedge.exe", "chrome.exe"],
+    "web browser": ["firefox-esr", "firefox", "google-chrome", "msedge.exe", "chrome.exe"],
+    "firefox": ["firefox-esr", "firefox", "firefox.exe"],
+    "chrome": ["google-chrome", "chromium", "chromium-browser", "chrome.exe"],
+    "google chrome": ["google-chrome", "chromium", "chrome.exe"],
+    "edge": ["microsoft-edge", "msedge.exe"],
+    "terminal": ["x-terminal-emulator", "xfce4-terminal", "gnome-terminal", "konsole", "qterminal", "xterm", "wt.exe", "powershell.exe", "cmd.exe"],
+    "powershell": ["powershell.exe", "pwsh"],
+    "cmd": ["cmd.exe"],
+    "files": ["thunar", "nautilus", "dolphin", "nemo", "pcmanfm", "explorer.exe"],
+    "file manager": ["thunar", "nautilus", "dolphin", "nemo", "pcmanfm", "explorer.exe"],
+    "explorer": ["explorer.exe", "thunar"],
+    "editor": ["mousepad", "gedit", "kate", "nano", "notepad.exe"],
+    "text editor": ["mousepad", "gedit", "kate", "notepad.exe"],
+    "notepad": ["notepad.exe", "mousepad"],
+    "mousepad": ["mousepad"],
+    "vscode": ["code", "code.cmd"],
+    "vs code": ["code", "code.cmd"],
+    "code": ["code", "code.cmd"],
+    "vlc": ["vlc", "vlc.exe"],
+    "spotify": ["spotify", "Spotify.exe"],
+    "calculator": ["galculator", "gnome-calculator", "kcalc", "xcalc", "calc.exe"],
+    "wireshark": ["wireshark", "wireshark.exe"],
+    "nmap": ["nmap", "nmap.exe"],
+    "burpsuite": ["burpsuite", "BurpSuiteCommunity"],
+    "metasploit": ["msfconsole"],
+}
+
+PATH_ALIASES: Dict[str, Path] = {
+    "home": Path.home(),
+    "~": Path.home(),
+    "downloads": Path.home() / "Downloads",
+    "desktop": Path.home() / "Desktop",
+    "documents": Path.home() / "Documents",
+    "pictures": Path.home() / "Pictures",
+    "videos": Path.home() / "Videos",
+    "music": Path.home() / "Music",
+}
+
+DESKTOP_FIELD_CODES = {"%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
+
+CONFIG_LOCK = threading.Lock()
+
+
+def setup_logging(verbose: bool = False) -> logging.Logger:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+
+    logger = logging.getLogger("mayra-desktop")
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.handlers.clear()
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    try:
+        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+    except OSError:
+        pass
+
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    logger.addHandler(sh)
+    return logger
+
+
+LOGGER = setup_logging()
+
+
+def ensure_config() -> Dict[str, Any]:
+    with CONFIG_LOCK:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(CONFIG_DIR, 0o700)
+        except OSError:
+            pass
+
+        cfg = dict(DEFAULT_CONFIG)
+        if CONFIG_FILE.exists():
+            try:
+                loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+            except Exception as exc:
+                LOGGER.warning("Failed to parse %s (%s); using defaults.", CONFIG_FILE, exc)
+        else:
+            try:
+                CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                os.chmod(CONFIG_FILE, 0o600)
+            except OSError as exc:
+                LOGGER.warning("Could not write default config %s: %s", CONFIG_FILE, exc)
+        return cfg
+
+
+def load_install_meta() -> Dict[str, Any]:
+    if not INSTALL_META_FILE.exists():
+        return {}
+    try:
+        parsed = json.loads(INSTALL_META_FILE.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def sync_autostart_files(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Synchronizes OS startup entries (~/.config/autostart on Linux or Startup folder VBS on Windows)."""
+    autostart_enabled = bool(cfg.get("autostart_enabled", True))
+    start_server = bool(cfg.get("autostart_start_server", True))
+    open_app = bool(cfg.get("autostart_open_app", False))
+
+    if IS_WINDOWS:
+        WINDOWS_STARTUP_DIR.mkdir(parents=True, exist_ok=True)
+        script_path = DATA_DIR / "mayra_desktop.py"
+        if not script_path.exists():
+            script_path = Path(__file__).resolve()
+        pyw_venv = DATA_DIR / "venv" / "Scripts" / "pythonw.exe"
+        py_venv = DATA_DIR / "venv" / "Scripts" / "python.exe"
+        py_exe = pyw_venv if pyw_venv.exists() else (py_venv if py_venv.exists() else Path(sys.executable))
+        if autostart_enabled:
+            cmd_line = f'"{py_exe}" "{script_path}"'
+            vbs_content = (
+                'Set WshShell = CreateObject("WScript.Shell")\n'
+                f'WshShell.Run "{cmd_line.replace(chr(34), chr(34) * 2)}", 0, False\n'
+            )
+            WINDOWS_STARTUP_VBS.write_text(vbs_content, encoding="utf-8")
+        elif WINDOWS_STARTUP_VBS.exists():
+            try:
+                WINDOWS_STARTUP_VBS.unlink()
+            except OSError:
+                pass
+        return {
+            "autostart_enabled": autostart_enabled,
+            "autostart_start_server": start_server,
+            "autostart_open_app": open_app,
+            "server_installed": False,
+            "helper_desktop_path": str(WINDOWS_STARTUP_VBS),
+            "app_desktop_path": "",
+        }
+
+    AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
+    meta = load_install_meta()
+    launcher_raw = str(meta.get("launcher_path") or (Path.home() / ".local" / "bin" / "mayra-ai")).strip()
+    launcher_path = Path(launcher_raw)
+    launcher_exists = launcher_path.exists() and os.access(launcher_path, os.X_OK)
+
+    if launcher_exists and start_server:
+        daemon_exec = f'sh -c "sleep 4 && \'{launcher_path}\' --daemon >> \'{LOG_FILE}\' 2>&1"'
+        comment = "Auto-start MAYRA AI server and Kali Desktop Helper on login"
+    else:
+        script_path = DATA_DIR / "mayra_desktop.py"
+        if not script_path.exists():
+            script_path = Path(__file__).resolve()
+        py_exec = DATA_DIR / "venv" / "bin" / "python"
+        py_bin = str(py_exec if py_exec.exists() else Path(sys.executable))
+        daemon_exec = f'sh -c "sleep 4 && \'{py_bin}\' \'{script_path}\' >> \'{LOG_FILE}\' 2>&1"'
+        comment = "Local Kali Linux desktop companion, wake word, hotkey & clap listener for MAYRA AI"
+
+    hidden_val = "false" if autostart_enabled else "true"
+    gnome_val = "true" if autostart_enabled else "false"
+
+    helper_entry = "\n".join([
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=MAYRA Desktop Helper",
+        f"Comment={comment}",
+        f"Exec={daemon_exec}",
+        "Icon=mayra-ai",
+        "Terminal=false",
+        f"Hidden={hidden_val}",
+        f"X-GNOME-Autostart-enabled={gnome_val}",
+        "",
+    ])
+    AUTOSTART_HELPER_FILE.write_text(helper_entry, encoding="utf-8")
+
+    if autostart_enabled and open_app and launcher_exists:
+        app_entry = "\n".join([
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=MAYRA AI Workspace",
+            "Comment=Open MAYRA AI Desktop Window automatically on login",
+            f"Exec=sh -c \"sleep 7 && '{launcher_path}' >> '{LOG_FILE}' 2>&1\"",
+            "Icon=mayra-ai",
+            "Terminal=false",
+            "Hidden=false",
+            "X-GNOME-Autostart-enabled=true",
+            "",
+        ])
+        AUTOSTART_APP_FILE.write_text(app_entry, encoding="utf-8")
+    elif AUTOSTART_APP_FILE.exists():
+        try:
+            AUTOSTART_APP_FILE.unlink()
+        except OSError:
+            pass
+
+    return {
+        "autostart_enabled": autostart_enabled,
+        "autostart_start_server": start_server,
+        "autostart_open_app": open_app,
+        "server_installed": launcher_exists,
+        "helper_desktop_path": str(AUTOSTART_HELPER_FILE),
+        "app_desktop_path": str(AUTOSTART_APP_FILE),
+    }
+
+
+def update_runtime_config(patch: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """Safely updates allowed non-privileged keys in ~/.config/mayra/config.json."""
+    updated_keys: List[str] = []
+    with CONFIG_LOCK:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        cfg = dict(DEFAULT_CONFIG)
+        if CONFIG_FILE.exists():
+            try:
+                loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+            except Exception:
+                pass
+
+        for key, value in patch.items():
+            if key not in SAFE_RUNTIME_CONFIG_KEYS:
+                continue
+            if key in (
+                "clap_enabled",
+                "wake_word_enabled",
+                "hotkey_enabled",
+                "mini_orb_enabled",
+                "screen_context_enabled",
+                "clipboard_enabled",
+                "agent_mode_enabled",
+                "autostart_enabled",
+                "autostart_start_server",
+                "autostart_open_app",
+            ):
+                cfg[key] = bool(value)
+                updated_keys.append(key)
+            elif key in ("clap_threshold", "clap_ratio", "wake_cooldown_sec"):
+                cfg[key] = max(0.01, min(50.0, float(value)))
+                updated_keys.append(key)
+            elif key == "auto_sleep_sec":
+                cfg[key] = max(5, min(300, int(value)))
+                updated_keys.append(key)
+            elif key == "agent_max_steps":
+                cfg[key] = max(1, min(25, int(value)))
+                updated_keys.append(key)
+            elif key == "agent_task_timeout_sec":
+                cfg[key] = max(15, min(600, int(value)))
+                updated_keys.append(key)
+            elif key == "wake_engine":
+                eng = str(value).strip().lower()
+                if eng in ("vosk", "openwakeword"):
+                    cfg[key] = eng
+                    updated_keys.append(key)
+            elif key == "wake_phrases" and isinstance(value, list):
+                phrases = [str(p).strip().lower() for p in value if str(p).strip()]
+                if phrases:
+                    cfg[key] = phrases[:12]
+                    updated_keys.append(key)
+            elif key in ("wake_model_path", "hotkey_combo", "open_url"):
+                cfg[key] = str(value).strip()
+                updated_keys.append(key)
+
+        if updated_keys:
+            fd = os.open(str(CONFIG_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, (json.dumps(cfg, indent=2) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(CONFIG_FILE, 0o600)
+            except OSError:
+                pass
+            if any(k.startswith("autostart_") for k in updated_keys):
+                try:
+                    sync_autostart_files(cfg)
+                except Exception as exc:
+                    LOGGER.warning("Failed to sync autostart desktop entries: %s", exc)
+
+        return cfg, updated_keys
+
+
+def ensure_token() -> str:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+
+    if TOKEN_FILE.exists():
+        existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if existing:
+            try:
+                os.chmod(TOKEN_FILE, 0o600)
+            except OSError:
+                pass
+            return existing
+
+    token = secrets.token_urlsafe(32)
+    fd = os.open(str(TOKEN_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (token + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+def gui_env(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    env = os.environ.copy()
+    if IS_WINDOWS:
+        return env
+    if not env.get("DISPLAY"):
+        env["DISPLAY"] = str((cfg or ensure_config()).get("display") or ":0")
+    if not env.get("XAUTHORITY"):
+        xauth = Path.home() / ".Xauthority"
+        if xauth.exists():
+            env["XAUTHORITY"] = str(xauth)
+    return env
+
+
+def get_time_aware_hinglish_greeting(now: Optional[datetime.datetime] = None) -> str:
+    dt = now or datetime.datetime.now()
+    hour = dt.hour
+    if 5 <= hour < 12:
+        return "Good morning! Main MAYRA hoon, batao aaj kya kaam karein?"
+    if 12 <= hour < 17:
+        return "Good afternoon! Haan bolo, main sun rahi hoon."
+    if 17 <= hour < 22:
+        return "Good evening! Batao kya help chahiye?"
+    return "Late night mode! Haan bolo, kya karna hai?"
+
+
+def resolve_path(raw_path: str, require_home: bool = False, cfg: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Path], Optional[str]]:
+    raw = (raw_path or "").strip() or "~"
+    lower = raw.lower()
+    if lower in PATH_ALIASES:
+        candidate = PATH_ALIASES[lower]
+    else:
+        expanded = os.path.expanduser(raw)
+        candidate = Path(expanded)
+        if not candidate.is_absolute():
+            candidate = Path.home() / candidate
+
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        return None, f"Invalid path: {exc}"
+
+    blocked_segments = {".ssh", ".gnupg", ".aws", ".kube", ".env"}
+    if any(part in blocked_segments for part in resolved.parts):
+        return None, "Access to sensitive credential paths (.ssh, .gnupg, .aws, .kube, .env) is blocked."
+
+    active_cfg = cfg if cfg is not None else ensure_config()
+    if require_home and not bool(active_cfg.get("allow_outside_home", False)):
+        home_resolved = Path.home().resolve()
+        if resolved != home_resolved and home_resolved not in resolved.parents:
+            return None, f"Access restricted to home directory ({home_resolved}); set allow_outside_home=true in {CONFIG_FILE} to override."
+
+    return resolved, None
+
+
+def find_desktop_exec(app_query: str) -> Optional[List[str]]:
+    needle = app_query.strip().lower()
+    if not needle:
+        return None
+
+    desktop_dirs = [
+        Path.home() / ".local" / "share" / "applications",
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+    ]
+    exact_match: Optional[List[str]] = None
+    partial_match: Optional[List[str]] = None
+
+    for d in desktop_dirs:
+        if not d.is_dir():
+            continue
+        for entry in sorted(d.glob("*.desktop")):
+            try:
+                text = entry.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+
+            name_val = ""
+            generic_val = ""
+            exec_val = ""
+            in_main_section = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("["):
+                    in_main_section = stripped == "[Desktop Entry]"
+                    continue
+                if not in_main_section or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k == "Name" and not name_val:
+                    name_val = v
+                elif k == "GenericName" and not generic_val:
+                    generic_val = v
+                elif k == "Exec" and not exec_val:
+                    exec_val = v
+
+            if not exec_val:
+                continue
+
+            try:
+                parts = [tok for tok in shlex.split(exec_val) if tok not in DESKTOP_FIELD_CODES]
+            except ValueError:
+                parts = [tok for tok in exec_val.split() if not tok.startswith("%")]
+            if not parts:
+                continue
+
+            binary = parts[0]
+            if not (shutil.which(binary) or os.path.exists(binary)):
+                continue
+
+            name_l = name_val.lower()
+            generic_l = generic_val.lower()
+            stem_l = entry.stem.lower()
+
+            if name_l == needle or stem_l == needle:
+                exact_match = parts
+                break
+            if partial_match is None and (
+                needle in name_l or needle in generic_l or needle in stem_l
+            ):
+                partial_match = parts
+
+        if exact_match is not None:
+            break
+
+    return exact_match or partial_match
+
+
+def launch_detached(cmd: List[str], cfg: Dict[str, Any]) -> subprocess.Popen[bytes]:
+    if IS_WINDOWS:
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        return subprocess.Popen(
+            cmd,
+            env=gui_env(cfg),
+            creationflags=creationflags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return subprocess.Popen(
+        cmd,
+        env=gui_env(cfg),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _find_windows_app_shortcut(name_lower: str) -> Optional[Path]:
+    start_dirs = [
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ]
+    for root in start_dirs:
+        if not root.is_dir():
+            continue
+        for entry in root.rglob("*.lnk"):
+            if name_lower in entry.stem.lower():
+                return entry
+    return None
+
+
+def discover_installed_apps(query: Optional[str] = None, limit: int = 80) -> List[Dict[str, Any]]:
+    needle = (query or "").strip().lower()
+    seen: set[str] = set()
+    results: List[Dict[str, Any]] = []
+
+    def add_entry(name: str, cmd: List[str], source: str, categories: str = "") -> None:
+        key = name.strip().lower()
+        if not key or key in seen:
+            return
+        if needle and needle not in key and needle not in " ".join(cmd).lower() and needle not in categories.lower():
+            return
+        seen.add(key)
+        results.append({
+            "name": name.strip(),
+            "command": cmd,
+            "source": source,
+            "categories": categories,
+            "installed": True,
+        })
+
+    # 1. Check known APP_ALIASES
+    for alias, candidates in APP_ALIASES.items():
+        for cand in candidates:
+            resolved = shutil.which(cand)
+            if resolved:
+                add_entry(alias, [resolved], "alias", "preset")
+                break
+
+    # 2. Scan Linux .desktop entries or Windows Start Menu shortcuts
+    if IS_WINDOWS:
+        start_dirs = [
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        for root in start_dirs:
+            if not root.is_dir():
+                continue
+            for entry in sorted(root.rglob("*.lnk")):
+                add_entry(entry.stem, [str(entry)], "start_menu")
+                if len(results) >= limit:
+                    return results
+    else:
+        desktop_dirs = [
+            Path.home() / ".local" / "share" / "applications",
+            Path("/usr/local/share/applications"),
+            Path("/usr/share/applications"),
+        ]
+        for d in desktop_dirs:
+            if not d.is_dir():
+                continue
+            for entry in sorted(d.glob("*.desktop")):
+                try:
+                    text = entry.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                name_val = ""
+                exec_val = ""
+                cats_val = ""
+                no_display = False
+                in_main = False
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if stripped.startswith("["):
+                        in_main = stripped == "[Desktop Entry]"
+                        continue
+                    if not in_main or "=" not in stripped:
+                        continue
+                    k, v = stripped.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "NoDisplay" and v.lower() == "true":
+                        no_display = True
+                    elif k == "Name" and not name_val:
+                        name_val = v
+                    elif k == "Exec" and not exec_val:
+                        exec_val = v
+                    elif k == "Categories" and not cats_val:
+                        cats_val = v
+                if no_display or not exec_val:
+                    continue
+                try:
+                    parts = [tok for tok in shlex.split(exec_val) if tok not in DESKTOP_FIELD_CODES]
+                except ValueError:
+                    parts = [tok for tok in exec_val.split() if not tok.startswith("%")]
+                if not parts:
+                    continue
+                binary = parts[0]
+                if not (shutil.which(binary) or os.path.exists(binary)):
+                    continue
+                add_entry(name_val or entry.stem, parts, "desktop_entry", cats_val)
+                if len(results) >= limit:
+                    return results
+
+    # 3. Direct PATH match if user searched a specific CLI binary
+    if needle and len(results) < limit:
+        direct_bin = shutil.which(needle) or shutil.which((query or "").strip())
+        if direct_bin:
+            add_entry((query or "").strip(), [direct_bin], "path")
+
+    return results[:limit]
+
+
+def resolve_app_command(name: str) -> Tuple[Optional[List[str]], str]:
+    key = name.strip().lower()
+    if not key:
+        return None, "none"
+
+    candidates: List[str] = []
+    if key in APP_ALIASES:
+        candidates.extend(APP_ALIASES[key])
+    candidates.extend([name.strip(), key.replace(" ", "-"), key])
+    if IS_WINDOWS:
+        candidates.extend([f"{name.strip()}.exe", f"{key}.exe"])
+
+    for cand in candidates:
+        resolved_bin = shutil.which(cand)
+        if resolved_bin:
+            return [resolved_bin], "alias_or_path"
+
+    if IS_WINDOWS:
+        shortcut = _find_windows_app_shortcut(key)
+        if shortcut is not None:
+            return [str(shortcut)], "start_menu"
+        common_paths = [
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+            Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))),
+        ]
+        for root in common_paths:
+            exe_cand = root / name.strip() / f"{name.strip()}.exe"
+            if exe_cand.exists():
+                return [str(exe_cand)], "program_files"
+        return None, "missing"
+
+    desktop_cmd = find_desktop_exec(name)
+    if desktop_cmd:
+        return desktop_cmd, "desktop_entry"
+
+    return None, "missing"
+
+
+def action_search_apps(body: Dict[str, Any]) -> Dict[str, Any]:
+    query = str(body.get("query") or "").strip()
+    limit = max(1, min(200, int(body.get("limit") or 60)))
+    apps = discover_installed_apps(query=query or None, limit=limit)
+    return {
+        "ok": True,
+        "query": query,
+        "count": len(apps),
+        "apps": apps,
+    }
+
+
+def action_check_app(body: Dict[str, Any]) -> Dict[str, Any]:
+    name = str(body.get("name") or body.get("app") or "").strip()
+    if not name:
+        return {"ok": False, "error": "Missing required field: name"}
+    cmd, method = resolve_app_command(name)
+    if cmd:
+        return {
+            "ok": True,
+            "app": name,
+            "installed": True,
+            "method": method,
+            "command": cmd,
+        }
+    pkg_guess = re.sub(r"[^a-z0-9._-]", "", name.lower().replace(" ", "-")) or name.lower()
+    hint = (
+        f"Install on Windows via winget/installer."
+        if IS_WINDOWS
+        else f"Not installed. On Kali/Debian run: sudo apt update && sudo apt install -y {pkg_guess}"
+    )
+    matches = discover_installed_apps(query=name[:3], limit=5) if len(name) >= 3 else []
+    return {
+        "ok": True,
+        "app": name,
+        "installed": False,
+        "method": "missing",
+        "command": [],
+        "install_hint": hint,
+        "alternatives": [m["name"] for m in matches],
+    }
+
+
+def action_open_app(body: Dict[str, Any]) -> Dict[str, Any]:
+    name = str(body.get("name") or body.get("app") or "").strip()
+    if not name:
+        return {"ok": False, "error": "Missing required field: name"}
+
+    cfg = ensure_config()
+    cmd, method = resolve_app_command(name)
+    if not cmd:
+        pkg_guess = re.sub(r"[^a-z0-9._-]", "", name.lower().replace(" ", "-")) or name.lower()
+        return {
+            "ok": False,
+            "installed": False,
+            "app": name,
+            "install_hint": f"sudo apt update && sudo apt install -y {pkg_guess}" if not IS_WINDOWS else "Install app first.",
+            "error": f"Application '{name}' is not installed (not found in aliases, PATH, or .desktop entries).",
+        }
+
+    if IS_WINDOWS and method == "start_menu" and len(cmd) == 1 and cmd[0].lower().endswith(".lnk"):
+        os.startfile(cmd[0])  # type: ignore[attr-defined]
+        return {"ok": True, "installed": True, "verified": True, "app": name, "method": method, "command": cmd}
+
+    proc = launch_detached(cmd, cfg)
+    return {
+        "ok": True,
+        "installed": True,
+        "verified": True,
+        "app": name,
+        "method": method,
+        "command": cmd,
+        "pid": proc.pid,
+    }
+
+
+def action_open_path(body: Dict[str, Any]) -> Dict[str, Any]:
+    raw_path = str(body.get("path") or "").strip()
+    if not raw_path:
+        return {"ok": False, "error": "Missing required field: path"}
+
+    cfg = ensure_config()
+    resolved, err = resolve_path(raw_path, require_home=False, cfg=cfg)
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Invalid path"}
+    if not resolved.exists():
+        return {"ok": False, "error": f"Path does not exist: {resolved}"}
+
+    if IS_WINDOWS:
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
+        return {"ok": True, "path": str(resolved)}
+
+    opener = shutil.which("xdg-open")
+    if not opener:
+        return {"ok": False, "error": "xdg-open not installed"}
+
+    proc = launch_detached([opener, str(resolved)], cfg)
+    return {"ok": True, "path": str(resolved), "pid": proc.pid}
+
+
+def action_list_dir(body: Dict[str, Any]) -> Dict[str, Any]:
+    raw_path = str(body.get("path") or "~").strip()
+    cfg = ensure_config()
+    resolved, err = resolve_path(raw_path, require_home=True, cfg=cfg)
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Invalid path"}
+    if not resolved.exists():
+        return {"ok": False, "error": f"Directory not found: {resolved}"}
+    if not resolved.is_dir():
+        return {"ok": False, "error": f"Path is not a directory: {resolved}"}
+
+    entries: List[Dict[str, Any]] = []
+    for item in sorted(resolved.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        if len(entries) >= 250:
+            break
+        size = 0
+        try:
+            if item.is_file():
+                size = item.stat().st_size
+        except OSError:
+            size = 0
+        entries.append({
+            "name": item.name,
+            "is_dir": item.is_dir(),
+            "size": size,
+        })
+
+    return {"ok": True, "path": str(resolved), "count": len(entries), "entries": entries}
+
+
+def action_read_file(body: Dict[str, Any]) -> Dict[str, Any]:
+    raw_path = str(body.get("path") or "").strip()
+    if not raw_path:
+        return {"ok": False, "error": "Missing required field: path"}
+
+    cfg = ensure_config()
+    resolved, err = resolve_path(raw_path, require_home=True, cfg=cfg)
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Invalid path"}
+    if not resolved.exists():
+        return {"ok": False, "error": f"File not found: {resolved}"}
+    if not resolved.is_file():
+        return {"ok": False, "error": f"Path is not a file: {resolved}"}
+
+    raw_bytes = resolved.read_bytes()
+    if b"\x00" in raw_bytes[:2048]:
+        return {"ok": False, "error": f"File appears to be binary: {resolved}"}
+
+    full_text = raw_bytes.decode("utf-8", errors="replace")
+    truncated = len(full_text) > MAX_READ_CHARS
+    content = full_text[:MAX_READ_CHARS]
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "content": content,
+        "truncated": truncated,
+        "chars": len(content),
+    }
+
+
+def action_open_url(body: Dict[str, Any]) -> Dict[str, Any]:
+    url = str(body.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "Missing required field: url"}
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return {"ok": False, "error": "URL must be a valid http:// or https:// address."}
+
+    if IS_WINDOWS:
+        webbrowser.open(url)
+        return {"ok": True, "url": url}
+
+    opener = shutil.which("xdg-open")
+    if not opener:
+        webbrowser.open(url)
+        return {"ok": True, "url": url}
+
+    cfg = ensure_config()
+    proc = launch_detached([opener, url], cfg)
+    return {"ok": True, "url": url, "pid": proc.pid}
+
+
+def resolve_youtube_watch_url(query: str) -> Optional[str]:
+    """Resolves the top YouTube video watch URL with autoplay so songs start playing immediately."""
+    try:
+        encoded = urllib.parse.quote_plus(query)
+        search_url = f"https://www.youtube.com/results?search_query={encoded}"
+        req = urllib.request.Request(
+            search_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        match = re.search(r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if not match:
+            match = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if match:
+            return f"https://www.youtube.com/watch?v={match.group(1)}&autoplay=1"
+    except Exception as exc:
+        LOGGER.debug("YouTube direct watch resolution skipped: %s", exc)
+    return None
+
+
+def _play_youtube_in_playwright_tab(target_url: str, timeout_ms: int = 12000) -> Optional[Dict[str, Any]]:
+    """Navigates the active Playwright browser tab to target_url and verifies video playback started."""
+    if not BROWSER_SESSION.is_available():
+        return None
+    try:
+        with BROWSER_SESSION._lock:
+            page, pages = BROWSER_SESSION._ensure_open(headless=False)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                page.wait_for_selector("video", timeout=6000)
+            except Exception:
+                pass
+            play_state = page.evaluate("""async () => {
+              const v = document.querySelector('video');
+              if (!v) return { hasVideo: false, playing: false, paused: true, title: document.title, url: location.href };
+              try {
+                if (v.paused) {
+                  await v.play().catch(() => {});
+                }
+              } catch (e) {}
+              const t0 = v.currentTime || 0;
+              await new Promise((r) => setTimeout(r, 700));
+              const t1 = v.currentTime || 0;
+              const playing = !v.paused && (t1 > t0 || v.readyState >= 2);
+              return {
+                hasVideo: true,
+                playing,
+                paused: Boolean(v.paused),
+                currentTime: Number(t1.toFixed(2)),
+                title: document.title,
+                url: location.href,
+              };
+            }""")
+            verified_playing = bool(play_state.get("playing"))
+            return {
+                "ok": True,
+                "engine": "playwright",
+                "reused_active_tab": len(pages) >= 1,
+                "tab_count": len(pages),
+                "url": play_state.get("url") or target_url,
+                "title": play_state.get("title") or "",
+                "direct_play": bool(play_state.get("hasVideo")),
+                "verified_playback": verified_playing,
+                "paused": bool(play_state.get("paused", True)),
+                "currentTime": play_state.get("currentTime", 0),
+                **(
+                    {}
+                    if verified_playing
+                    else {
+                        "note": (
+                            "Video element found but playback did not advance (may be paused, blocked by autoplay policy, or showing an ad/consent dialog)."
+                            if play_state.get("hasVideo")
+                            else "Page opened, but no <video> element was detected on the page."
+                        )
+                    }
+                ),
+            }
+    except Exception as exc:
+        LOGGER.debug("Playwright YouTube active-tab playback unavailable: %s", exc)
+        return None
+
+
+def action_web_search(body: Dict[str, Any]) -> Dict[str, Any]:
+    query = str(body.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "error": "Missing required field: query"}
+
+    engine = str(body.get("engine") or "google").lower().strip()
+    encoded = urllib.parse.quote_plus(query)
+    autoplay_requested = bool(body.get("autoplay", True))
+    resolved_direct = False
+    if engine == "youtube":
+        direct_url = resolve_youtube_watch_url(query) if autoplay_requested else None
+        if direct_url:
+            url = direct_url
+            resolved_direct = True
+        else:
+            url = f"https://www.youtube.com/results?search_query={encoded}"
+        # Prefer playing directly in the active Playwright browser tab with verified <video> playback
+        if autoplay_requested and resolved_direct:
+            pw_res = _play_youtube_in_playwright_tab(url)
+            if pw_res and pw_res.get("ok"):
+                return {**pw_res, "query": query}
+    else:
+        url = f"https://www.google.com/search?q={encoded}"
+
+    if IS_WINDOWS:
+        webbrowser.open(url)
+        return {"ok": True, "query": query, "url": url, "direct_play": resolved_direct, "verified_playback": False}
+
+    opener = shutil.which("xdg-open")
+    if not opener:
+        webbrowser.open(url)
+        return {"ok": True, "query": query, "url": url, "direct_play": resolved_direct, "verified_playback": False}
+
+    cfg = ensure_config()
+    proc = launch_detached([opener, url], cfg)
+    return {
+        "ok": True,
+        "query": query,
+        "url": url,
+        "direct_play": resolved_direct,
+        "verified_playback": False,
+        "note": "Opened in OS browser; Playwright active-tab control unavailable to verify <video> state." if engine == "youtube" else "",
+        "pid": proc.pid,
+    }
+
+
+def get_active_window_title(cfg: Optional[Dict[str, Any]] = None) -> str:
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                length = user32.GetWindowTextLengthW(hwnd)
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                return buf.value.strip()
+        except Exception:
+            pass
+        return ""
+
+    active_cfg = cfg or ensure_config()
+    env = gui_env(active_cfg)
+    if shutil.which("xdotool"):
+        try:
+            proc = subprocess.run(
+                ["xdotool", "getactivewindow", "getwindowname"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            pass
+    if shutil.which("xprop"):
+        try:
+            root_proc = subprocess.run(
+                ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if root_proc.returncode == 0 and "0x" in root_proc.stdout:
+                win_id = root_proc.stdout.strip().split()[-1]
+                if win_id and win_id != "0x0":
+                    name_proc = subprocess.run(
+                        ["xprop", "-id", win_id, "WM_NAME"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                    )
+                    if name_proc.returncode == 0 and "=" in name_proc.stdout:
+                        return name_proc.stdout.split("=", 1)[1].strip().strip('"')
+        except Exception:
+            pass
+    return ""
+
+
+def _build_capture_result(
+    shot_path: Path,
+    tool_used: str,
+    env: Dict[str, str],
+    include_image: bool,
+    active_window_title: str = "",
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ocr_text = ""
+    ocr_error: Optional[str] = None
+    if shutil.which("tesseract"):
+        try:
+            tess = subprocess.run(
+                ["tesseract", str(shot_path), "stdout", "--psm", "3"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=18,
+            )
+            if tess.returncode == 0:
+                ocr_text = tess.stdout.strip()
+            else:
+                ocr_error = tess.stderr.strip() or f"tesseract exited {tess.returncode}"
+        except Exception as exc:
+            ocr_error = str(exc)
+    else:
+        ocr_error = "tesseract not installed"
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "tool": tool_used,
+        "text": ocr_text,
+        "active_window_title": active_window_title,
+        "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    if extra:
+        result.update(extra)
+    if ocr_error:
+        result["ocr_warning"] = ocr_error
+
+    if include_image:
+        raw_img = shot_path.read_bytes()
+        result["image_base64"] = base64.b64encode(raw_img).decode("ascii")
+        result["mime_type"] = "image/png"
+        result["image_bytes"] = len(raw_img)
+
+    return result
+
+
+def _capture_full_screen(shot_path: Path, env: Dict[str, str]) -> Tuple[Optional[str], str]:
+    if IS_WINDOWS:
+        try:
+            from PIL import ImageGrab  # type: ignore
+            img = ImageGrab.grab(all_screens=True)
+            img.save(str(shot_path), format="PNG")
+            if shot_path.exists() and shot_path.stat().st_size > 0:
+                return "ImageGrab", ""
+        except Exception:
+            pass
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+            "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+            "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+            "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); "
+            f"$bmp.Save('{str(shot_path).replace(chr(39), chr(39)*2)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+            "$g.Dispose(); $bmp.Dispose()"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            if proc.returncode == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
+                return "powershell-screen", ""
+            return None, proc.stderr.strip() or "Windows screen capture failed"
+        except Exception as exc:
+            return None, f"Windows screen capture failed: {exc}"
+
+    attempts: List[Tuple[str, List[str]]] = []
+    if shutil.which("scrot"):
+        attempts.append(("scrot", ["scrot", str(shot_path)]))
+    if shutil.which("import"):
+        attempts.append(("import", ["import", "-window", "root", str(shot_path)]))
+    if shutil.which("gnome-screenshot"):
+        attempts.append(("gnome-screenshot", ["gnome-screenshot", "-f", str(shot_path)]))
+
+    if not attempts:
+        return None, "No screenshot tool available (install scrot, imagemagick, or gnome-screenshot)."
+
+    last_err = ""
+    for tool_name, cmd in attempts:
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            if proc.returncode == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
+                return tool_name, ""
+            last_err = proc.stderr.strip() or proc.stdout.strip() or f"{tool_name} exited {proc.returncode}"
+        except Exception as exc:
+            last_err = str(exc)
+    return None, f"Screenshot capture failed: {last_err}"
+
+
+def action_screen_read(body: Dict[str, Any]) -> Dict[str, Any]:
+    include_image = body.get("include_image", True) is not False
+    cfg = ensure_config()
+    env = gui_env(cfg)
+    active_title = get_active_window_title(cfg)
+
+    with tempfile.TemporaryDirectory(prefix="mayra-shot-") as tmp_dir:
+        shot_path = Path(tmp_dir) / "screen.png"
+        tool_used, err = _capture_full_screen(shot_path, env)
+        if not tool_used:
+            return {"ok": False, "error": err}
+        return _build_capture_result(shot_path, tool_used, env, include_image, active_window_title=active_title)
+
+
+def action_screen_context(body: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = ensure_config()
+    if not bool(cfg.get("screen_context_enabled", False)):
+        return {
+            "ok": False,
+            "screen_context_disabled": True,
+            "error": "Screen Context mode is OFF by default. Enable it via MAYRA Settings or click Start Screen Context.",
+            "_http_status": HTTPStatus.FORBIDDEN,
+        }
+
+    include_image = body.get("include_image", True) is not False
+    env = gui_env(cfg)
+    active_title = get_active_window_title(cfg)
+
+    with tempfile.TemporaryDirectory(prefix="mayra-ctx-") as tmp_dir:
+        shot_path = Path(tmp_dir) / "screen_context.png"
+        tool_used, err = _capture_full_screen(shot_path, env)
+        if not tool_used:
+            return {"ok": False, "error": err}
+        return _build_capture_result(
+            shot_path,
+            tool_used,
+            env,
+            include_image,
+            active_window_title=active_title,
+            extra={"mode": "full_screen"},
+        )
+
+
+def action_screen_region(body: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = ensure_config()
+    if not bool(cfg.get("screen_context_enabled", False)):
+        return {
+            "ok": False,
+            "screen_context_disabled": True,
+            "error": "Screen Context mode is OFF by default. Enable Screen Context before selecting a screen region.",
+            "_http_status": HTTPStatus.FORBIDDEN,
+        }
+
+    include_image = body.get("include_image", True) is not False
+    env = gui_env(cfg)
+    active_title = get_active_window_title(cfg)
+
+    with tempfile.TemporaryDirectory(prefix="mayra-region-") as tmp_dir:
+        shot_path = Path(tmp_dir) / "region.png"
+        tool_used: Optional[str] = None
+        geometry = ""
+        last_err = ""
+
+        # Prefer slop + import crop (clean box drag without frozen compositor artifacts)
+        if shutil.which("slop") and shutil.which("import"):
+            try:
+                slop_proc = subprocess.run(
+                    ["slop", "-f", "%wx%h+%x+%y"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                geom = slop_proc.stdout.strip()
+                if slop_proc.returncode != 0 or not geom or geom.startswith("0x0"):
+                    return {"ok": False, "cancelled": True, "error": "Region selection cancelled."}
+                geometry = geom
+                crop_proc = subprocess.run(
+                    ["import", "-window", "root", "-crop", geom, "+repage", str(shot_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if crop_proc.returncode == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
+                    tool_used = "slop+import"
+                else:
+                    last_err = crop_proc.stderr.strip() or "import -crop failed"
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "Region selection timed out after 45s."}
+            except Exception as exc:
+                last_err = str(exc)
+
+        if not tool_used and shutil.which("scrot"):
+            try:
+                proc = subprocess.run(
+                    ["scrot", "-s", str(shot_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                if proc.returncode == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
+                    tool_used = "scrot -s"
+                else:
+                    msg = proc.stderr.strip() or proc.stdout.strip()
+                    if "selection" in msg.lower() or "cancel" in msg.lower():
+                        return {"ok": False, "cancelled": True, "error": "Region selection cancelled."}
+                    last_err = msg or f"scrot -s exited {proc.returncode}"
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "Region selection timed out after 45s."}
+            except Exception as exc:
+                last_err = str(exc)
+
+        if not tool_used and shutil.which("import"):
+            try:
+                proc = subprocess.run(
+                    ["import", str(shot_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                if proc.returncode == 0 and shot_path.exists() and shot_path.stat().st_size > 0:
+                    tool_used = "import"
+                else:
+                    last_err = proc.stderr.strip() or "import selection failed"
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "Region selection timed out after 45s."}
+            except Exception as exc:
+                last_err = str(exc)
+
+        if not tool_used:
+            return {
+                "ok": False,
+                "error": last_err or "No region capture tool available (install slop + imagemagick or scrot).",
+            }
+
+        return _build_capture_result(
+            shot_path,
+            tool_used,
+            env,
+            include_image,
+            active_window_title=active_title,
+            extra={"mode": "region", "geometry": geometry},
+        )
+
+
+def _luhn_check(digits: str) -> bool:
+    total = 0
+    reverse = digits[::-1]
+    for idx, ch in enumerate(reverse):
+        n = ord(ch) - 48
+        if idx % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+SECRET_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
+    ("Google / Gemini API key", re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b")),
+    ("OpenAI / Stripe secret key", re.compile(r"\bsk-(?:proj-|live-|test-)?[0-9A-Za-z\-_]{20,}\b")),
+    ("Groq API key", re.compile(r"\bgsk_[0-9A-Za-z]{20,}\b")),
+    ("GitHub access token", re.compile(r"\b(?:gh[pousr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b")),
+    ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("JWT / bearer token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("Bearer authorization token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-_.~+/]{16,}=*")),
+    (
+        "Password or secret assignment",
+        re.compile(r"(?i)\b(?:password|passwd|pwd|api_?key|secret_?key|access_?token|refresh_?token|auth_?token)\b\s*[:=]\s*\S{4,}"),
+    ),
+]
+
+
+def looks_like_secret(text: str, helper_token: str = "") -> Optional[str]:
+    if not text:
+        return None
+    if helper_token and helper_token.strip() and helper_token.strip() in text:
+        return "MAYRA desktop helper token"
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            return label
+    # Check potential 13-19 digit payment card numbers via Luhn validation
+    for cand in re.findall(r"\b(?:\d[ -]?){13,19}\b", text):
+        digits = re.sub(r"\D", "", cand)
+        if 13 <= len(digits) <= 19 and _luhn_check(digits):
+            return "payment card number"
+    return None
+
+
+def read_x11_clipboard(cfg: Optional[Dict[str, Any]] = None) -> Tuple[Optional[str], Optional[str]]:
+    if IS_WINDOWS:
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if proc.returncode == 0:
+                return proc.stdout, None
+            return None, proc.stderr.strip() or "PowerShell Get-Clipboard failed"
+        except Exception as exc:
+            return None, str(exc)
+
+    env = gui_env(cfg)
+    if shutil.which("xclip"):
+        proc = subprocess.run(
+            ["xclip", "-o", "-selection", "clipboard"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0:
+            return proc.stdout, None
+        # Empty clipboard causes xclip exit 1 with "target STRING not available"
+        if "target" in (proc.stderr or "").lower():
+            return "", None
+        return None, proc.stderr.strip() or "xclip read failed"
+    if shutil.which("xsel"):
+        proc = subprocess.run(
+            ["xsel", "-ob"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0:
+            return proc.stdout, None
+        return None, proc.stderr.strip() or "xsel read failed"
+    return None, "Clipboard tool missing (install xclip or xsel)."
+
+
+def write_x11_clipboard(text: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    if IS_WINDOWS:
+        try:
+            encoded = base64.b64encode(text.encode("utf-16-le")).decode("ascii")
+            cmd = f"$t = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded}')); Set-Clipboard -Value $t"
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", cmd],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            return None if proc.returncode == 0 else (proc.stderr.strip() or "Set-Clipboard failed")
+        except Exception as exc:
+            return str(exc)
+
+    env = gui_env(cfg)
+    if shutil.which("xclip"):
+        proc = subprocess.run(
+            ["xclip", "-i", "-selection", "clipboard"],
+            input=text,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return None if proc.returncode == 0 else (proc.stderr.strip() or "xclip write failed")
+    if shutil.which("xsel"):
+        proc = subprocess.run(
+            ["xsel", "-ib"],
+            input=text,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return None if proc.returncode == 0 else (proc.stderr.strip() or "xsel write failed")
+    return "Clipboard tool missing (install xclip or xsel)."
+
+
+class ClipboardService:
+    """Local-only X11 clipboard reader/writer & secret-filtered 50-item history."""
+
+    def __init__(self, helper_token: str) -> None:
+        self.helper_token = helper_token
+        self._lock = threading.Lock()
+        self._last_seen_text = ""
+        self.stop_event = threading.Event()
+        self.reload_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.history: List[Dict[str, Any]] = self._load_history()
+
+    def _load_history(self) -> List[Dict[str, Any]]:
+        if not CLIPBOARD_FILE.exists():
+            return []
+        try:
+            raw = json.loads(CLIPBOARD_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                filtered: List[Dict[str, Any]] = []
+                for item in raw[:MAX_CLIPBOARD_HISTORY]:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        if not looks_like_secret(item["text"], self.helper_token):
+                            filtered.append(item)
+                return filtered
+        except Exception:
+            pass
+        return []
+
+    def _save_history(self) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self.history[:MAX_CLIPBOARD_HISTORY], indent=2).encode("utf-8")
+        fd = os.open(str(CLIPBOARD_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(CLIPBOARD_FILE, 0o600)
+        except OSError:
+            pass
+
+    def record_text(self, text: str) -> Tuple[bool, Optional[str]]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False, None
+        secret_reason = looks_like_secret(cleaned, self.helper_token)
+        if secret_reason:
+            return False, secret_reason
+
+        clipped = cleaned[:MAX_CLIPBOARD_ITEM_CHARS]
+        with self._lock:
+            if self.history and self.history[0].get("text") == clipped:
+                return True, None
+            entry = {
+                "id": f"clip-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+                "text": clipped,
+                "preview": clipped[:140].replace("\n", " "),
+                "chars": len(clipped),
+                "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            self.history = [entry] + [h for h in self.history if h.get("text") != clipped]
+            self.history = self.history[:MAX_CLIPBOARD_HISTORY]
+            self._save_history()
+        return True, None
+
+    def get_history(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self.history)
+
+    def clear_history(self) -> int:
+        with self._lock:
+            removed = len(self.history)
+            self.history = []
+            self._save_history()
+            return removed
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._poll_loop, name="mayra-clipboard", daemon=True)
+        self.thread.start()
+
+    def reload(self) -> None:
+        self.reload_event.set()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.reload_event.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.5)
+
+    def _poll_loop(self) -> None:
+        while not self.stop_event.is_set():
+            self.reload_event.clear()
+            cfg = ensure_config()
+            if not bool(cfg.get("clipboard_enabled", False)):
+                self.reload_event.wait(2.0)
+                continue
+            text, err = read_x11_clipboard(cfg)
+            if err is None and text is not None and text != self._last_seen_text:
+                self._last_seen_text = text
+                if text.strip():
+                    self.record_text(text)
+            self.reload_event.wait(2.0)
+
+
+def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
+    text = str(body.get("text") or "")
+    if not text:
+        return {"ok": False, "error": "Missing required field: text"}
+
+    if IS_WINDOWS:
+        try:
+            from pynput import keyboard  # type: ignore
+            ctrl = keyboard.Controller()
+            ctrl.type(text)
+            return {"ok": True, "typed_chars": len(text)}
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows typing failed (install pynput): {exc}"}
+
+    if not shutil.which("xdotool"):
+        return {"ok": False, "error": "xdotool is not installed"}
+
+    cfg = ensure_config()
+    proc = subprocess.run(
+        ["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", text],
+        env=gui_env(cfg),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or "xdotool type failed"}
+    return {"ok": True, "typed_chars": len(text)}
+
+
+def action_press_key(body: Dict[str, Any]) -> Dict[str, Any]:
+    key = str(body.get("key") or "").strip()
+    if not key:
+        return {"ok": False, "error": "Missing required field: key"}
+
+    if IS_WINDOWS:
+        try:
+            from pynput import keyboard  # type: ignore
+            ctrl = keyboard.Controller()
+            parts = [p.strip() for p in key.split("+") if p.strip()]
+            key_map = {
+                "return": keyboard.Key.enter,
+                "enter": keyboard.Key.enter,
+                "esc": keyboard.Key.esc,
+                "escape": keyboard.Key.esc,
+                "tab": keyboard.Key.tab,
+                "space": keyboard.Key.space,
+                "backspace": keyboard.Key.backspace,
+                "delete": keyboard.Key.delete,
+                "up": keyboard.Key.up,
+                "down": keyboard.Key.down,
+                "left": keyboard.Key.left,
+                "right": keyboard.Key.right,
+                "ctrl": keyboard.Key.ctrl,
+                "control_l": keyboard.Key.ctrl,
+                "alt": keyboard.Key.alt,
+                "shift": keyboard.Key.shift,
+                "super": keyboard.Key.cmd,
+            }
+            resolved_keys = [key_map.get(p.lower(), p.lower() if len(p) == 1 else p) for p in parts]
+            for k in resolved_keys[:-1]:
+                ctrl.press(k)
+            try:
+                ctrl.tap(resolved_keys[-1])
+            finally:
+                for k in reversed(resolved_keys[:-1]):
+                    ctrl.release(k)
+            return {"ok": True, "key": key}
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows press_key failed: {exc}"}
+
+    if not shutil.which("xdotool"):
+        return {"ok": False, "error": "xdotool is not installed"}
+
+    cfg = ensure_config()
+    proc = subprocess.run(
+        ["xdotool", "key", "--clearmodifiers", key],
+        env=gui_env(cfg),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or f"xdotool key failed for '{key}'"}
+    return {"ok": True, "key": key}
+
+
+def get_screen_size(cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            w = int(user32.GetSystemMetrics(0) or 1920)
+            h = int(user32.GetSystemMetrics(1) or 1080)
+            return max(320, w), max(240, h)
+        except Exception:
+            return 1920, 1080
+
+    env = gui_env(cfg)
+    if shutil.which("xdotool"):
+        try:
+            proc = subprocess.run(["xdotool", "getdisplaygeometry"], env=env, capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0 and proc.stdout.strip():
+                parts = proc.stdout.strip().split()
+                if len(parts) >= 2:
+                    return int(parts[0]), int(parts[1])
+        except Exception:
+            pass
+    return 1920, 1080
+
+
+def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Clicks or scrolls anywhere on the screen using pixel coordinates or screen percentage."""
+    cfg = ensure_config()
+    sw, sh = get_screen_size(cfg)
+
+    raw_x = body.get("x")
+    raw_y = body.get("y")
+    raw_xp = body.get("x_pct")
+    raw_yp = body.get("y_pct")
+
+    if raw_xp is not None and raw_yp is not None:
+        xp = float(raw_xp)
+        yp = float(raw_yp)
+        if 0.0 <= xp <= 1.0 and 0.0 <= yp <= 1.0 and body.get("unit") == "ratio":
+            xp *= 100.0
+            yp *= 100.0
+        px = int(round((max(0.0, min(100.0, xp)) / 100.0) * (sw - 1)))
+        py = int(round((max(0.0, min(100.0, yp)) / 100.0) * (sh - 1)))
+    elif raw_x is not None and raw_y is not None:
+        px = max(0, min(sw - 1, int(round(float(raw_x)))))
+        py = max(0, min(sh - 1, int(round(float(raw_y)))))
+    else:
+        return {"ok": False, "error": "Provide either (x, y) pixels or (x_pct, y_pct) coordinates."}
+
+    button = str(body.get("button") or "left").strip().lower()
+    if button not in ("left", "right", "middle"):
+        button = "left"
+    clicks = max(1, min(3, int(body.get("clicks") or 1)))
+    scroll_y = int(body.get("scroll_y") or 0)
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            user32.SetCursorPos(px, py)
+            time.sleep(0.04)
+            if scroll_y != 0:
+                user32.mouse_event(0x0800, 0, 0, scroll_y * 120, 0)
+            else:
+                down_flag, up_flag = (0x0002, 0x0004)
+                if button == "right":
+                    down_flag, up_flag = (0x0008, 0x0010)
+                elif button == "middle":
+                    down_flag, up_flag = (0x0020, 0x0040)
+                for _ in range(clicks):
+                    user32.mouse_event(down_flag, 0, 0, 0, 0)
+                    user32.mouse_event(up_flag, 0, 0, 0, 0)
+                    time.sleep(0.03)
+            return {
+                "ok": True,
+                "x": px,
+                "y": py,
+                "screen_width": sw,
+                "screen_height": sh,
+                "button": button,
+                "clicks": clicks,
+                "scroll_y": scroll_y,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows mouse click failed: {exc}"}
+
+    if not shutil.which("xdotool"):
+        return {"ok": False, "error": "xdotool is not installed"}
+
+    env = gui_env(cfg)
+    move_proc = subprocess.run(
+        ["xdotool", "mousemove", "--sync", str(px), str(py)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if move_proc.returncode != 0:
+        return {"ok": False, "error": move_proc.stderr.strip() or "xdotool mousemove failed"}
+
+    if scroll_y != 0:
+        btn_num = "4" if scroll_y > 0 else "5"
+        repeat_n = min(20, abs(scroll_y))
+        click_cmd = ["xdotool", "click", "--repeat", str(repeat_n), btn_num]
+    else:
+        btn_map = {"left": "1", "middle": "2", "right": "3"}
+        btn_num = btn_map[button]
+        click_cmd = ["xdotool", "click", "--repeat", str(clicks), "--delay", "45", btn_num]
+
+    click_proc = subprocess.run(click_cmd, env=env, capture_output=True, text=True, timeout=5)
+    if click_proc.returncode != 0:
+        return {"ok": False, "error": click_proc.stderr.strip() or "xdotool click failed"}
+
+    return {
+        "ok": True,
+        "x": px,
+        "y": py,
+        "screen_width": sw,
+        "screen_height": sh,
+        "button": button,
+        "clicks": clicks,
+        "scroll_y": scroll_y,
+    }
+
+
+class _BrowserHtmlParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_title = False
+        self.skip_depth = 0
+        self.title = ""
+        self.text_parts: List[str] = []
+        self.headings: List[str] = []
+        self.buttons: List[Dict[str, str]] = []
+        self.links: List[Dict[str, str]] = []
+        self.inputs: List[Dict[str, str]] = []
+        self._capture_tag: Optional[str] = None
+        self._capture_attrs: Dict[str, str] = {}
+        self._capture_buf: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t in ("script", "style", "noscript", "svg"):
+            self.skip_depth += 1
+            return
+        if t == "title":
+            self.in_title = True
+        if t in ("h1", "h2", "h3", "button", "a"):
+            self._capture_tag = t
+            self._capture_attrs = attr_map
+            self._capture_buf = []
+        elif t == "input":
+            itype = attr_map.get("type", "text").lower()
+            if itype in ("submit", "button", "reset"):
+                self.buttons.append({
+                    "text": attr_map.get("value") or attr_map.get("aria-label") or itype,
+                    "selector": f"input[name='{attr_map['name']}']" if attr_map.get("name") else f"input[type='{itype}']",
+                    "type": itype,
+                })
+            else:
+                sel = (
+                    f"#{attr_map['id']}" if attr_map.get("id")
+                    else f"input[name='{attr_map['name']}']" if attr_map.get("name")
+                    else f"input[type='{itype}']"
+                )
+                self.inputs.append({
+                    "selector": sel,
+                    "type": itype,
+                    "name": attr_map.get("name", ""),
+                    "placeholder": attr_map.get("placeholder", ""),
+                    "aria_label": attr_map.get("aria-label", ""),
+                })
+        elif t in ("textarea", "select"):
+            sel = (
+                f"#{attr_map['id']}" if attr_map.get("id")
+                else f"{t}[name='{attr_map['name']}']" if attr_map.get("name")
+                else t
+            )
+            self.inputs.append({
+                "selector": sel,
+                "type": t,
+                "name": attr_map.get("name", ""),
+                "placeholder": attr_map.get("placeholder", ""),
+                "aria_label": attr_map.get("aria-label", ""),
+            })
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg"):
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if t == "title":
+            self.in_title = False
+        if self._capture_tag == t:
+            label = re.sub(r"\s+", " ", "".join(self._capture_buf)).strip()
+            if t in ("h1", "h2", "h3") and label and len(self.headings) < 25:
+                self.headings.append(label[:140])
+            elif t == "button" and len(self.buttons) < 40:
+                btn_lbl = label or self._capture_attrs.get("aria-label") or ""
+                if btn_lbl:
+                    sel = (
+                        f"#{self._capture_attrs['id']}" if self._capture_attrs.get("id")
+                        else f"button:has-text('{btn_lbl[:40]}')"
+                    )
+                    self.buttons.append({"text": btn_lbl[:100], "selector": sel, "type": self._capture_attrs.get("type", "button")})
+            elif t == "a" and len(self.links) < 50:
+                href = self._capture_attrs.get("href", "")
+                if href and not href.startswith("#") and (label or href):
+                    self.links.append({"text": label[:100] or href[:80], "href": href[:300]})
+            self._capture_tag = None
+            self._capture_attrs = {}
+            self._capture_buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        if self.in_title:
+            self.title += data
+        if self._capture_tag is not None:
+            self._capture_buf.append(data)
+        txt = data.strip()
+        if txt:
+            self.text_parts.append(txt)
+
+
+def _fetch_html_read_only(url: str, timeout_sec: float = 12.0) -> Tuple[Optional[str], Optional[str]]:
+    req = urllib.request.Request(url, headers={"User-Agent": "MAYRA-Desktop/1.4"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read(350000).decode("utf-8", errors="replace")
+            return raw, resp.geturl() or url
+    except Exception:
+        return None, None
+
+
+class _PlaywrightBrowserSession:
+    """Thread-locked Playwright session supporting multi-tab workflows and clean timeouts."""
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._active_index: int = 0
+
+    def is_available(self) -> bool:
+        try:
+            import playwright  # type: ignore  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def _ensure_open(self, headless: bool = False) -> Tuple[Any, List[Any]]:
+        from playwright.sync_api import sync_playwright  # type: ignore
+        if self._pw is None:
+            self._pw = sync_playwright().start()
+        if self._browser is None or not self._browser.is_connected():
+            cfg = ensure_config()
+            use_headless = headless or (not IS_WINDOWS and not os.environ.get("DISPLAY") and not cfg.get("display"))
+            self._browser = self._pw.chromium.launch(headless=use_headless)
+            self._context = self._browser.new_context(viewport={"width": 1366, "height": 860})
+        if self._context is None:
+            self._context = self._browser.new_context(viewport={"width": 1366, "height": 860})
+        pages = list(self._context.pages)
+        if not pages:
+            pages = [self._context.new_page()]
+            self._active_index = 0
+        if self._active_index >= len(pages):
+            self._active_index = len(pages) - 1
+        return pages[self._active_index], pages
+
+
+BROWSER_SESSION = _PlaywrightBrowserSession()
+
+
+def _check_browser_security_guard(
+    action: str,
+    url: str,
+    selector_or_text: str,
+    input_text: str,
+    body: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    combined = f"{action} {url} {selector_or_text} {input_text}".lower()
+    bypass_patterns = [
+        r"\bbypass\s+(?:captcha|recaptcha|hcaptcha|turnstile|mfa|2fa|otp|auth|login|paywall)\b",
+        r"\b(?:solve|crack|skip)\s+(?:captcha|recaptcha|mfa|2fa|otp|verification)\b",
+        r"\bcircumvent\s+(?:login|auth|paywall)\b",
+    ]
+    for pat in bypass_patterns:
+        if re.search(pat, combined):
+            return {
+                "ok": False,
+                "security_blocked": True,
+                "error": "Blocked by security policy: MAYRA will never bypass CAPTCHA, MFA/OTP, authentication, or paywalls.",
+            }
+
+    if url:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return {"ok": False, "error": "URL must be a valid http:// or https:// address."}
+
+    is_sensitive_submit = action == "submit_form" or bool(
+        re.search(r"\b(pay|checkout|purchase|order|delete account|confirm payment|transfer money|send money)\b", combined)
+    )
+    if is_sensitive_submit and not bool(body.get("confirmed", False)):
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "error": "Sensitive browser action (form submission / payment / account change) requires explicit confirmed=true approval.",
+        }
+    return None
+
+
+def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(body.get("action") or "open_url").strip().lower()
+    url = str(body.get("url") or "").strip()
+    query = str(body.get("query") or "").strip()
+    engine = str(body.get("engine") or "google").strip().lower()
+    selector_or_text = str(body.get("selector_or_text") or body.get("selector") or "").strip()
+    input_text = str(body.get("input_text") or body.get("text") or "").strip()
+    timeout_ms = max(3000, min(30000, int(body.get("timeout_ms") or 15000)))
+
+    guard_err = _check_browser_security_guard(action, url, selector_or_text, input_text, body)
+    if guard_err is not None:
+        return guard_err
+
+    if action == "search":
+        if not query:
+            return {"ok": False, "error": "query is required for browser search"}
+        if engine not in ("google", "bing", "youtube"):
+            engine = "google"
+        if engine == "bing":
+            search_url = f"https://www.bing.com/search?q={urllib.parse.quote_plus(query)}"
+            if not BROWSER_SESSION.is_available():
+                res = action_open_url({"url": search_url})
+                return {**res, "action": "search", "engine": "bing", "query": query}
+            url = search_url
+            action = "open_url"
+        else:
+            return action_web_search({"query": query, "engine": engine})
+
+    if action == "youtube_play":
+        if not query:
+            return {"ok": False, "error": "query is required for youtube_play"}
+        return action_web_search({"query": query, "engine": "youtube", "autoplay": True})
+
+    if action in ("youtube_pause", "youtube_resume", "youtube_next", "youtube_prev"):
+        if BROWSER_SESSION.is_available():
+            try:
+                with BROWSER_SESSION._lock:
+                    page, _ = BROWSER_SESSION._ensure_open(headless=False)
+                    if action == "youtube_pause":
+                        state = page.evaluate("(() => { const v=document.querySelector('video'); if(!v) return {ok:false}; v.pause(); return {ok:true, paused:v.paused, url:location.href, title:document.title}; })()")
+                    elif action == "youtube_resume":
+                        state = page.evaluate("(async () => { const v=document.querySelector('video'); if(!v) return {ok:false}; await v.play().catch(()=>{}); return {ok:true, paused:v.paused, url:location.href, title:document.title}; })()")
+                    elif action == "youtube_next":
+                        prev_url = page.url
+                        btn = page.locator(".ytp-next-button").first
+                        if btn.count() > 0:
+                            btn.click(timeout=4000)
+                        else:
+                            page.keyboard.press("Shift+N")
+                        page.wait_for_timeout(450)
+                        state = {
+                            "ok": True,
+                            "url": page.url,
+                            "title": page.title(),
+                            "previous_url": prev_url,
+                            "changed": page.url != prev_url,
+                        }
+                    else:
+                        prev_url = page.url
+                        btn = page.locator(".ytp-prev-button").first
+                        if btn.count() > 0:
+                            btn.click(timeout=4000)
+                        else:
+                            page.keyboard.press("Shift+P")
+                        page.wait_for_timeout(450)
+                        state = {
+                            "ok": True,
+                            "url": page.url,
+                            "title": page.title(),
+                            "previous_url": prev_url,
+                            "changed": page.url != prev_url,
+                        }
+                    if state.get("ok"):
+                        return {**state, "action": action, "engine": "playwright"}
+            except Exception as exc:
+                LOGGER.debug("Playwright youtube media control failed: %s", exc)
+        media_map = {
+            "youtube_pause": "pause",
+            "youtube_resume": "play",
+            "youtube_next": "next",
+            "youtube_prev": "previous",
+        }
+        return {**action_media({"command": media_map[action]}), "action": action}
+
+    if action == "open_url":
+        if not url:
+            return {"ok": False, "error": "url is required for open_url"}
+        if BROWSER_SESSION.is_available():
+            try:
+                with BROWSER_SESSION._lock:
+                    page, pages = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    return {
+                        "ok": True,
+                        "action": "open_url",
+                        "engine": "playwright",
+                        "url": page.url,
+                        "title": page.title(),
+                        "tab_count": len(pages),
+                    }
+            except Exception as exc:
+                # Fall through to OS default browser when X11/Playwright launch is unavailable
+                fallback = action_open_url({"url": url})
+                return {**fallback, "playwright_note": str(exc)}
+        return action_open_url({"url": url})
+
+    if action == "read_page":
+        if BROWSER_SESSION.is_available():
+            try:
+                with BROWSER_SESSION._lock:
+                    page, _ = BROWSER_SESSION._ensure_open(headless=True)
+                    if url:
+                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    title = page.title()
+                    cur_url = page.url
+                    text = page.inner_text("body")[:12000]
+                    headings = page.eval_on_selector_all(
+                        "h1,h2,h3",
+                        "els => els.slice(0,20).map(e => (e.innerText || '').trim()).filter(Boolean)",
+                    )
+                    return {
+                        "ok": True,
+                        "action": "read_page",
+                        "engine": "playwright",
+                        "url": cur_url,
+                        "title": title,
+                        "headings": headings,
+                        "text": text,
+                    }
+            except Exception:
+                pass
+        if url:
+            raw_html, final_url = _fetch_html_read_only(url, timeout_sec=timeout_ms / 1000.0)
+            if raw_html is None:
+                return {"ok": False, "error": f"Failed to fetch {url} (network unavailable or timed out)."}
+            parser = _BrowserHtmlParser()
+            parser.feed(raw_html)
+            clean_text = re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip()[:12000]
+            return {
+                "ok": True,
+                "action": "read_page",
+                "engine": "urllib_html",
+                "url": final_url or url,
+                "title": parser.title.strip(),
+                "headings": parser.headings,
+                "text": clean_text,
+            }
+        return action_screen_read({"include_image": False})
+
+    if action == "inspect_dom":
+        if BROWSER_SESSION.is_available():
+            try:
+                with BROWSER_SESSION._lock:
+                    page, _ = BROWSER_SESSION._ensure_open(headless=True)
+                    if url:
+                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    dom_data = page.evaluate("""() => {
+                      const btns = Array.from(document.querySelectorAll('button,input[type=submit],input[type=button],[role=button]')).slice(0, 40).map((el, i) => ({
+                        text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 100),
+                        selector: el.id ? '#' + el.id : el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase() + ':nth-of-type(' + (i+1) + ')',
+                        type: el.getAttribute('type') || 'button'
+                      }));
+                      const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map(a => ({
+                        text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 100),
+                        href: a.href
+                      }));
+                      const inputs = Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select')).slice(0, 40).map(el => ({
+                        selector: el.id ? '#' + el.id : el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase(),
+                        type: el.getAttribute('type') || el.tagName.toLowerCase(),
+                        name: el.getAttribute('name') || '',
+                        placeholder: el.getAttribute('placeholder') || '',
+                        aria_label: el.getAttribute('aria-label') || ''
+                      }));
+                      return { buttons: btns, links, inputs, title: document.title, url: location.href };
+                    }""")
+                    return {"ok": True, "action": "inspect_dom", "engine": "playwright", **dom_data}
+            except Exception:
+                pass
+        if not url:
+            return {"ok": False, "error": "url is required for inspect_dom when no Playwright tab is open."}
+        raw_html, final_url = _fetch_html_read_only(url, timeout_sec=timeout_ms / 1000.0)
+        if raw_html is None:
+            return {"ok": False, "error": f"Failed to inspect DOM for {url}"}
+        parser = _BrowserHtmlParser()
+        parser.feed(raw_html)
+        return {
+            "ok": True,
+            "action": "inspect_dom",
+            "engine": "urllib_html",
+            "url": final_url or url,
+            "title": parser.title.strip(),
+            "headings": parser.headings,
+            "buttons": parser.buttons,
+            "links": parser.links,
+            "inputs": parser.inputs,
+        }
+
+    if action in ("list_tabs", "switch_tab", "close_tab"):
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "error": f"{action} requires Playwright browser automation (pip install playwright)."}
+        with BROWSER_SESSION._lock:
+            _, pages = BROWSER_SESSION._ensure_open(headless=True)
+            if action == "list_tabs":
+                return {
+                    "ok": True,
+                    "action": "list_tabs",
+                    "active_index": BROWSER_SESSION._active_index,
+                    "tabs": [{"index": i, "url": p.url, "title": p.title()} for i, p in enumerate(pages)],
+                }
+            idx = int(body.get("tab_index") if body.get("tab_index") is not None else 0)
+            if idx < 0 or idx >= len(pages):
+                return {"ok": False, "error": f"Invalid tab_index {idx}; open tabs: 0..{len(pages) - 1}"}
+            if action == "switch_tab":
+                BROWSER_SESSION._active_index = idx
+                pages[idx].bring_to_front()
+                return {"ok": True, "action": "switch_tab", "active_index": idx, "url": pages[idx].url, "title": pages[idx].title()}
+            if len(pages) == 1:
+                pages[0].goto("about:blank")
+                return {"ok": True, "action": "close_tab", "closed_index": 0, "tab_count": 1}
+            pages[idx].close()
+            BROWSER_SESSION._active_index = max(0, min(BROWSER_SESSION._active_index, len(pages) - 2))
+            return {"ok": True, "action": "close_tab", "closed_index": idx, "tab_count": len(pages) - 1}
+
+    if action == "scroll":
+        direction = str(body.get("direction") or "down").lower()
+        delta_y = int(body.get("delta_y") or (600 if direction == "down" else -600 if direction == "up" else 0))
+        if BROWSER_SESSION.is_available():
+            try:
+                with BROWSER_SESSION._lock:
+                    page, _ = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
+                    if url:
+                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    if direction == "top":
+                        page.evaluate("window.scrollTo(0, 0)")
+                    elif direction == "bottom":
+                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    else:
+                        page.mouse.wheel(0, delta_y)
+                    return {"ok": True, "action": "scroll", "direction": direction, "delta_y": delta_y, "url": page.url}
+            except Exception as exc:
+                return {"ok": False, "error": f"Scroll failed: {exc}"}
+        # Fallback desktop scroll
+        steps = max(1, min(12, abs(delta_y) // 120 or 4))
+        return action_mouse_click({"scroll_y": -steps if delta_y > 0 else steps})
+
+    if action in ("click_text", "click_element", "fill", "submit_form"):
+        if BROWSER_SESSION.is_available():
+            try:
+                with BROWSER_SESSION._lock:
+                    page, _ = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
+                    if url:
+                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    if action == "click_element" and selector_or_text:
+                        page.locator(selector_or_text).first.click(timeout=min(timeout_ms, 8000))
+                    elif action == "click_text" and selector_or_text:
+                        page.get_by_text(selector_or_text, exact=False).first.click(timeout=min(timeout_ms, 8000))
+                    elif action == "fill" and input_text:
+                        if selector_or_text:
+                            try:
+                                page.fill(selector_or_text, input_text, timeout=5000)
+                            except Exception:
+                                page.get_by_placeholder(selector_or_text, exact=False).first.fill(input_text, timeout=5000)
+                        else:
+                            page.keyboard.type(input_text)
+                    elif action == "submit_form":
+                        if selector_or_text:
+                            page.locator(selector_or_text).first.click(timeout=5000)
+                        else:
+                            page.keyboard.press("Enter")
+                    return {
+                        "ok": True,
+                        "action": action,
+                        "engine": "playwright",
+                        "url": page.url,
+                        "title": page.title(),
+                    }
+            except Exception as exc:
+                if not url:
+                    return {"ok": False, "error": f"Playwright {action} failed: {exc}"}
+
+        if url:
+            action_open_url({"url": url})
+            time.sleep(1.2)
+        if action == "fill" and input_text:
+            res = action_type_text({"text": input_text})
+            return {"ok": bool(res.get("ok")), "action": action, "typed_chars": len(input_text), "fallback": True}
+        return {
+            "ok": False,
+            "action": action,
+            "fallback": True,
+            "error": (
+                f"Playwright unavailable to verify DOM {action}; "
+                + (f"opened '{url}' in OS browser only." if url else "no action executed.")
+            ),
+            "summary": f"Playwright unavailable for direct DOM {action}; did not report unverified completion.",
+        }
+
+    return {"ok": False, "error": f"Unsupported browser_task action '{action}'"}
+
+
+def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Performs advanced single-step or multi-step browser automation with security & confirmation gates."""
+    action = str(body.get("action") or "open_url").strip().lower()
+    if action == "multi_step":
+        steps = body.get("steps")
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except Exception:
+                return {"ok": False, "error": "Invalid JSON in steps for multi_step browser workflow."}
+        if not isinstance(steps, list) or len(steps) == 0:
+            return {"ok": False, "error": "steps array is required for multi_step browser workflow."}
+        if len(steps) > 10:
+            return {"ok": False, "error": "multi_step supports up to 10 steps per workflow."}
+        parent_confirmed = bool(body.get("confirmed", False))
+        step_results: List[Dict[str, Any]] = []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                step_results.append({"step": idx + 1, "ok": False, "error": "Invalid step object"})
+                return {"ok": False, "action": "multi_step", "completed_steps": idx, "step_results": step_results, "error": f"Step {idx + 1} invalid"}
+            step_payload = dict(step)
+            if parent_confirmed and "confirmed" not in step_payload:
+                step_payload["confirmed"] = True
+            res = _execute_single_browser_step(step_payload)
+            step_results.append({"step": idx + 1, "action": step.get("action"), **res})
+            if not res.get("ok"):
+                return {
+                    "ok": False,
+                    "action": "multi_step",
+                    "completed_steps": idx,
+                    "total_steps": len(steps),
+                    "step_results": step_results,
+                    "error": res.get("error") or f"Step {idx + 1} failed",
+                }
+        return {
+            "ok": True,
+            "action": "multi_step",
+            "completed_steps": len(steps),
+            "total_steps": len(steps),
+            "step_results": step_results,
+        }
+
+    return _execute_single_browser_step(body)
+
+
+def _load_saved_routines() -> List[Dict[str, Any]]:
+    if not ROUTINES_FILE.exists():
+        return []
+    try:
+        raw = json.loads(ROUTINES_FILE.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+def _save_routines(items: List[Dict[str, Any]]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    ROUTINES_FILE.write_text(json.dumps(items[:50], indent=2), encoding="utf-8")
+
+
+def action_automation_routines(body: Dict[str, Any]) -> Dict[str, Any]:
+    sub = str(body.get("action") or "list").strip().lower()
+    routines = _load_saved_routines()
+    if sub == "list":
+        return {"ok": True, "count": len(routines), "routines": routines}
+    if sub == "save":
+        name = str(body.get("name") or "").strip()
+        steps = body.get("steps")
+        if not name or not isinstance(steps, list) or len(steps) == 0:
+            return {"ok": False, "error": "name and non-empty steps list are required."}
+        rid = str(body.get("id") or f"rt-{int(time.time())}")
+        entry = {
+            "id": rid,
+            "name": name,
+            "description": str(body.get("description") or "").strip(),
+            "steps": steps[:12],
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        next_list = [r for r in routines if r.get("id") != rid]
+        next_list.insert(0, entry)
+        _save_routines(next_list)
+        return {"ok": True, "routine": entry, "count": len(next_list)}
+    if sub == "delete":
+        rid = str(body.get("id") or "").strip()
+        next_list = [r for r in routines if r.get("id") != rid]
+        _save_routines(next_list)
+        return {"ok": True, "deleted": len(routines) - len(next_list), "count": len(next_list)}
+    if sub == "run":
+        rid = str(body.get("id") or "").strip()
+        target = next((r for r in routines if r.get("id") == rid), None)
+        if not target:
+            return {"ok": False, "error": f"Routine '{rid}' not found."}
+        results: List[Dict[str, Any]] = []
+        for idx, step in enumerate(target.get("steps", [])[:12]):
+            ep = str(step.get("endpoint") or "")
+            payload = step.get("payload") if isinstance(step.get("payload"), dict) else {}
+            if ENDPOINT_TIERS.get(ep, 2) >= 2 and not bool(body.get("confirmed", False)):
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "error": f"Routine step {idx + 1} ({ep}) requires confirmed=true.",
+                    "step_results": results,
+                }
+            handler = ACTION_HANDLERS.get(ep)
+            if not handler:
+                return {"ok": False, "error": f"Unknown routine endpoint '{ep}'", "step_results": results}
+            out = handler(payload)
+            results.append({"step": idx + 1, "endpoint": ep, **out})
+            if not out.get("ok"):
+                return {"ok": False, "error": out.get("error") or f"Routine failed at step {idx + 1}", "step_results": results}
+        return {"ok": True, "routine": target["name"], "step_results": results}
+    return {"ok": False, "error": f"Unsupported automation routine action '{sub}'"}
+
+
+def get_windows_list(cfg: Optional[Dict[str, Any]] = None) -> Tuple[Optional[List[Dict[str, str]]], Optional[str]]:
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            windows: List[Dict[str, str]] = []
+
+            def callback(hwnd: int, _lparam: int) -> bool:
+                if user32.IsWindowVisible(hwnd):
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                        t = buf.value.strip()
+                        if t:
+                            windows.append({"id": str(hwnd), "desktop": "0", "host": "windows", "title": t})
+                return True
+
+            user32.EnumWindows(EnumWindowsProc(callback), 0)
+            return windows, None
+        except Exception as exc:
+            return None, f"Windows list_windows failed: {exc}"
+
+    if not shutil.which("wmctrl"):
+        return None, "wmctrl is not installed"
+    proc = subprocess.run(
+        ["wmctrl", "-l"],
+        env=gui_env(cfg),
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if proc.returncode != 0:
+        return None, proc.stderr.strip() or "wmctrl -l failed"
+
+    windows = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 4:
+            windows.append({
+                "id": parts[0],
+                "desktop": parts[1],
+                "host": parts[2],
+                "title": parts[3],
+            })
+        elif len(parts) == 3:
+            windows.append({"id": parts[0], "desktop": parts[1], "host": parts[2], "title": ""})
+    return windows, None
+
+
+def action_list_windows(_body: Dict[str, Any]) -> Dict[str, Any]:
+    windows, err = get_windows_list()
+    if err or windows is None:
+        return {"ok": False, "error": err or "Could not list windows"}
+    return {"ok": True, "windows": windows, "count": len(windows)}
+
+
+def action_focus_window(body: Dict[str, Any]) -> Dict[str, Any]:
+    win_id = str(body.get("id") or "").strip()
+    title = str(body.get("title") or "").strip()
+    if not win_id and not title:
+        return {"ok": False, "error": "Provide window 'title' or 'id'"}
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            target_hwnd: Optional[int] = int(win_id) if win_id.isdigit() else None
+            if target_hwnd is None:
+                windows, _ = get_windows_list()
+                if windows:
+                    needle = title.lower()
+                    for w in windows:
+                        if needle in w.get("title", "").lower():
+                            target_hwnd = int(w["id"])
+                            break
+            if not target_hwnd:
+                return {"ok": False, "error": f"Window '{win_id or title}' not found"}
+            user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(target_hwnd)
+            return {"ok": True, "focused": win_id or title}
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows focus_window failed: {exc}"}
+
+    if not shutil.which("wmctrl"):
+        return {"ok": False, "error": "wmctrl is not installed"}
+
+    cfg = ensure_config()
+    cmd = ["wmctrl", "-i", "-a", win_id] if win_id else ["wmctrl", "-a", title]
+    proc = subprocess.run(cmd, env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or f"Could not focus window '{win_id or title}'"}
+    return {"ok": True, "focused": win_id or title}
+
+
+def action_window_control(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Minimize, maximize, unmaximize, restore, focus, or close an open desktop window."""
+    action = str(body.get("action") or "").strip().lower()
+    allowed = ("minimize", "maximize", "unmaximize", "restore", "focus", "close")
+    if action not in allowed:
+        return {"ok": False, "error": f"action must be one of: {', '.join(allowed)}"}
+
+    win_id = str(body.get("id") or "").strip()
+    title = str(body.get("title") or "").strip()
+    if not win_id and not title:
+        return {"ok": False, "error": "Provide window 'title' or 'id'"}
+
+    if action == "close" and body.get("confirmed") is not True:
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "action": "close",
+            "target": win_id or title,
+            "message": f"Confirmation required before closing window '{win_id or title}'.",
+        }
+
+    if action == "focus":
+        return action_focus_window({"id": win_id, "title": title})
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            target_hwnd: Optional[int] = int(win_id) if win_id.isdigit() else None
+            if target_hwnd is None:
+                windows, _ = get_windows_list()
+                if windows:
+                    needle = title.lower()
+                    for w in windows:
+                        if needle in w.get("title", "").lower():
+                            target_hwnd = int(w["id"])
+                            break
+            if not target_hwnd:
+                return {"ok": False, "error": f"Window '{win_id or title}' not found"}
+            if action == "minimize":
+                user32.ShowWindow(target_hwnd, 6)  # SW_MINIMIZE
+            elif action == "maximize":
+                user32.ShowWindow(target_hwnd, 3)  # SW_MAXIMIZE
+            elif action in ("unmaximize", "restore"):
+                user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+            elif action == "close":
+                user32.PostMessageW(target_hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            return {"ok": True, "action": action, "target": win_id or title}
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows window_control failed: {exc}"}
+
+    cfg = ensure_config()
+    env = gui_env(cfg)
+    has_wmctrl = bool(shutil.which("wmctrl"))
+    has_xdotool = bool(shutil.which("xdotool"))
+    if not has_wmctrl and not has_xdotool:
+        return {"ok": False, "error": "Neither wmctrl nor xdotool is installed."}
+
+    target_id = win_id
+    if not target_id:
+        windows, err = get_windows_list(cfg)
+        if windows:
+            needle = title.lower()
+            for w in windows:
+                if needle in w.get("title", "").lower():
+                    target_id = w["id"]
+                    break
+        if not target_id and has_xdotool:
+            search_proc = subprocess.run(
+                ["xdotool", "search", "--name", title],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            found = [ln.strip() for ln in (search_proc.stdout or "").splitlines() if ln.strip()]
+            if found:
+                target_id = found[0]
+        if not target_id:
+            return {"ok": False, "error": err or f"Window matching '{title}' not found."}
+
+    try:
+        if action == "close":
+            if has_wmctrl:
+                cmd = ["wmctrl", "-i", "-c", target_id]
+            else:
+                cmd = ["xdotool", "windowclose", target_id]
+        elif action == "minimize":
+            if has_xdotool:
+                cmd = ["xdotool", "windowminimize", target_id]
+            else:
+                cmd = ["wmctrl", "-i", "-r", target_id, "-b", "add,hidden"]
+        elif action == "maximize":
+            if has_wmctrl:
+                cmd = ["wmctrl", "-i", "-r", target_id, "-b", "add,maximized_vert,maximized_horz"]
+            else:
+                return {"ok": False, "error": "wmctrl is required to maximize windows on X11."}
+        elif action == "unmaximize":
+            if has_wmctrl:
+                cmd = ["wmctrl", "-i", "-r", target_id, "-b", "remove,maximized_vert,maximized_horz"]
+            else:
+                return {"ok": False, "error": "wmctrl is required to unmaximize windows on X11."}
+        else:  # restore
+            if has_wmctrl:
+                subprocess.run(
+                    ["wmctrl", "-i", "-r", target_id, "-b", "remove,hidden"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                cmd = ["wmctrl", "-i", "-a", target_id]
+            else:
+                cmd = ["xdotool", "windowactivate", target_id]
+
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "action": action,
+                "target": target_id,
+                "returncode": proc.returncode,
+                "error": proc.stderr.strip() or f"Failed to {action} window '{target_id}'.",
+            }
+        return {"ok": True, "action": action, "target": target_id, "title": title or target_id}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "action": action, "target": target_id, "error": "Window control command timed out."}
+    except Exception as exc:
+        return {"ok": False, "action": action, "target": target_id, "error": str(exc)}
+
+
+def action_volume(body: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(body.get("action") or "").strip().lower()
+    if action not in ("up", "down", "mute", "unmute", "toggle", "set"):
+        return {"ok": False, "error": "action must be one of: up, down, mute, unmute, toggle, set"}
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            VK_MUTE, VK_DOWN, VK_UP = 0xAD, 0xAE, 0xAF
+            if action in ("mute", "unmute", "toggle"):
+                user32.keybd_event(VK_MUTE, 0, 0, 0)
+                user32.keybd_event(VK_MUTE, 0, 2, 0)
+            else:
+                vk = VK_UP if action == "up" else VK_DOWN
+                steps = max(1, min(15, int(round((int(body.get("value") or 10)) / 2))))
+                for _ in range(steps):
+                    user32.keybd_event(vk, 0, 0, 0)
+                    user32.keybd_event(vk, 0, 2, 0)
+            return {"ok": True, "action": action, "volume": "adjusted", "mute": ""}
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows volume control failed: {exc}"}
+
+    if not shutil.which("pactl"):
+        return {"ok": False, "error": "pactl (pulseaudio-utils) is not installed"}
+
+    env = gui_env()
+    sink = "@DEFAULT_SINK@"
+    raw_val = body.get("value")
+
+    if action == "up":
+        step = max(1, min(50, int(raw_val))) if raw_val is not None else 10
+        cmd = ["pactl", "set-sink-volume", sink, f"+{step}%"]
+    elif action == "down":
+        step = max(1, min(50, int(raw_val))) if raw_val is not None else 10
+        cmd = ["pactl", "set-sink-volume", sink, f"-{step}%"]
+    elif action == "mute":
+        cmd = ["pactl", "set-sink-mute", sink, "1"]
+    elif action == "unmute":
+        cmd = ["pactl", "set-sink-mute", sink, "0"]
+    elif action == "toggle":
+        cmd = ["pactl", "set-sink-mute", sink, "toggle"]
+    else:
+        if raw_val is None:
+            return {"ok": False, "error": "value (0-150) is required when action='set'"}
+        pct = max(0, min(150, int(raw_val)))
+        cmd = ["pactl", "set-sink-volume", sink, f"{pct}%"]
+
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or "pactl command failed"}
+
+    vol_out = ""
+    mute_out = ""
+    try:
+        v = subprocess.run(["pactl", "get-sink-volume", sink], env=env, capture_output=True, text=True, timeout=3)
+        vol_out = v.stdout.splitlines()[0].strip() if v.stdout else ""
+        m = subprocess.run(["pactl", "get-sink-mute", sink], env=env, capture_output=True, text=True, timeout=3)
+        mute_out = m.stdout.strip()
+    except Exception:
+        pass
+
+    return {"ok": True, "action": action, "volume": vol_out, "mute": mute_out}
+
+
+def action_media(body: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(body.get("action") or "").strip().lower()
+    mapping = {
+        "play_pause": "play-pause",
+        "play-pause": "play-pause",
+        "play": "play",
+        "pause": "pause",
+        "next": "next",
+        "prev": "previous",
+        "previous": "previous",
+        "stop": "stop",
+    }
+    subcmd = mapping.get(action)
+    if not subcmd:
+        return {"ok": False, "error": "action must be one of: play_pause, next, prev (or play/pause/stop)"}
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            vk_map = {"next": 0xB0, "previous": 0xB1, "stop": 0xB2, "play-pause": 0xB3, "play": 0xB3, "pause": 0xB3}
+            vk = vk_map.get(subcmd, 0xB3)
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 2, 0)
+            return {"ok": True, "action": action, "status": "sent", "metadata": ""}
+        except Exception as exc:
+            return {"ok": False, "error": f"Windows media control failed: {exc}"}
+
+    if not shutil.which("playerctl"):
+        return {"ok": False, "error": "playerctl is not installed"}
+
+    env = gui_env()
+    proc = subprocess.run(["playerctl", subcmd], env=env, capture_output=True, text=True, timeout=5)
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or f"playerctl {subcmd} failed (no active MPRIS player?)"}
+
+    status_out = ""
+    meta_out = ""
+    try:
+        st = subprocess.run(["playerctl", "status"], env=env, capture_output=True, text=True, timeout=3)
+        status_out = st.stdout.strip()
+        md = subprocess.run(
+            ["playerctl", "metadata", "--format", "{{title}} — {{artist}}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        meta_out = md.stdout.strip()
+    except Exception:
+        pass
+
+    return {"ok": True, "action": action, "status": status_out, "metadata": meta_out}
+
+
+def action_notify(body: Dict[str, Any]) -> Dict[str, Any]:
+    message = str(body.get("message") or "").strip()
+    title = str(body.get("title") or "MAYRA AI").strip() or "MAYRA AI"
+    if not message:
+        return {"ok": False, "error": "Missing required field: message"}
+
+    if IS_WINDOWS:
+        safe_t = title[:120].replace("'", "''")
+        safe_m = message[:300].replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            "$n = New-Object System.Windows.Forms.NotifyIcon; "
+            "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+            "$n.Visible = $true; "
+            f"$n.ShowBalloonTip(5000, '{safe_t}', '{safe_m}', [System.Windows.Forms.ToolTipIcon]::Info); "
+            "Start-Sleep -Seconds 6; $n.Dispose()"
+        )
+        launch_detached(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], ensure_config())
+        return {"ok": True, "title": title, "message": message}
+
+    if not shutil.which("notify-send"):
+        return {"ok": False, "error": "notify-send (libnotify-bin) is not installed"}
+
+    proc = subprocess.run(
+        ["notify-send", title, message],
+        env=gui_env(),
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or "notify-send failed"}
+    return {"ok": True, "title": title, "message": message}
+
+
+SAFE_SHELL_BINARIES = frozenset({
+    "ls", "pwd", "whoami", "id", "uname", "hostname", "df", "du", "free",
+    "uptime", "date", "ps", "which", "whereis", "echo", "cat", "head",
+    "tail", "wc", "find", "grep", "git", "python3", "node", "npm", "env",
+    "ip", "ss", "nmcli", "lsblk", "lscpu", "lsb_release",
+})
+
+BLOCKED_SHELL_PATTERNS = (
+    re.compile(r"(^|\s)sudo(\s|$)", re.I),
+    re.compile(r"(^|\s)su(\s|$)", re.I),
+    re.compile(r"(^|\s)pkexec(\s|$)", re.I),
+    re.compile(r"(^|\s)doas(\s|$)", re.I),
+    re.compile(r"rm\s+-[a-z]*r[a-z]*f?\s+(/|/\*|\~|\$HOME)(\s|$)", re.I),
+    re.compile(r"\b(mkfs|fdisk|parted|dd\s+if=|shutdown|reboot|poweroff|init\s+0|init\s+6)\b", re.I),
+    re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\};:", re.I),
+    re.compile(r"\b(curl|wget)\b.*\|\s*(sh|bash|zsh|python3?)\b", re.I),
+)
+
+
+def detect_linux_terminal() -> Optional[str]:
+    for cand in ("xfce4-terminal", "gnome-terminal", "konsole", "qterminal", "x-terminal-emulator", "xterm"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+MUTATING_SHELL_PATTERNS = (
+    re.compile(r"^\s*npm\s+(install|i|add|uninstall|remove|rm|update|publish|exec|init|link)\b", re.I),
+    re.compile(r"^\s*git\s+(push|reset|clean|rebase|checkout\s+--|branch\s+-D)\b", re.I),
+    re.compile(r"^\s*find\b.*\s-(delete|exec|execdir|ok)\b", re.I),
+    re.compile(r"^\s*python3?\s+-c\b", re.I),
+    re.compile(r"^\s*node\s+-e\b", re.I),
+)
+
+
+def classify_shell_command(command: str) -> Tuple[str, str]:
+    """Classifies a command into 'safe', 'confirm', or 'blocked' with a clear reason."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return "blocked", "Empty command."
+    for pat in BLOCKED_SHELL_PATTERNS:
+        if pat.search(cmd):
+            return "blocked", "Blocked privilege escalation or destructive system command."
+    if any(op in cmd for op in (";", "&&", "||", "|", "`", "$(", ">", "<", "\n")):
+        return "confirm", "Command uses chaining, pipes, or redirection — requires explicit confirmation."
+    for pat in MUTATING_SHELL_PATTERNS:
+        if pat.search(cmd):
+            return "confirm", "Mutating or inline-code command requires explicit confirmation before running."
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError as exc:
+        return "confirm", f"Could not safely parse command tokens ({exc})."
+    if not tokens:
+        return "blocked", "Empty command."
+    bin_name = Path(tokens[0]).name
+    if bin_name in SAFE_SHELL_BINARIES:
+        return "safe", f"Read-only/diagnostic command '{bin_name}' is permitted automatically."
+    return "confirm", f"Command '{bin_name}' is not in the safe auto-run allowlist — confirm before running."
+
+
+def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = ensure_config()
+    command = str(body.get("command") or "").strip()
+    if not command:
+        return {"ok": False, "error": "Missing required field: command"}
+
+    confirmed = bool(body.get("confirmed", False))
+    open_in_terminal = bool(body.get("open_terminal", False))
+    risk, reason = classify_shell_command(command)
+
+    if risk == "blocked":
+        return {
+            "ok": False,
+            "blocked": True,
+            "risk": "blocked",
+            "error": reason,
+            "_http_status": HTTPStatus.FORBIDDEN,
+        }
+
+    if risk == "confirm" and not confirmed:
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "risk": "confirm",
+            "command": command,
+            "reason": reason,
+            "detected_desktop": os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "linux",
+            "detected_terminal": detect_linux_terminal(),
+        }
+
+    if open_in_terminal and not IS_WINDOWS:
+        term_bin = detect_linux_terminal()
+        if not term_bin:
+            return {"ok": False, "error": "No supported Linux terminal emulator found."}
+        term_name = Path(term_bin).name
+        if term_name in ("gnome-terminal",):
+            cmd_args = [term_bin, "--", "bash", "-lc", f"{command}; echo; read -n 1 -s -r -p 'Press any key to close...'"]
+        elif term_name in ("xfce4-terminal",):
+            cmd_args = [term_bin, "-x", "bash", "-lc", f"{command}; echo; read -n 1 -s -r -p 'Press any key to close...'"]
+        elif term_name in ("konsole", "qterminal", "xterm", "x-terminal-emulator"):
+            cmd_args = [term_bin, "-e", "bash", "-lc", f"{command}; echo; read -n 1 -s -r -p 'Press any key to close...'"]
+        else:
+            cmd_args = [term_bin, "-e", command]
+        proc = launch_detached(cmd_args, cfg)
+        return {
+            "ok": True,
+            "risk": risk,
+            "command": command,
+            "terminal": term_name,
+            "opened_terminal": True,
+            "pid": proc.pid,
+        }
+
+    timeout_sec = max(2, min(60, int(body.get("timeout_sec", 30) or 30)))
+    try:
+        if risk == "safe":
+            tokens = shlex.split(command)
+            proc = subprocess.run(
+                tokens,
+                shell=False,
+                cwd=str(Path.home()),
+                env=gui_env(cfg),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        else:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(Path.home()),
+                env=gui_env(cfg),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "risk": risk, "error": f"Shell command timed out after {timeout_sec} seconds."}
+    except FileNotFoundError as exc:
+        return {"ok": False, "risk": risk, "error": f"Command not found: {exc}"}
+
+    stdout = (proc.stdout or "")[:MAX_SHELL_CHARS]
+    stderr = (proc.stderr or "")[:MAX_SHELL_CHARS]
+    truncated = len(proc.stdout or "") > MAX_SHELL_CHARS or len(proc.stderr or "") > MAX_SHELL_CHARS
+    return {
+        "ok": proc.returncode == 0,
+        "risk": risk,
+        "command": command,
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": truncated,
+        **({"error": stderr or f"Exited with status {proc.returncode}"} if proc.returncode != 0 else {}),
+    }
+
+
+ENDPOINT_TIERS: Dict[str, int] = {
+    "/list_dir": 0,
+    "/read_file": 0,
+    "/find_files": 0,
+    "/list_windows": 0,
+    "/search_apps": 0,
+    "/check_app": 0,
+    "/screen_read": 0,
+    "/screen_context": 0,
+    "/screen_region": 0,
+    "/clipboard/read": 0,
+    "/clipboard/history": 0,
+    "/open_app": 1,
+    "/open_path": 1,
+    "/open_url": 1,
+    "/web_search": 1,
+    "/browser_task": 1,
+    "/automation/routines": 1,
+    "/focus_window": 1,
+    "/window/control": 1,
+    "/volume": 1,
+    "/media": 1,
+    "/notify": 1,
+    "/mouse_click": 2,
+    "/move_path": 2,
+    "/delete_path": 2,
+    "/write_file": 2,
+    "/organize_dir": 2,
+    "/type_text": 2,
+    "/press_key": 2,
+    "/clipboard/write": 2,
+    "/run_shell": 2,
+    "/system_power": 2,
+    "/lock_screen": 1,
+}
+
+FILE_TYPE_CATEGORIES: Dict[str, List[str]] = {
+    "Documents": [".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".csv", ".xls", ".xlsx", ".ppt", ".pptx", ".epub"],
+    "Images": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff"],
+    "Videos": [".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv"],
+    "Audio": [".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"],
+    "Archives": [".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar"],
+    "Code": [".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".json", ".yaml", ".yml", ".sh", ".sql", ".rs", ".go", ".c", ".cpp", ".java"],
+    "Installers": [".deb", ".rpm", ".appimage", ".apk", ".iso", ".exe", ".msi"],
+}
+
+AUDIT_LOCK = threading.Lock()
+
+
+def _sanitize_audit_text(text: str, helper_token: str = "") -> str:
+    val = str(text or "")
+    if helper_token and helper_token in val:
+        val = val.replace(helper_token, "[REDACTED_TOKEN]")
+    if looks_like_secret(val, helper_token):
+        return "[REDACTED_SENSITIVE_TEXT]"
+    return val[:400]
+
+
+def load_audit_log() -> List[Dict[str, Any]]:
+    with AUDIT_LOCK:
+        if not AUDIT_LOG_FILE.exists():
+            return []
+        try:
+            raw = json.loads(AUDIT_LOG_FILE.read_text(encoding="utf-8"))
+            return raw[:MAX_AUDIT_ENTRIES] if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+
+def _write_audit_log_locked(entries: List[Dict[str, Any]]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(entries[:MAX_AUDIT_ENTRIES], indent=2).encode("utf-8")
+    fd = os.open(str(AUDIT_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(AUDIT_LOG_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def append_audit_entry(
+    endpoint: str,
+    tier: int,
+    status: str,
+    summary: str,
+    helper_token: str = "",
+    task_id: str = "",
+    step_index: Optional[int] = None,
+    undo_spec: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "id": f"aud-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "task_id": str(task_id or ""),
+        "step_index": step_index,
+        "endpoint": endpoint,
+        "tier": int(tier),
+        "status": status,
+        "summary": _sanitize_audit_text(summary, helper_token),
+        "undoable": bool(undo_spec),
+        "undo_spec": undo_spec,
+        "undone": False,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    with AUDIT_LOCK:
+        cur: List[Dict[str, Any]] = []
+        if AUDIT_LOG_FILE.exists():
+            try:
+                loaded = json.loads(AUDIT_LOG_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    cur = loaded
+            except Exception:
+                cur = []
+        cur = [entry] + cur
+        _write_audit_log_locked(cur[:MAX_AUDIT_ENTRIES])
+    return entry
+
+
+def clear_audit_log() -> int:
+    with AUDIT_LOCK:
+        count = 0
+        if AUDIT_LOG_FILE.exists():
+            try:
+                loaded = json.loads(AUDIT_LOG_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    count = len(loaded)
+            except Exception:
+                pass
+        _write_audit_log_locked([])
+        return count
+
+
+def _unique_dest_path(target_dir: Path, name: str) -> Path:
+    candidate = target_dir / name
+    if not candidate.exists():
+        return candidate
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    for idx in range(1, 500):
+        alt = target_dir / f"{stem}_{idx}{suffix}"
+        if not alt.exists():
+            return alt
+    return target_dir / f"{stem}_{secrets.token_hex(3)}{suffix}"
+
+
+def _trash_target(resolved: Path) -> Path:
+    TRASH_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(TRASH_DIR, 0o700)
+    except OSError:
+        pass
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    trash_path = TRASH_DIR / f"{stamp}_{secrets.token_hex(3)}_{resolved.name}"
+    shutil.move(str(resolved), str(trash_path))
+    return trash_path
+
+
+def action_find_files(body: Dict[str, Any]) -> Dict[str, Any]:
+    raw_root = str(body.get("root") or body.get("path") or "~").strip()
+    query = str(body.get("query") or "").strip().lower()
+    raw_exts = body.get("extensions") or []
+    exts: List[str] = []
+    if isinstance(raw_exts, str):
+        raw_exts = [x.strip() for x in raw_exts.split(",") if x.strip()]
+    if isinstance(raw_exts, list):
+        for e in raw_exts:
+            s = str(e).strip().lower()
+            if s:
+                exts.append(s if s.startswith(".") else f".{s}")
+
+    search_content = bool(body.get("search_content", False))
+    max_results = max(1, min(200, int(body.get("max_results", 60) or 60)))
+
+    cfg = ensure_config()
+    root_path, err = resolve_path(raw_root, require_home=True, cfg=cfg)
+    if err or root_path is None:
+        return {"ok": False, "error": err or "Invalid root path"}
+    if not root_path.exists() or not root_path.is_dir():
+        return {"ok": False, "error": f"Directory not found: {root_path}"}
+
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", ".local/share/mayra/trash"}
+    matches: List[Dict[str, Any]] = []
+    scanned = 0
+
+    for cur_root, dirs, files in os.walk(root_path):
+        rel_root = os.path.relpath(cur_root, root_path)
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.startswith(".") and d not in skip_dirs and f"{rel_root}/{d}" not in skip_dirs
+        )
+        for fname in sorted(files):
+            if fname.startswith("."):
+                continue
+            scanned += 1
+            if scanned > 20000:
+                break
+            fpath = Path(cur_root) / fname
+            ext = fpath.suffix.lower()
+            if exts and ext not in exts:
+                continue
+
+            name_hit = True if not query else (query in fname.lower() or query in str(fpath).lower())
+            snippet = ""
+            content_hit = False
+            if query and not name_hit and search_content:
+                try:
+                    if fpath.stat().st_size <= 512 * 1024 and ext in (".txt", ".md", ".csv", ".json", ".py", ".log", ".yaml", ".yml", ".html"):
+                        txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                        pos = txt.lower().find(query)
+                        if pos != -1:
+                            content_hit = True
+                            start = max(0, pos - 60)
+                            snippet = txt[start:pos + 140].replace("\n", " ").strip()
+                except OSError:
+                    pass
+
+            if not name_hit and not content_hit:
+                continue
+
+            try:
+                st = fpath.stat()
+                matches.append({
+                    "name": fname,
+                    "path": str(fpath),
+                    "ext": ext,
+                    "size": st.st_size,
+                    "modified": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat(),
+                    **({"snippet": snippet} if snippet else {}),
+                })
+            except OSError:
+                continue
+
+            if len(matches) >= max_results:
+                break
+        if len(matches) >= max_results or scanned > 20000:
+            break
+
+    return {
+        "ok": True,
+        "root": str(root_path),
+        "query": query,
+        "extensions": exts,
+        "count": len(matches),
+        "scanned_files": scanned,
+        "files": matches,
+    }
+
+
+def _require_agent_mode(cfg: Dict[str, Any], action_label: str) -> Optional[Dict[str, Any]]:
+    if not bool(cfg.get("agent_mode_enabled", False)):
+        return {
+            "ok": False,
+            "agent_mode_disabled": True,
+            "error": f"Agent Mode is OFF by default. Enable Agent Mode in MAYRA Settings before running {action_label}.",
+            "_http_status": HTTPStatus.FORBIDDEN,
+        }
+    return None
+
+
+def action_move_path(body: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = ensure_config()
+    blocked = _require_agent_mode(cfg, "move/rename")
+    if blocked:
+        return blocked
+
+    raw_src = str(body.get("src") or body.get("source") or "").strip()
+    raw_dst = str(body.get("dst") or body.get("destination") or "").strip()
+    if not raw_src or not raw_dst:
+        return {"ok": False, "error": "Both 'src' and 'dst' paths are required."}
+
+    src_path, err1 = resolve_path(raw_src, require_home=True, cfg=cfg)
+    if err1 or src_path is None:
+        return {"ok": False, "error": err1 or "Invalid src path"}
+    dst_path, err2 = resolve_path(raw_dst, require_home=True, cfg=cfg)
+    if err2 or dst_path is None:
+        return {"ok": False, "error": err2 or "Invalid dst path"}
+    if not src_path.exists():
+        return {"ok": False, "error": f"Source path does not exist: {src_path}"}
+    if src_path == dst_path:
+        return {"ok": False, "error": "Source and destination paths are identical."}
+    if src_path.is_dir() and src_path in dst_path.parents:
+        return {"ok": False, "error": "Cannot move a directory inside itself."}
+
+    target = dst_path / src_path.name if dst_path.is_dir() else dst_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target = _unique_dest_path(target.parent, target.name)
+
+    shutil.move(str(src_path), str(target))
+    return {
+        "ok": True,
+        "src": str(src_path),
+        "dst": str(target),
+        "_undo_spec": {"type": "move_back", "src": str(target), "dst": str(src_path)},
+    }
+
+
+def action_delete_path(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Safe trash-only delete: ALWAYS moves target to ~/.local/share/mayra/trash, never permanent delete."""
+    cfg = ensure_config()
+    blocked = _require_agent_mode(cfg, "trash delete")
+    if blocked:
+        return blocked
+
+    raw_path = str(body.get("path") or "").strip()
+    if not raw_path:
+        return {"ok": False, "error": "Missing required field: path"}
+
+    resolved, err = resolve_path(raw_path, require_home=True, cfg=cfg)
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Invalid path"}
+    if not resolved.exists():
+        return {"ok": False, "error": f"Path not found: {resolved}"}
+    if resolved == Path.home().resolve() or resolved == TRASH_DIR.resolve():
+        return {"ok": False, "error": "Refusing to trash protected root directory."}
+
+    trash_path = _trash_target(resolved)
+    return {
+        "ok": True,
+        "trashed": True,
+        "original_path": str(resolved),
+        "trash_path": str(trash_path),
+        "_undo_spec": {
+            "type": "restore_trash",
+            "trash_path": str(trash_path),
+            "original_path": str(resolved),
+        },
+    }
+
+
+def action_write_file(body: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = ensure_config()
+    blocked = _require_agent_mode(cfg, "write_file")
+    if blocked:
+        return blocked
+
+    raw_path = str(body.get("path") or "").strip()
+    content = str(body.get("content") or "")
+    append = bool(body.get("append", False))
+    if not raw_path:
+        return {"ok": False, "error": "Missing required field: path"}
+
+    resolved, err = resolve_path(raw_path, require_home=True, cfg=cfg)
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Invalid path"}
+    if resolved.exists() and resolved.is_dir():
+        return {"ok": False, "error": f"Target is a directory: {resolved}"}
+
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    undo_spec: Optional[Dict[str, Any]] = None
+    if resolved.exists():
+        backup_trash = TRASH_DIR / f"bak_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}_{resolved.name}"
+        TRASH_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(resolved), str(backup_trash))
+        undo_spec = {
+            "type": "restore_trash",
+            "trash_path": str(backup_trash),
+            "original_path": str(resolved),
+        }
+    else:
+        undo_spec = {"type": "trash_created", "path": str(resolved)}
+
+    if append and resolved.exists():
+        with resolved.open("a", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        resolved.write_text(content, encoding="utf-8")
+
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "chars": len(content),
+        "append": append,
+        "_undo_spec": undo_spec,
+    }
+
+
+def _classify_extension(ext: str) -> str:
+    low = ext.lower()
+    for category, exts in FILE_TYPE_CATEGORIES.items():
+        if low in exts:
+            return category
+    return "Other"
+
+
+def action_organize_dir(body: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = ensure_config()
+    dry_run = bool(body.get("dry_run", False))
+    if not dry_run:
+        blocked = _require_agent_mode(cfg, "organize_dir")
+        if blocked:
+            return blocked
+
+    raw_path = str(body.get("path") or "~/Downloads").strip()
+    resolved, err = resolve_path(raw_path, require_home=True, cfg=cfg)
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Invalid directory path"}
+    if not resolved.exists() or not resolved.is_dir():
+        return {"ok": False, "error": f"Directory not found: {resolved}"}
+
+    planned_moves: List[Dict[str, str]] = []
+    category_counts: Dict[str, int] = {}
+
+    for item in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
+        if item.name.startswith(".") or not item.is_file():
+            continue
+        category = _classify_extension(item.suffix)
+        dest_dir = resolved / category
+        planned_dst = dest_dir / item.name
+        planned_moves.append({
+            "src": str(item),
+            "dst": str(planned_dst),
+            "category": category,
+            "name": item.name,
+        })
+        category_counts[category] = category_counts.get(category, 0) + 1
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "path": str(resolved),
+            "count": len(planned_moves),
+            "categories": category_counts,
+            "preview": planned_moves[:60],
+        }
+
+    executed_moves: List[Dict[str, str]] = []
+    for mv in planned_moves:
+        src_p = Path(mv["src"])
+        if not src_p.exists():
+            continue
+        dest_dir = resolved / mv["category"]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        final_dst = _unique_dest_path(dest_dir, src_p.name)
+        shutil.move(str(src_p), str(final_dst))
+        executed_moves.append({
+            "src": str(src_p),
+            "dst": str(final_dst),
+            "category": mv["category"],
+        })
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "path": str(resolved),
+        "moved_count": len(executed_moves),
+        "categories": category_counts,
+        "moves": executed_moves[:80],
+        "_undo_spec": {
+            "type": "batch_move_back",
+            "moves": executed_moves,
+        } if executed_moves else None,
+    }
+
+
+def execute_audit_undo(audit_id: str, helper_token: str = "") -> Dict[str, Any]:
+    entries = load_audit_log()
+    target = next((e for e in entries if e.get("id") == audit_id), None)
+    if not target:
+        return {"ok": False, "error": f"Audit entry '{audit_id}' not found."}
+    if target.get("undone"):
+        return {"ok": False, "error": "This action has already been undone."}
+    undo_spec = target.get("undo_spec")
+    if not isinstance(undo_spec, dict):
+        return {"ok": False, "error": "This audit entry does not support automatic undo."}
+
+    cfg = ensure_config()
+    u_type = undo_spec.get("type")
+    detail = ""
+
+    if u_type == "move_back":
+        src_p, e1 = resolve_path(str(undo_spec.get("src") or ""), require_home=True, cfg=cfg)
+        dst_p, e2 = resolve_path(str(undo_spec.get("dst") or ""), require_home=True, cfg=cfg)
+        if e1 or e2 or not src_p or not dst_p:
+            return {"ok": False, "error": e1 or e2 or "Invalid undo paths"}
+        if not src_p.exists():
+            return {"ok": False, "error": f"File no longer exists at {src_p}"}
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        final_dst = _unique_dest_path(dst_p.parent, dst_p.name) if dst_p.exists() else dst_p
+        shutil.move(str(src_p), str(final_dst))
+        detail = f"Moved back {src_p.name} -> {final_dst}"
+
+    elif u_type == "restore_trash":
+        trash_p = Path(str(undo_spec.get("trash_path") or "")).resolve()
+        orig_p, e2 = resolve_path(str(undo_spec.get("original_path") or ""), require_home=True, cfg=cfg)
+        if e2 or not orig_p:
+            return {"ok": False, "error": e2 or "Invalid original path"}
+        if not trash_p.exists():
+            return {"ok": False, "error": f"Trash item missing: {trash_p}"}
+        orig_p.parent.mkdir(parents=True, exist_ok=True)
+        if orig_p.exists():
+            # Keep existing file safe in trash before restoring backup
+            _trash_target(orig_p)
+        shutil.move(str(trash_p), str(orig_p))
+        detail = f"Restored from trash -> {orig_p}"
+
+    elif u_type == "trash_created":
+        created_p, e1 = resolve_path(str(undo_spec.get("path") or ""), require_home=True, cfg=cfg)
+        if e1 or not created_p:
+            return {"ok": False, "error": e1 or "Invalid created path"}
+        if not created_p.exists():
+            return {"ok": False, "error": f"File already missing: {created_p}"}
+        trash_p = _trash_target(created_p)
+        detail = f"Moved created file to trash: {trash_p}"
+
+    elif u_type == "batch_move_back":
+        moves = undo_spec.get("moves") or []
+        restored = 0
+        for mv in reversed(moves):
+            cur_dst, e1 = resolve_path(str(mv.get("dst") or ""), require_home=True, cfg=cfg)
+            orig_src, e2 = resolve_path(str(mv.get("src") or ""), require_home=True, cfg=cfg)
+            if e1 or e2 or not cur_dst or not orig_src or not cur_dst.exists():
+                continue
+            orig_src.parent.mkdir(parents=True, exist_ok=True)
+            final_orig = _unique_dest_path(orig_src.parent, orig_src.name) if orig_src.exists() else orig_src
+            shutil.move(str(cur_dst), str(final_orig))
+            restored += 1
+        detail = f"Restored {restored} moved file(s) to original folder"
+    else:
+        return {"ok": False, "error": f"Unsupported undo type: {u_type}"}
+
+    with AUDIT_LOCK:
+        cur = []
+        if AUDIT_LOG_FILE.exists():
+            try:
+                cur = json.loads(AUDIT_LOG_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                cur = []
+        for item in cur:
+            if item.get("id") == audit_id:
+                item["undone"] = True
+                item["undone_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        _write_audit_log_locked(cur)
+
+    append_audit_entry(
+        endpoint="/agent/undo",
+        tier=2,
+        status="ok",
+        summary=f"Undo ({audit_id}): {detail}",
+        helper_token=helper_token,
+    )
+    return {"ok": True, "audit_id": audit_id, "detail": detail}
+
+
+_ORB_LOCK = threading.Lock()
+_ORB_LAST_LAUNCH_TS: float = 0.0
+_ORB_PROC: Optional[subprocess.Popen] = None
+_URL_OPEN_LOCK = threading.Lock()
+_LAST_URL_OPEN_TS: float = 0.0
+
+
+def open_mini_orb_window(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    # Standalone floating Mini-Orb window is permanently removed.
+    try:
+        close_mini_orb_window(cfg)
+    except Exception:
+        pass
+    return {"ok": False, "disabled": True, "message": "Floating Mini-Orb window has been permanently removed."}
+
+
+def close_mini_orb_window(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    active_cfg = cfg or ensure_config()
+    if not shutil.which("wmctrl"):
+        return {"ok": False, "error": "wmctrl not installed"}
+    proc = subprocess.run(
+        ["wmctrl", "-c", "MAYRA Orb"],
+        env=gui_env(active_cfg),
+        capture_output=True,
+        text=True,
+        timeout=4,
+    )
+    return {"ok": proc.returncode == 0, "closed": proc.returncode == 0}
+
+
+class PresenceCoordinator:
+    """Tracks MAYRA voice presence (idle/listening/thinking/speaking), greetings, mini-orb sync, and 30s auto-sleep."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.orb_session_token = secrets.token_urlsafe(24)
+        self.phase: str = "idle"
+        self.status_text: str = "Standby"
+        self.greeting: str = ""
+        self.activation_seq: int = 0
+        self.activation_source: str = ""
+        self.activation_phrase: str = ""
+        self.activation_ts: float = 0.0
+        self.silence_deadline: Optional[float] = None
+        self.web_last_seen_ts: float = 0.0
+        self.stop_event = threading.Event()
+        self.watchdog_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            name="mayra-silence-watchdog",
+            daemon=True,
+        )
+        self.watchdog_thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def record_web_heartbeat(self) -> None:
+        with self._lock:
+            self.web_last_seen_ts = time.time()
+
+    def _watchdog_loop(self) -> None:
+        while not self.stop_event.wait(1.0):
+            cfg = ensure_config()
+            auto_sleep_sec = int(cfg.get("auto_sleep_sec", 0) or 0)
+            if auto_sleep_sec <= 0:
+                continue
+            now_mono = time.monotonic()
+            with self._lock:
+                if (
+                    self.phase == "listening"
+                    and self.silence_deadline is not None
+                    and now_mono >= self.silence_deadline
+                ):
+                    self.phase = "idle"
+                    self.status_text = f"Auto-slept after {auto_sleep_sec}s silence"
+                    self.silence_deadline = None
+                    LOGGER.info("Voice presence auto-slept after %ds of silence.", auto_sleep_sec)
+
+    def set_state(
+        self,
+        phase: Optional[str] = None,
+        status_text: Optional[str] = None,
+        greeting: Optional[str] = None,
+        heartbeat: bool = False,
+    ) -> Dict[str, Any]:
+        cfg = ensure_config()
+        auto_sleep_sec = int(cfg.get("auto_sleep_sec", 0) or 0)
+        with self._lock:
+            if heartbeat:
+                self.web_last_seen_ts = time.time()
+            if phase in ("idle", "listening", "thinking", "speaking"):
+                self.phase = phase
+                if phase == "listening" and auto_sleep_sec > 0:
+                    self.silence_deadline = time.monotonic() + auto_sleep_sec
+                else:
+                    self.silence_deadline = None
+            if status_text is not None:
+                self.status_text = str(status_text)[:180]
+            if greeting is not None:
+                self.greeting = str(greeting)[:240]
+        return self.snapshot(cfg)
+
+    def sleep(self, reason: str = "Sleeping") -> Dict[str, Any]:
+        with self._lock:
+            self.phase = "idle"
+            self.status_text = reason
+            self.silence_deadline = None
+        return self.snapshot()
+
+    def activate(self, source: str, phrase: str = "", open_orb: Optional[bool] = None) -> Dict[str, Any]:
+        cfg = ensure_config()
+        auto_sleep_sec = int(cfg.get("auto_sleep_sec", 0) or 0)
+        greeting = get_time_aware_hinglish_greeting()
+        now_ts = time.time()
+        web_active_recently = False
+
+        with self._lock:
+            # Prevent infinite acoustic feedback loop or repeated greetings while already listening/speaking
+            if source in ("clap", "wake_word"):
+                if self.phase in ("listening", "speaking", "thinking"):
+                    return self.snapshot(cfg)
+                if (now_ts - self.activation_ts) < 8.0:
+                    return self.snapshot(cfg)
+            self.activation_seq += 1
+            self.activation_source = source
+            self.activation_phrase = phrase
+            self.activation_ts = now_ts
+            self.phase = "listening"
+            self.greeting = greeting
+            self.status_text = f"Listening · {source}"
+            self.silence_deadline = (time.monotonic() + auto_sleep_sec) if auto_sleep_sec > 0 else None
+            web_active_recently = (now_ts - self.web_last_seen_ts) <= 25.0
+
+        def _post_activate() -> None:
+            try:
+                activate_mayra_window_or_url(
+                    source=source,
+                    greeting=greeting,
+                    speak_if_web_closed=not web_active_recently,
+                    web_active_recently=web_active_recently,
+                )
+            except Exception as exc:
+                LOGGER.warning("Post-activation UI hook error: %s", exc)
+
+        threading.Thread(target=_post_activate, name=f"mayra-act-{source}", daemon=True).start()
+        return self.snapshot(cfg)
+
+    def snapshot(self, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        active_cfg = cfg or ensure_config()
+        now_mono = time.monotonic()
+        with self._lock:
+            remaining = None
+            if self.phase == "listening" and self.silence_deadline is not None:
+                remaining = max(0, int(round(self.silence_deadline - now_mono)))
+            return {
+                "ok": True,
+                "phase": self.phase,
+                "status_text": self.status_text,
+                "greeting": self.greeting,
+                "activation_seq": self.activation_seq,
+                "activation_source": self.activation_source,
+                "activation_phrase": self.activation_phrase,
+                "activation_ts": self.activation_ts,
+                "silence_remaining_sec": remaining,
+                "auto_sleep_sec": int(active_cfg.get("auto_sleep_sec", 0) or 0),
+                "mini_orb_enabled": False,
+                "web_connected": (time.time() - self.web_last_seen_ts) <= 25.0,
+            }
+
+
+def activate_mayra_window_or_url(
+    source: str = "clap",
+    greeting: str = "",
+    speak_if_web_closed: bool = False,
+    web_active_recently: bool = False,
+) -> None:
+    global _LAST_URL_OPEN_TS
+    cfg = ensure_config()
+    src_lower = (source or "").strip().lower()
+    conversational_source = src_lower in ("greeting", "hello", "hi", "chat", "voice_turn", "orb")
+    try:
+        windows, _ = get_windows_list(cfg)
+        mayra_win = None
+        if windows:
+            for w in windows:
+                title_l = w.get("title", "").lower()
+                if "mayra" in title_l and "mayra orb" not in title_l:
+                    mayra_win = w
+                    break
+
+        if mayra_win and shutil.which("wmctrl"):
+            subprocess.run(
+                ["wmctrl", "-i", "-a", mayra_win["id"]],
+                env=gui_env(cfg),
+                capture_output=True,
+                timeout=4,
+            )
+            LOGGER.info("Activation (%s) focused existing MAYRA window: %s", source, mayra_win.get("title"))
+        else:
+            # Single desktop window mode: never auto-open external browser tabs or side notifications on wake
+            LOGGER.info(
+                "Activation (%s) did not open external browser (single Electron window mode; web_active_recently=%s, conversational=%s).",
+                source,
+                web_active_recently,
+                conversational_source,
+            )
+
+        if speak_if_web_closed and greeting and not conversational_source:
+            tts_bin = shutil.which("espeak-ng") or shutil.which("spd-say")
+            if tts_bin:
+                launch_detached([tts_bin, greeting], cfg)
+    except Exception as exc:
+        LOGGER.error("Error inside activation handler: %s", exc)
+
+
+def action_lock_screen(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Lock the desktop session safely on Linux (XFCE/GNOME/systemd) or Windows."""
+    del body
+    if os.name == "nt":
+        try:
+            subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
+            return {"ok": True, "message": "Windows screen locked."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to lock Windows screen: {exc}"}
+    candidates = [
+        (["loginctl", "lock-session"], "loginctl"),
+        (["xflock4"], "xflock4"),
+        (["xdg-screensaver", "lock"], "xdg-screensaver"),
+        (["gnome-screensaver-command", "-l"], "gnome-screensaver-command"),
+    ]
+    for cmd, bin_name in candidates:
+        exe = shutil.which(bin_name)
+        if exe:
+            try:
+                subprocess.Popen([exe, *cmd[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {"ok": True, "message": f"Desktop screen locked via {bin_name}."}
+            except Exception:
+                continue
+    return {"ok": False, "error": "No screen lock utility found (loginctl/xflock4/xdg-screensaver)."}
+
+
+def action_system_power(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Safely restart or power off the host desktop. Requires explicit confirm=True."""
+    action = str(body.get("action") or "").strip().lower()
+    if action in ("reboot", "restart_desktop", "restart_pc"):
+        action = "restart"
+    elif action in ("shutdown", "power_off", "turn_off", "halt"):
+        action = "poweroff"
+    if action not in ("restart", "poweroff"):
+        return {
+            "ok": False,
+            "_http_status": 400,
+            "error": "Invalid power action. Use 'restart' or 'poweroff'.",
+        }
+    confirmed = bool(body.get("confirm") is True)
+    if not confirmed:
+        return {
+            "ok": False,
+            "requires_confirmation": True,
+            "action": action,
+            "message": f"Confirmation required before executing desktop {action}.",
+        }
+    delay_sec = max(3, min(60, int(body.get("delay_sec", 5) or 5)))
+    is_win = os.name == "nt"
+    if is_win:
+        flag = "/r" if action == "restart" else "/s"
+        cmd = ["shutdown", flag, "/t", str(delay_sec), "/c", f"MAYRA AI requested desktop {action}"]
+    else:
+        systemctl_bin = shutil.which("systemctl")
+        shutdown_bin = shutil.which("shutdown")
+        if systemctl_bin:
+            cmd = [systemctl_bin, "reboot" if action == "restart" else "poweroff"]
+        elif shutdown_bin:
+            cmd = [shutdown_bin, "-r" if action == "restart" else "-h", "now"]
+        else:
+            return {
+                "ok": False,
+                "error": "Neither systemctl nor shutdown command is available on this system.",
+            }
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {
+            "ok": True,
+            "action": action,
+            "delay_sec": delay_sec if is_win else 0,
+            "command": " ".join(cmd),
+            "message": (
+                f"Desktop {action} initiated"
+                + (f" ({delay_sec}s delay — run 'shutdown /a' to cancel)." if is_win else ".")
+            ),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to execute desktop {action}: {exc}"}
+
+
+class DoubleClapDetector:
+    """Adaptive noise-floor double-clap detector operating on 16kHz 20ms mono float blocks."""
+
+    def __init__(
+        self,
+        threshold: float = 0.25,
+        ratio: float = 6.0,
+        refractory_sec: float = 0.12,
+        min_gap_sec: float = 0.15,
+        max_gap_sec: float = 0.80,
+        cooldown_sec: float = 3.0,
+    ) -> None:
+        self.threshold = float(threshold)
+        self.ratio = float(ratio)
+        self.refractory_sec = float(refractory_sec)
+        self.min_gap_sec = float(min_gap_sec)
+        self.max_gap_sec = float(max_gap_sec)
+        self.cooldown_sec = float(cooldown_sec)
+
+        self.floor = 0.005
+        self.last_clap_ts: float = -10.0
+        self.first_clap_ts: Optional[float] = None
+        self.cooldown_until: float = 0.0
+
+    def process_block(self, samples: Any, now: Optional[float] = None) -> Dict[str, Any]:
+        import numpy as np
+
+        ts = time.monotonic() if now is None else float(now)
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return {"peak": 0.0, "floor": self.floor, "ratio": 0.0, "clap": False, "triggered": False}
+
+        peak = float(np.max(np.abs(arr)))
+        cur_floor = max(self.floor, 0.002)
+        cur_ratio = peak / cur_floor
+
+        if self.first_clap_ts is not None and (ts - self.first_clap_ts) > self.max_gap_sec:
+            self.first_clap_ts = None
+
+        is_peak = peak > self.threshold and peak > (cur_floor * self.ratio)
+        in_cooldown = ts < self.cooldown_until
+        past_refractory = (ts - self.last_clap_ts) >= self.refractory_sec
+
+        clap = False
+        triggered = False
+
+        if is_peak and not in_cooldown and past_refractory:
+            clap = True
+            self.last_clap_ts = ts
+            if self.first_clap_ts is not None and self.min_gap_sec <= (ts - self.first_clap_ts) <= self.max_gap_sec:
+                triggered = True
+                self.first_clap_ts = None
+                self.cooldown_until = ts + self.cooldown_sec
+            else:
+                self.first_clap_ts = ts
+        elif not is_peak:
+            clamped = min(peak, cur_floor * 2.0)
+            self.floor = max(0.002, 0.94 * self.floor + 0.06 * clamped)
+
+        return {
+            "peak": peak,
+            "floor": cur_floor,
+            "ratio": cur_ratio,
+            "clap": clap,
+            "triggered": triggered,
+        }
+
+
+def match_wake_phrase(text: str, configured_phrases: Optional[List[str]] = None) -> Optional[str]:
+    clean = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower()).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    if not clean:
+        return None
+
+    targets = list(WAKE_PHONETIC_ALIASES)
+    if configured_phrases:
+        for p in configured_phrases:
+            norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", p.lower())).strip()
+            if norm and norm not in targets:
+                targets.insert(0, norm)
+
+    # Prefer longest phrases first ("hey mayra" before "mayra")
+    targets.sort(key=len, reverse=True)
+    for phrase in targets:
+        pattern = r"(?:^|\b)" + re.escape(phrase) + r"(?:\b|$)"
+        if re.search(pattern, clean):
+            return phrase
+    return None
+
+
+def find_vosk_model_dir(custom_path: str = "") -> Optional[Path]:
+    candidates: List[Path] = []
+    if custom_path:
+        candidates.append(Path(os.path.expanduser(custom_path)))
+    if MODELS_DIR.is_dir():
+        for child in sorted(MODELS_DIR.iterdir()):
+            if child.is_dir() and "vosk" in child.name.lower():
+                candidates.append(child)
+        for child in sorted(MODELS_DIR.iterdir()):
+            if child.is_dir() and (child / "am" / "final.mdl").exists():
+                candidates.append(child)
+    for sys_dir in (Path("/usr/share/vosk"), Path("/opt/vosk")):
+        if sys_dir.is_dir():
+            for child in sorted(sys_dir.iterdir()):
+                if child.is_dir():
+                    candidates.append(child)
+
+    for c in candidates:
+        if c.is_dir() and ((c / "am" / "final.mdl").exists() or (c / "conf" / "model.conf").exists()):
+            return c
+    return None
+
+
+class WakeWordDetector:
+    """Offline wake-word detector supporting Vosk (constrained grammar) or optional openWakeWord."""
+
+    def __init__(self, cfg: Dict[str, Any]) -> None:
+        self.engine = str(cfg.get("wake_engine") or "vosk").strip().lower()
+        self.phrases = list(cfg.get("wake_phrases") or ["hey mayra", "mayra"])
+        self.model_path_cfg = str(cfg.get("wake_model_path") or "").strip()
+        self.cooldown_sec = float(cfg.get("wake_cooldown_sec", 3.0) or 3.0)
+        self.cooldown_until = 0.0
+        self.model_ready = False
+        self.error: Optional[str] = None
+        self._recognizer: Any = None
+        self._oww_model: Any = None
+        self._init_engine()
+
+    def _init_engine(self) -> None:
+        if self.engine == "openwakeword":
+            try:
+                from openwakeword.model import Model as OwwModel  # type: ignore
+
+                kwargs: Dict[str, Any] = {}
+                if self.model_path_cfg:
+                    kwargs["wakeword_models"] = [os.path.expanduser(self.model_path_cfg)]
+                self._oww_model = OwwModel(**kwargs)
+                self.model_ready = True
+                self.error = None
+                LOGGER.info("Offline wake word ready (openWakeWord)")
+                return
+            except Exception as exc:
+                self.model_ready = False
+                self.error = f"openWakeWord unavailable ({exc})"
+                LOGGER.warning(self.error)
+                return
+
+        # Default: Vosk offline recognizer
+        try:
+            import vosk  # type: ignore
+        except Exception as exc:
+            self.model_ready = False
+            self.error = f"vosk package not installed ({exc})"
+            LOGGER.warning("Offline wake word unavailable: %s", self.error)
+            return
+
+        model_dir = find_vosk_model_dir(self.model_path_cfg)
+        if not model_dir:
+            self.model_ready = False
+            self.error = f"Vosk model not found in {MODELS_DIR}. Re-run install.sh or set wake_model_path in config.json."
+            LOGGER.warning("Offline wake word model missing: %s", self.error)
+            return
+
+        try:
+            vosk.SetLogLevel(-1)
+            model = vosk.Model(str(model_dir))
+            grammar_terms = sorted(set(self.phrases + WAKE_PHONETIC_ALIASES + ["[unk]"]))
+            rec = vosk.KaldiRecognizer(model, 16000, json.dumps(grammar_terms))
+            self._recognizer = rec
+            self.model_ready = True
+            self.error = None
+            LOGGER.info("Offline Vosk wake word ready (%s, phrases=%s)", model_dir.name, self.phrases)
+        except Exception as exc:
+            self.model_ready = False
+            self.error = f"Failed to load Vosk model: {exc}"
+            LOGGER.warning(self.error)
+
+    def process_block(self, samples: Any, now: Optional[float] = None) -> Optional[str]:
+        if not self.model_ready:
+            return None
+        import numpy as np
+
+        ts = time.monotonic() if now is None else float(now)
+        if ts < self.cooldown_until:
+            return None
+
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return None
+        pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+        if self._oww_model is not None:
+            preds = self._oww_model.predict(pcm16)
+            for label, score in preds.items():
+                if float(score) >= 0.50:
+                    self.cooldown_until = ts + self.cooldown_sec
+                    self._oww_model.reset()
+                    return str(label)
+            return None
+
+        if self._recognizer is not None:
+            raw_bytes = pcm16.tobytes()
+            finished = self._recognizer.AcceptWaveform(raw_bytes)
+            if finished:
+                payload = json.loads(self._recognizer.Result() or "{}")
+                text = str(payload.get("text") or "")
+            else:
+                payload = json.loads(self._recognizer.PartialResult() or "{}")
+                text = str(payload.get("partial") or "")
+            matched = match_wake_phrase(text, self.phrases)
+            if matched:
+                self.cooldown_until = ts + self.cooldown_sec
+                try:
+                    self._recognizer.Reset()
+                except Exception:
+                    pass
+                return matched
+        return None
+
+
+class AudioCaptureHub:
+    """Single shared 16kHz mic input stream feeding both Double-Clap and Offline Wake Word."""
+
+    def __init__(self, presence: PresenceCoordinator) -> None:
+        self.presence = presence
+        self.mic_available = False
+        self.clap_running = False
+        self.wake_running = False
+        self.wake_model_ready = False
+        self.wake_error: Optional[str] = None
+        self.stop_event = threading.Event()
+        self.reload_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self, force_no_clap: bool = False) -> None:
+        self.force_no_clap = force_no_clap
+        self.thread = threading.Thread(target=self._run_loop, name="mayra-audio-hub", daemon=True)
+        self.thread.start()
+
+    def reload(self) -> None:
+        self.reload_event.set()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.reload_event.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.5)
+
+    def _run_loop(self) -> None:
+        try:
+            import numpy as np  # noqa: F401
+            import sounddevice as sd
+        except Exception as exc:
+            LOGGER.warning("sounddevice/numpy unavailable (%s); API running without mic listeners.", exc)
+            self.wake_error = f"Audio libraries missing ({exc})"
+            return
+
+        while not self.stop_event.is_set():
+            self.reload_event.clear()
+            cfg = ensure_config()
+            clap_on = bool(cfg.get("clap_enabled", True)) and not getattr(self, "force_no_clap", False)
+            wake_on = bool(cfg.get("wake_word_enabled", False))
+
+            wake_detector: Optional[WakeWordDetector] = None
+            if wake_on:
+                wake_detector = WakeWordDetector(cfg)
+                self.wake_model_ready = wake_detector.model_ready
+                self.wake_error = wake_detector.error
+                if not wake_detector.model_ready:
+                    wake_on = False
+            else:
+                self.wake_model_ready = find_vosk_model_dir(str(cfg.get("wake_model_path") or "")) is not None
+                self.wake_error = None
+
+            if not clap_on and not wake_on:
+                self.clap_running = False
+                self.wake_running = False
+                # Stay completely idle with mic closed until config enables clap or wake word.
+                self.reload_event.wait(2.0)
+                continue
+
+            detector = DoubleClapDetector(
+                threshold=float(cfg.get("clap_threshold", 0.25)),
+                ratio=float(cfg.get("clap_ratio", 6.0)),
+                refractory_sec=float(cfg.get("clap_refractory_sec", 0.12)),
+                min_gap_sec=float(cfg.get("clap_window_min_sec", 0.15)),
+                max_gap_sec=float(cfg.get("clap_window_max_sec", 0.80)),
+                cooldown_sec=float(cfg.get("clap_cooldown_sec", 3.0)),
+            )
+
+            try:
+                with sd.InputStream(samplerate=16000, channels=1, blocksize=320, dtype="float32") as stream:
+                    self.mic_available = True
+                    self.clap_running = clap_on
+                    self.wake_running = wake_on
+                    LOGGER.info(
+                        "AudioCaptureHub active (clap=%s, wake_word=%s)",
+                        clap_on,
+                        wake_on,
+                    )
+                    while not self.stop_event.is_set() and not self.reload_event.is_set():
+                        try:
+                            frames, _overflowed = stream.read(320)
+                            # Suppress self-trigger echo while MAYRA is speaking, thinking, or just activated
+                            if self.presence.phase in ("speaking", "thinking") or (time.time() - self.presence.activation_ts) < 4.5:
+                                continue
+                            if clap_on:
+                                res = detector.process_block(frames)
+                                if res["triggered"]:
+                                    LOGGER.info(
+                                        "Double-clap detected! (peak=%.3f, floor=%.4f, ratio=%.1fx)",
+                                        res["peak"],
+                                        res["floor"],
+                                        res["ratio"],
+                                    )
+                                    self.presence.activate(source="clap")
+                            if wake_on and wake_detector is not None:
+                                # Simple human-energy gate: ignore steady low-level PC fan hiss
+                                arr = np.asarray(frames, dtype=np.float32).reshape(-1)
+                                rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+                                if rms >= 0.015:
+                                    zcr = float(np.mean(arr[:-1] * arr[1:] < 0)) if arr.size > 1 else 1.0
+                                    if zcr < 0.28:
+                                        matched_phrase = wake_detector.process_block(frames)
+                                        if matched_phrase:
+                                            LOGGER.info("Offline wake word detected: '%s'", matched_phrase)
+                                            self.presence.activate(source="wake_word", phrase=matched_phrase)
+                        except Exception as inner_exc:
+                            LOGGER.warning("Audio read loop error: %s", inner_exc)
+                            break
+            except Exception as stream_exc:
+                self.mic_available = False
+                self.clap_running = False
+                self.wake_running = False
+                LOGGER.warning("Microphone unavailable (%s); retrying in 15s.", stream_exc)
+                self.reload_event.wait(15.0)
+
+        self.clap_running = False
+        self.wake_running = False
+
+
+def normalize_pynput_hotkey(combo: str) -> str:
+    raw = (combo or "<super>+m").strip().lower()
+    raw = raw.replace("super+", "<cmd>+").replace("<super>", "<cmd>")
+    raw = raw.replace("win+", "<cmd>+").replace("<win>", "<cmd>")
+    raw = raw.replace("ctrl+", "<ctrl>+").replace("alt+", "<alt>+").replace("shift+", "<shift>+")
+    return raw or "<cmd>+m"
+
+
+class HotkeyService:
+    """Global X11 Push-to-Talk hotkey listener (default Super+M) via pynput."""
+
+    def __init__(self, presence: PresenceCoordinator) -> None:
+        self.presence = presence
+        self.running = False
+        self.error: Optional[str] = None
+        self.last_trigger_ts = 0.0
+        self.stop_event = threading.Event()
+        self.reload_event = threading.Event()
+        self.listener: Any = None
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._run_loop, name="mayra-hotkey", daemon=True)
+        self.thread.start()
+
+    def reload(self) -> None:
+        if self.listener is not None:
+            try:
+                self.listener.stop()
+            except Exception:
+                pass
+        self.reload_event.set()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.reload()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.5)
+
+    def _on_hotkey(self) -> None:
+        now = time.monotonic()
+        if now - self.last_trigger_ts < 0.6:
+            return
+        self.last_trigger_ts = now
+        cfg = ensure_config()
+        combo = str(cfg.get("hotkey_combo") or "<super>+m")
+        LOGGER.info("Push-to-Talk hotkey pressed (%s)", combo)
+        self.presence.activate(source="hotkey", phrase=combo)
+
+    def _run_loop(self) -> None:
+        while not self.stop_event.is_set():
+            self.reload_event.clear()
+            cfg = ensure_config()
+            if not bool(cfg.get("hotkey_enabled", True)):
+                self.running = False
+                self.error = None
+                self.reload_event.wait(2.0)
+                continue
+
+            env = gui_env(cfg)
+            os.environ["DISPLAY"] = env.get("DISPLAY", ":0")
+            if env.get("XAUTHORITY"):
+                os.environ["XAUTHORITY"] = env["XAUTHORITY"]
+
+            try:
+                from pynput import keyboard  # type: ignore
+            except Exception as exc:
+                self.running = False
+                self.error = f"pynput unavailable ({exc})"
+                LOGGER.warning("Global hotkey disabled: %s", self.error)
+                self.reload_event.wait(30.0)
+                continue
+
+            combo = normalize_pynput_hotkey(str(cfg.get("hotkey_combo") or "<super>+m"))
+            try:
+                with keyboard.GlobalHotKeys({combo: self._on_hotkey}) as h:
+                    self.listener = h
+                    self.running = True
+                    self.error = None
+                    LOGGER.info("Global Push-to-Talk hotkey registered: %s", combo)
+                    while not self.stop_event.is_set() and not self.reload_event.is_set() and h.running:
+                        self.reload_event.wait(1.0)
+                self.listener = None
+                self.running = False
+            except Exception as exc:
+                self.listener = None
+                self.running = False
+                self.error = f"X11 hotkey unavailable ({exc})"
+                LOGGER.warning("Hotkey listener error (%s); retrying in 15s.", exc)
+                self.reload_event.wait(15.0)
+
+
+def render_mini_orb_html(orb_session_token: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MAYRA Orb</title>
+<style>
+  :root {{
+    color-scheme: dark;
+    --bg: #070b14;
+    --card: rgba(15, 23, 42, 0.88);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --glow: rgba(56, 189, 248, 0.45);
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background: radial-gradient(circle at top, #0f172a 0%, var(--bg) 70%);
+    color: var(--text);
+    font-family: Inter, system-ui, -apple-system, sans-serif;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 10px;
+    overflow: hidden;
+    user-select: none;
+  }}
+  .panel {{
+    width: 100%;
+    height: 100%;
+    border-radius: 18px;
+    background: var(--card);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 10px;
+    text-align: center;
+  }}
+  .head {{
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .badge {{
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--accent);
+    font-size: 10px;
+  }}
+  .orb-btn {{
+    width: 96px;
+    height: 96px;
+    border-radius: 999px;
+    border: 2px solid var(--accent);
+    background: radial-gradient(circle at 32% 30%, #ffffff55, var(--accent) 42%, #0f172a 92%);
+    box-shadow: 0 0 26px var(--glow), inset 0 0 14px rgba(255,255,255,0.22);
+    cursor: pointer;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
+  }}
+  .orb-btn:hover {{ transform: scale(1.05); }}
+  .orb-btn::after {{
+    content: "";
+    position: absolute;
+    inset: -8px;
+    border-radius: 999px;
+    border: 1.5px solid var(--accent);
+    opacity: 0;
+  }}
+  body[data-phase="listening"] {{
+    --accent: #22c55e;
+    --glow: rgba(34, 197, 94, 0.55);
+  }}
+  body[data-phase="listening"] .orb-btn {{
+    animation: pulseOrb 1.3s ease-in-out infinite;
+  }}
+  body[data-phase="listening"] .orb-btn::after {{
+    animation: ripple 1.3s ease-out infinite;
+  }}
+  body[data-phase="thinking"] {{
+    --accent: #f59e0b;
+    --glow: rgba(245, 158, 11, 0.55);
+  }}
+  body[data-phase="thinking"] .orb-btn {{
+    animation: spinHue 1.4s linear infinite;
+  }}
+  body[data-phase="speaking"] {{
+    --accent: #38bdf8;
+    --glow: rgba(56, 189, 248, 0.65);
+  }}
+  body[data-phase="speaking"] .orb-btn {{
+    animation: speakOrb 0.55s ease-in-out infinite alternate;
+  }}
+  body[data-phase="idle"] {{
+    --accent: #64748b;
+    --glow: rgba(100, 116, 139, 0.25);
+  }}
+  .phase-txt {{
+    font-size: 11px;
+    font-weight: 800;
+    color: #fff;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.8);
+    letter-spacing: 0.06em;
+  }}
+  .greeting {{
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--text);
+    max-height: 30px;
+    overflow: hidden;
+  }}
+  .meta {{
+    font-size: 10px;
+    color: var(--muted);
+  }}
+  @keyframes pulseOrb {{
+    0%, 100% {{ transform: scale(1); }}
+    50% {{ transform: scale(1.07); }}
+  }}
+  @keyframes speakOrb {{
+    0% {{ transform: scale(0.98); }}
+    100% {{ transform: scale(1.1); }}
+  }}
+  @keyframes ripple {{
+    0% {{ transform: scale(0.95); opacity: 0.7; }}
+    100% {{ transform: scale(1.26); opacity: 0; }}
+  }}
+  @keyframes spinHue {{
+    0% {{ transform: rotate(0deg) scale(1.03); }}
+    100% {{ transform: rotate(360deg) scale(1.03); }}
+  }}
+</style>
+</head>
+<body data-phase="idle">
+  <div class="panel">
+    <div class="head">
+      <span>MAYRA ORB</span>
+      <span id="timer" class="badge">Standby</span>
+    </div>
+    <button id="orbBtn" class="orb-btn" type="button" title="Click to wake or sleep MAYRA">
+      <span id="phaseTxt" class="phase-txt">IDLE</span>
+    </button>
+    <div id="greeting" class="greeting">Say "Hey Mayra" or press Super+M</div>
+    <div id="meta" class="meta">Always-on-top mini presence</div>
+  </div>
+<script>
+  const ORB_TOKEN = {json.dumps(orb_session_token)};
+  let currentPhase = "idle";
+
+  async function refresh() {{
+    try {{
+      const res = await fetch("/voice/status", {{ cache: "no-store" }});
+      if (!res.ok) return;
+      const d = await res.json();
+      currentPhase = d.phase || "idle";
+      document.body.setAttribute("data-phase", currentPhase);
+      document.getElementById("phaseTxt").textContent = currentPhase.toUpperCase();
+      document.getElementById("greeting").textContent = d.greeting || d.status_text || 'Say "Hey Mayra" or Super+M';
+      const timerEl = document.getElementById("timer");
+      if (currentPhase === "listening" && typeof d.silence_remaining_sec === "number") {{
+        timerEl.textContent = d.silence_remaining_sec + "s";
+      }} else {{
+        timerEl.textContent = d.activation_source ? d.activation_source.replace("_", " ") : "ready";
+      }}
+      const flags = [];
+      if (d.wake_running) flags.push("Wake");
+      if (d.clap_running) flags.push("Clap");
+      if (d.hotkey_running) flags.push("Hotkey");
+      document.getElementById("meta").textContent = flags.length ? flags.join(" • ") : (d.status_text || "API connected");
+    }} catch (_e) {{}}
+  }}
+
+  document.getElementById("orbBtn").addEventListener("click", async () => {{
+    const cmd = currentPhase === "idle" ? "activate" : "sleep";
+    await fetch("/orb/action", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json", "X-Orb-Session": ORB_TOKEN }},
+      body: JSON.stringify({{ action: cmd }})
+    }}).catch(() => {{}});
+    setTimeout(refresh, 150);
+  }});
+
+  refresh();
+  setInterval(refresh, 450);
+</script>
+</body>
+</html>
+"""
+
+
+ACTION_HANDLERS = {
+    "/open_app": action_open_app,
+    "/search_apps": action_search_apps,
+    "/check_app": action_check_app,
+    "/open_path": action_open_path,
+    "/list_dir": action_list_dir,
+    "/read_file": action_read_file,
+    "/find_files": action_find_files,
+    "/move_path": action_move_path,
+    "/delete_path": action_delete_path,
+    "/write_file": action_write_file,
+    "/organize_dir": action_organize_dir,
+    "/web_search": action_web_search,
+    "/open_url": action_open_url,
+    "/browser_task": action_browser_task,
+    "/automation/routines": action_automation_routines,
+    "/screen_read": action_screen_read,
+    "/screen_context": action_screen_context,
+    "/screen_region": action_screen_region,
+    "/mouse_click": action_mouse_click,
+    "/type_text": action_type_text,
+    "/press_key": action_press_key,
+    "/list_windows": action_list_windows,
+    "/focus_window": action_focus_window,
+    "/window/control": action_window_control,
+    "/volume": action_volume,
+    "/media": action_media,
+    "/notify": action_notify,
+    "/run_shell": action_run_shell,
+    "/system_power": action_system_power,
+    "/lock_screen": action_lock_screen,
+}
+
+
+def make_handler(
+    expected_token: str,
+    audio_hub: AudioCaptureHub,
+    hotkey_service: HotkeyService,
+    presence: PresenceCoordinator,
+    clipboard_service: Optional[ClipboardService] = None,
+):
+    class MayraRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            LOGGER.info("HTTP %s - %s", self.address_string(), format % args)
+
+        def _send_cors_headers(self) -> None:
+            origin = self.headers.get("Origin")
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            else:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Mayra-Token, Authorization")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Cache-Control", "no-store")
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, status: int, html: str) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_token(self) -> Optional[bool]:
+            provided = self.headers.get("X-Mayra-Token")
+            if provided is None:
+                return None
+            return hmac.compare_digest(provided.strip(), expected_token)
+
+        def _read_json_body(self) -> Dict[str, Any]:
+            length_hdr = self.headers.get("Content-Length")
+            if not length_hdr:
+                return {}
+            try:
+                length = int(length_hdr)
+            except ValueError:
+                return {}
+            if length <= 0:
+                return {}
+            if length > 2 * 1024 * 1024:
+                raise ValueError("Request payload too large")
+            raw = self.rfile.read(length)
+            if not raw.strip():
+                return {}
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
+
+        def _build_health_payload(self, tok_state: Optional[bool]) -> Dict[str, Any]:
+            cfg = ensure_config()
+            snap = presence.snapshot(cfg)
+            return {
+                "ok": True,
+                "service": "mayra-desktop",
+                "platform": "windows" if IS_WINDOWS else "linux",
+                "version": "1.4.0",
+                "host": HOST,
+                "port": int(cfg.get("port", DEFAULT_PORT)),
+                "mic_available": audio_hub.mic_available,
+                "clap_enabled": bool(cfg.get("clap_enabled", True)),
+                "clap_running": audio_hub.clap_running,
+                "wake_word_enabled": bool(cfg.get("wake_word_enabled", False)),
+                "wake_running": audio_hub.wake_running,
+                "wake_engine": str(cfg.get("wake_engine", "vosk")),
+                "wake_model_ready": audio_hub.wake_model_ready,
+                "wake_error": audio_hub.wake_error,
+                "hotkey_enabled": bool(cfg.get("hotkey_enabled", True)),
+                "hotkey_running": hotkey_service.running,
+                "hotkey_combo": str(cfg.get("hotkey_combo", "<super>+m")),
+                "hotkey_error": hotkey_service.error,
+                "mini_orb_enabled": False,
+                "auto_sleep_sec": int(cfg.get("auto_sleep_sec", 0)),
+                "screen_context_enabled": bool(cfg.get("screen_context_enabled", False)),
+                "clipboard_enabled": bool(cfg.get("clipboard_enabled", False)),
+                "clipboard_history_count": len(clipboard_service.get_history()) if clipboard_service else 0,
+                "agent_mode_enabled": bool(cfg.get("agent_mode_enabled", False)),
+                "agent_max_steps": int(cfg.get("agent_max_steps", 12)),
+                "agent_task_timeout_sec": int(cfg.get("agent_task_timeout_sec", 180)),
+                "audit_count": len(load_audit_log()),
+                "voice_phase": snap["phase"],
+                "voice_status_text": snap["status_text"],
+                "last_greeting": snap["greeting"],
+                "activation_seq": snap["activation_seq"],
+                "activation_source": snap["activation_source"],
+                "activation_ts": snap["activation_ts"],
+                "silence_remaining_sec": snap["silence_remaining_sec"],
+                "allow_shell": bool(cfg.get("allow_shell", False)),
+                "allow_outside_home": bool(cfg.get("allow_outside_home", False)),
+                "display": gui_env(cfg).get("DISPLAY", ":0"),
+                "autostart_enabled": bool(cfg.get("autostart_enabled", True)),
+                "autostart_start_server": bool(cfg.get("autostart_start_server", True)),
+                "autostart_open_app": bool(cfg.get("autostart_open_app", False)),
+                "server_installed": bool(load_install_meta().get("launcher_path")),
+                "token_valid": tok_state,
+            }
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+            if path == "/health":
+                tok_state = self._check_token()
+                if tok_state is True:
+                    presence.record_web_heartbeat()
+                self._send_json(HTTPStatus.OK, self._build_health_payload(tok_state))
+                return
+
+            if path == "/orb":
+                self._send_json(HTTPStatus.GONE, {"ok": False, "disabled": True, "message": "Floating Mini-Orb window has been removed."})
+                return
+
+            if path == "/autostart":
+                if self._check_token() is not True:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"})
+                    return
+                cfg = ensure_config()
+                self._send_json(HTTPStatus.OK, {"ok": True, **sync_autostart_files(cfg)})
+                return
+
+            if path == "/voice/status":
+                cfg = ensure_config()
+                snap = presence.snapshot(cfg)
+                snap.update({
+                    "wake_running": audio_hub.wake_running,
+                    "clap_running": audio_hub.clap_running,
+                    "hotkey_running": hotkey_service.running,
+                })
+                self._send_json(HTTPStatus.OK, snap)
+                return
+
+            if path == "/clipboard/history":
+                if self._check_token() is not True:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"})
+                    return
+                cfg = ensure_config()
+                if not bool(cfg.get("clipboard_enabled", False)):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "ok": False,
+                        "clipboard_disabled": True,
+                        "error": "Clipboard tools are OFF by default. Enable Clipboard Tools in MAYRA Settings first.",
+                    })
+                    return
+                items = clipboard_service.get_history() if clipboard_service else []
+                self._send_json(HTTPStatus.OK, {"ok": True, "count": len(items), "items": items})
+                return
+
+            if path == "/agent/audit":
+                if self._check_token() is not True:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"})
+                    return
+                entries = load_audit_log()
+                self._send_json(HTTPStatus.OK, {"ok": True, "count": len(entries), "entries": entries})
+                return
+
+            if path == "/list_windows":
+                if self._check_token() is not True:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"})
+                    return
+                try:
+                    res = action_list_windows({})
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
+
+        def do_POST(self) -> None:
+            path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+            if path == "/health":
+                self.do_GET()
+                return
+
+            if path == "/orb/action":
+                orb_tok = (self.headers.get("X-Orb-Session") or "").strip()
+                if not hmac.compare_digest(orb_tok, presence.orb_session_token):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid orb session"})
+                    return
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                act = str(body.get("action") or "").strip().lower()
+                if act == "activate":
+                    self._send_json(HTTPStatus.OK, presence.activate(source="orb"))
+                else:
+                    self._send_json(HTTPStatus.OK, presence.sleep("Sleeping (orb click)"))
+                return
+
+            if self._check_token() is not True:
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"},
+                )
+                return
+
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON body: {exc}"})
+                return
+
+            if path == "/config":
+                updated_cfg, keys = update_runtime_config(body)
+                if any(k.startswith("clap") or k.startswith("wake") for k in keys):
+                    audio_hub.reload()
+                if any(k.startswith("hotkey") for k in keys):
+                    hotkey_service.reload()
+                if clipboard_service and "clipboard_enabled" in keys:
+                    clipboard_service.reload()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "updated_keys": keys,
+                        "health": self._build_health_payload(True),
+                        "config": {k: updated_cfg[k] for k in SAFE_RUNTIME_CONFIG_KEYS if k in updated_cfg},
+                    },
+                )
+                return
+
+            if path == "/autostart":
+                patch = {k: bool(body[k]) for k in ("autostart_enabled", "autostart_start_server", "autostart_open_app") if k in body}
+                updated_cfg, _ = update_runtime_config(patch)
+                status = sync_autostart_files(updated_cfg)
+                self._send_json(HTTPStatus.OK, {"ok": True, **status, "health": self._build_health_payload(True)})
+                return
+
+            if path == "/voice/state":
+                snap = presence.set_state(
+                    phase=body.get("phase"),
+                    status_text=body.get("status_text"),
+                    greeting=body.get("greeting"),
+                    heartbeat=bool(body.get("heartbeat", True)),
+                )
+                self._send_json(HTTPStatus.OK, snap)
+                return
+
+            if path == "/voice/activate":
+                source = str(body.get("source") or "api").strip()[:40]
+                snap = presence.activate(source=source, open_orb=body.get("open_orb"))
+                self._send_json(HTTPStatus.OK, snap)
+                return
+
+            if path == "/voice/sleep":
+                reason = str(body.get("reason") or "Stopped by user")
+                snap = presence.sleep(reason=reason)
+                self._send_json(HTTPStatus.OK, snap)
+                return
+
+            if path == "/orb/open":
+                res = open_mini_orb_window()
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if path == "/orb/close":
+                res = close_mini_orb_window()
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if path == "/clipboard/read":
+                cfg = ensure_config()
+                if not bool(cfg.get("clipboard_enabled", False)):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "ok": False,
+                        "clipboard_disabled": True,
+                        "error": "Clipboard tools are OFF by default. Enable Clipboard Tools in MAYRA Settings first.",
+                    })
+                    return
+                text, err = read_x11_clipboard(cfg)
+                if err is not None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err})
+                    return
+                secret_reason = looks_like_secret(text or "", expected_token)
+                if secret_reason:
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "ok": False,
+                        "secret_blocked": True,
+                        "secret_reason": secret_reason,
+                        "error": f"Clipboard read blocked for privacy: detected {secret_reason}.",
+                    })
+                    return
+                if clipboard_service and (text or "").strip():
+                    clipboard_service.record_text(text or "")
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "text": text or "",
+                    "chars": len(text or ""),
+                })
+                return
+
+            if path == "/clipboard/write":
+                cfg = ensure_config()
+                if not bool(cfg.get("clipboard_enabled", False)):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "ok": False,
+                        "clipboard_disabled": True,
+                        "error": "Clipboard tools are OFF by default. Enable Clipboard Tools in MAYRA Settings first.",
+                    })
+                    return
+                text = str(body.get("text") or "")
+                if not text:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing required field: text"})
+                    return
+                err = write_x11_clipboard(text, cfg)
+                if err:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err})
+                    return
+                if clipboard_service and not looks_like_secret(text, expected_token):
+                    clipboard_service.record_text(text)
+                self._send_json(HTTPStatus.OK, {"ok": True, "chars": len(text)})
+                return
+
+            if path == "/clipboard/history":
+                action = str(body.get("action") or "list").strip().lower()
+                if action == "clear":
+                    removed = clipboard_service.clear_history() if clipboard_service else 0
+                    self._send_json(HTTPStatus.OK, {"ok": True, "cleared": removed, "items": [], "count": 0})
+                    return
+                cfg = ensure_config()
+                if not bool(cfg.get("clipboard_enabled", False)):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "ok": False,
+                        "clipboard_disabled": True,
+                        "error": "Clipboard tools are OFF by default. Enable Clipboard Tools in MAYRA Settings first.",
+                    })
+                    return
+                items = clipboard_service.get_history() if clipboard_service else []
+                self._send_json(HTTPStatus.OK, {"ok": True, "count": len(items), "items": items})
+                return
+
+            if path == "/agent/audit":
+                action = str(body.get("action") or "list").strip().lower()
+                if action == "clear":
+                    removed = clear_audit_log()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "cleared": removed, "count": 0, "entries": []})
+                    return
+                if action == "record":
+                    entry = append_audit_entry(
+                        endpoint=str(body.get("endpoint") or "/agent/step"),
+                        tier=int(body.get("tier", 0) or 0),
+                        status=str(body.get("status") or "ok"),
+                        summary=str(body.get("summary") or "Agent step executed"),
+                        helper_token=expected_token,
+                        task_id=str(body.get("task_id") or ""),
+                        step_index=body.get("step_index"),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "entry": entry})
+                    return
+                entries = load_audit_log()
+                self._send_json(HTTPStatus.OK, {"ok": True, "count": len(entries), "entries": entries})
+                return
+
+            if path == "/agent/undo":
+                cfg = ensure_config()
+                blocked = _require_agent_mode(cfg, "agent undo")
+                if blocked:
+                    forced = blocked.pop("_http_status", HTTPStatus.FORBIDDEN)
+                    self._send_json(int(forced), blocked)
+                    return
+                audit_id = str(body.get("audit_id") or "").strip()
+                if not audit_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing required field: audit_id"})
+                    return
+                res = execute_audit_undo(audit_id, helper_token=expected_token)
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            handler = ACTION_HANDLERS.get(path)
+            if handler is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
+                return
+
+            agent_task_id = str(body.pop("_agent_task_id", "") or "")
+            agent_step = body.pop("_agent_step", None)
+
+            try:
+                result = handler(body)
+                forced_status = result.pop("_http_status", None)
+                undo_spec = result.pop("_undo_spec", None)
+                tier = ENDPOINT_TIERS.get(path, 1)
+                if path == "/organize_dir" and body.get("dry_run"):
+                    tier = 0
+                should_audit = bool(agent_task_id) or tier == 2 or path in (
+                    "/open_app",
+                    "/open_path",
+                    "/open_url",
+                    "/web_search",
+                    "/volume",
+                    "/media",
+                    "/notify",
+                    "/window/control",
+                    "/system_power",
+                )
+                if should_audit:
+                    ok_flag = bool(result.get("ok"))
+                    audit_summary = (
+                        f"{path} -> {result.get('dst') or result.get('trash_path') or result.get('path') or result.get('error') or 'done'}"
+                    )
+                    audit_entry = append_audit_entry(
+                        endpoint=path,
+                        tier=tier,
+                        status="ok" if ok_flag else "error",
+                        summary=audit_summary,
+                        helper_token=expected_token,
+                        task_id=agent_task_id,
+                        step_index=agent_step,
+                        undo_spec=undo_spec if ok_flag else None,
+                    )
+                    if ok_flag:
+                        result["audit_id"] = audit_entry["id"]
+
+                status = int(forced_status) if forced_status else (
+                    HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                )
+                self._send_json(status, result)
+            except Exception as exc:
+                LOGGER.exception("Action %s failed", path)
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+
+    return MayraRequestHandler
+
+
+def run_test_clap_mode() -> int:
+    try:
+        import sounddevice as sd
+    except Exception as exc:
+        print(f"Error: sounddevice not installed or microphone library missing ({exc}).")
+        print("Install via install.sh or: pip install sounddevice numpy")
+        return 1
+
+    cfg = ensure_config()
+    detector = DoubleClapDetector(
+        threshold=float(cfg.get("clap_threshold", 0.25)),
+        ratio=float(cfg.get("clap_ratio", 6.0)),
+        refractory_sec=float(cfg.get("clap_refractory_sec", 0.12)),
+        min_gap_sec=float(cfg.get("clap_window_min_sec", 0.15)),
+        max_gap_sec=float(cfg.get("clap_window_max_sec", 0.80)),
+        cooldown_sec=float(cfg.get("clap_cooldown_sec", 3.0)),
+    )
+
+    print("MAYRA Double-Clap Tuning Mode (16 kHz, 20 ms blocks)")
+    print(f"Config: {CONFIG_FILE}")
+    print(
+        f"Current settings -> clap_threshold={detector.threshold}, clap_ratio={detector.ratio}x, "
+        f"window={detector.min_gap_sec}-{detector.max_gap_sec}s"
+    )
+    print("Clap twice to test trigger. Press Ctrl+C to exit.\n")
+
+    last_print = 0.0
+    max_peak_window = 0.0
+    try:
+        with sd.InputStream(samplerate=16000, channels=1, blocksize=320, dtype="float32") as stream:
+            while True:
+                frames, _ = stream.read(320)
+                res = detector.process_block(frames)
+                max_peak_window = max(max_peak_window, res["peak"])
+                now = time.monotonic()
+
+                if res["triggered"]:
+                    print(
+                        f"\n>>> [DOUBLE-CLAP TRIGGERED] peak={res['peak']:.4f} "
+                        f"floor={res['floor']:.4f} ratio={res['ratio']:.1f}x <<<"
+                    )
+                    max_peak_window = 0.0
+                elif res["clap"]:
+                    print(
+                        f"\n[CLAP] peak={res['peak']:.4f} floor={res['floor']:.4f} "
+                        f"ratio={res['ratio']:.1f}x (waiting for 2nd clap within {detector.max_gap_sec}s)"
+                    )
+                    max_peak_window = 0.0
+                elif now - last_print >= 0.20:
+                    ratio_win = max_peak_window / max(res["floor"], 0.002)
+                    print(
+                        f"\rpeak={max_peak_window:.4f} | floor={res['floor']:.4f} | "
+                        f"ratio={ratio_win:5.1f}x | need peak>{detector.threshold:.2f} & ratio>{detector.ratio:.1f}x   ",
+                        end="",
+                        flush=True,
+                    )
+                    last_print = now
+                    max_peak_window = 0.0
+    except KeyboardInterrupt:
+        print("\nStopped clap test.")
+        return 0
+    except Exception as exc:
+        print(f"\nMicrophone error: {exc}")
+        return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="MAYRA Desktop Helper for Kali Linux")
+    parser.add_argument("--test-clap", action="store_true", help="Run live clap tuning monitor")
+    parser.add_argument("--port", type=int, default=None, help="Override HTTP port (always binds to 127.0.0.1)")
+    parser.add_argument("--no-clap", action="store_true", help="Disable background double-clap listener")
+    args = parser.parse_args()
+
+    if args.test_clap:
+        return run_test_clap_mode()
+
+    cfg = ensure_config()
+    try:
+        sync_autostart_files(cfg)
+    except Exception as exc:
+        LOGGER.warning("Could not sync autostart entries at startup: %s", exc)
+    token = ensure_token()
+    port = int(args.port or cfg.get("port") or DEFAULT_PORT)
+
+    presence = PresenceCoordinator()
+    presence.start()
+
+    audio_hub = AudioCaptureHub(presence)
+    audio_hub.start(force_no_clap=args.no_clap)
+
+    hotkey_service = HotkeyService(presence)
+    hotkey_service.start()
+
+    clipboard_service = ClipboardService(token)
+    clipboard_service.start()
+
+    server = ThreadingHTTPServer((HOST, port), make_handler(token, audio_hub, hotkey_service, presence, clipboard_service))
+    LOGGER.info("mayra-desktop listening strictly on http://%s:%d (token at %s)", HOST, port, TOKEN_FILE)
+
+    visual_server = None
+    try:
+        from modules.hud_server_adapter import (
+            DEFAULT_VISUAL_PORT,
+            create_standalone_server,
+        )
+        visual_server = create_standalone_server(DEFAULT_VISUAL_PORT)
+        threading.Thread(target=visual_server.serve_forever, daemon=True).start()
+        LOGGER.info("MAYRA optional visual runtime listening on http://127.0.0.1:%d", DEFAULT_VISUAL_PORT)
+    except Exception as exc:
+        LOGGER.warning("Optional visual runtime skipped (core helper unaffected): %s", exc)
+
+    def _stop_visual() -> None:
+        if visual_server is not None:
+            try:
+                visual_server.runtime.shutdown()
+                visual_server.shutdown()
+                visual_server.server_close()
+            except Exception:
+                pass
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        LOGGER.info("Shutting down mayra-desktop...")
+        _stop_visual()
+        audio_hub.stop()
+        hotkey_service.stop()
+        clipboard_service.stop()
+        presence.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        server.serve_forever()
+    finally:
+        _stop_visual()
+        audio_hub.stop()
+        hotkey_service.stop()
+        clipboard_service.stop()
+        presence.stop()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

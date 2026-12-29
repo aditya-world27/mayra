@@ -1,0 +1,56 @@
+{
+  "id": "/",
+  "name": "MAYRA AI",
+  "short_name": "MAYRA AI",
+  "description": "Personal AI workspace and Kali Linux desktop companion with voice, screen vision, plugins, and automated workflows.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "window-controls-overlay"],
+  "categories": ["productivity", "utilities"],
+  "background_color": "#09090c",
+  "theme_color": "#09090c",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "MAYRA Chat",
+      "short_name": "Chat",
+      "description": "Open MAYRA AI chat workspace",
+      "url": "/?page=chat",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Voice Mode",
+      "short_name": "Voice",
+      "description": "Launch hands-free voice HUD",
+      "url": "/?page=voice",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "My Day",
+      "short_name": "My Day",
+      "description": "Open tasks and daily routines",
+      "url": "/?page=myday",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

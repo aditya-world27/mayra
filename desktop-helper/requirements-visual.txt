@@ -1,0 +1,22 @@
+# Optional local Kali Linux dependencies for MAYRA Visual Desktop Intelligence.
+# Keep these strictly on your local desktop (NOT bundled in the cloud web build).
+# All modules lazy-load these packages and gracefully disable only the affected feature if missing.
+
+# Lightweight (Recommended ~15-20 MB)
+psutil>=5.9.0
+mss>=9.0.1
+pyperclip>=1.8.2
+Pillow>=10.0.0
+
+# Transparent Click-Through AI Cursor, Highlights & HUD (PyQt6 recommended for X11/XFCE)
+PyQt6>=6.6.0
+
+# Screen Vision & Local Offline OCR (also requires OS package: sudo apt install tesseract-ocr xdotool playerctl)
+opencv-python-headless>=4.8.0
+pytesseract>=0.3.10
+
+# Strictly Optional Extras (install only if needed)
+# pyautogui>=0.9.54
+# pynvml>=11.5.0
+# openwakeword>=0.6.0
+# playwright>=1.40.0
