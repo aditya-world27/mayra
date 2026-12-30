@@ -41,31 +41,31 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
       return;
     }
     setScareVisible(true);
-    const id = window.setTimeout(() => setScareVisible(false), 1250);
+    const id = window.setTimeout(() => setScareVisible(false), 520);
     return () => window.clearTimeout(id);
   }, [active, jumpscareOff, scareTrigger]);
 
   const bloodDrips = useMemo(
     () =>
-      Array.from({ length: 12 }, (_, i) => ({
+      Array.from({ length: 8 }, (_, i) => ({
         id: i,
-        left: `${((i * 8.4 + 2.5) % 97).toFixed(1)}%`,
-        height: `${36 + (i % 5) * 26}px`,
-        width: `${2.5 + (i % 3) * 1.8}px`,
+        left: `${((i * 12.2 + 3.0) % 96).toFixed(1)}%`,
+        height: `${28 + (i % 4) * 20}px`,
+        width: `${2.2 + (i % 2) * 1.4}px`,
         delay: `${-((i * 1.2) % 6).toFixed(1)}s`,
-        duration: `${(4.5 + (i % 4) * 1.2).toFixed(1)}s`,
+        duration: `${(5.5 + (i % 3) * 1.4).toFixed(1)}s`,
       })),
     []
   );
 
   const ashEmbers = useMemo(
     () =>
-      Array.from({ length: 16 }, (_, i) => ({
+      Array.from({ length: 10 }, (_, i) => ({
         id: i,
-        left: `${((i * 19 + 4) % 96).toFixed(1)}%`,
-        size: `${2 + (i % 3) * 1.8}px`,
-        delay: `${-((i * 0.8) % 8).toFixed(1)}s`,
-        duration: `${(7.0 + (i % 5) * 1.4).toFixed(1)}s`,
+        left: `${((i * 21 + 5) % 95).toFixed(1)}%`,
+        size: `${2 + (i % 2) * 1.5}px`,
+        delay: `${-((i * 0.9) % 7).toFixed(1)}s`,
+        duration: `${(8.0 + (i % 4) * 1.6).toFixed(1)}s`,
       })),
     []
   );
@@ -76,44 +76,33 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
 
   return (
     <>
+      {/* Background atmospheric layer placed BEHIND UI controls (z-0 / low opacity so buttons stay 100% readable) */}
       <div
-        className="fixed inset-0 pointer-events-none z-40 overflow-hidden haunted-atmosphere"
-        style={{ contain: "strict", willChange: "opacity" }}
+        className="fixed inset-0 pointer-events-none z-[1] overflow-hidden haunted-atmosphere"
+        style={{ contain: "strict" }}
         aria-hidden="true"
       >
-        {/* Darker pitch-black dread layer */}
+        {/* Dark atmospheric vignette — keeps center & buttons clear and legible */}
         <div
           className="fixed inset-0"
           style={{
             background:
-              "radial-gradient(circle at 50% 42%, rgba(8,2,4,0.28) 0%, rgba(4,0,2,0.72) 68%, rgba(0,0,0,0.92) 100%)",
+              "radial-gradient(circle at 50% 45%, rgba(8,2,4,0.06) 0%, rgba(8,0,4,0.34) 72%, rgba(0,0,0,0.68) 100%)",
           }}
         />
 
-        {/* Looming bone-chilling pale-eyed corridor phantom (GPU-only breathe & slow drift) */}
+        {/* Subtle eerie corridor phantom silhouette (never obscures buttons) */}
         <img
           src="/images/hunter_nightmare_abyss.jpg"
           alt=""
           className="hunter-backdrop-veil hunter-phantom-breathe"
-          style={{ opacity: 0.44, willChange: "transform, opacity" }}
+          style={{ opacity: 0.22 }}
         />
 
-        {/* Heartbeat-pulsing crimson abyss dread glow */}
-        <div className="haunted-spectral-glow hunter-heartbeat-pulse" />
+        {/* Creeping dark fog bands along the bottom edges */}
+        <div className="hunter-creeping-fog hunter-fog-a" style={{ opacity: 0.45 }} />
 
-        {/* Failing cursed hallway light subtle flicker blackout (hidden when reduceFlashing is ON) */}
-        {!reduceFlashing && (
-          <div
-            className="fixed inset-0 bg-black hunter-light-flicker"
-            style={{ opacity: 0, willChange: "opacity" }}
-          />
-        )}
-
-        {/* Creeping dark fog bands along the bottom */}
-        <div className="hunter-creeping-fog hunter-fog-a" />
-        <div className="hunter-creeping-fog hunter-fog-b" />
-
-        {/* Dripping blood-crimson top rim */}
+        {/* Thin crimson top rim + subtle drips */}
         <div className="hunter-blood-rim" />
         {bloodDrips.map((d) => (
           <span
@@ -129,7 +118,7 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           />
         ))}
 
-        {/* Rising burning-ash / soul ember particles */}
+        {/* Light rising embers (reduced count for zero lag) */}
         {ashEmbers.map((e) => (
           <span
             key={e.id}
@@ -144,10 +133,7 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           />
         ))}
 
-        {/* Tight claustrophobic dread vignette */}
-        <div className="haunted-static-vignette hunter-tight-vignette" />
-
-        {/* Three piercing pairs of shadow-hunter eyes peering & snapping open */}
+        {/* Edge-only shadow hunter eyes */}
         <div className="hunter-shadow-eyes hunter-eyes-left">
           <span className="hunter-eye hunter-eye-pale" />
           <span className="hunter-eye hunter-eye-red" />
@@ -156,53 +142,39 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           <span className="hunter-eye hunter-eye-red" />
           <span className="hunter-eye hunter-eye-red" />
         </div>
-        <div className="hunter-shadow-eyes hunter-eyes-center">
-          <span className="hunter-eye hunter-eye-pale hunter-eye-wide" />
-          <span className="hunter-eye hunter-eye-red hunter-eye-wide" />
-        </div>
 
-        {/* Scanlines + optional lightning/glitch (disabled when reduceFlashing is ON) */}
-        <div className="haunted-scanlines" />
+        {/* Gentle subtle glitch line only when reduceFlashing is OFF (never hides buttons) */}
         {!reduceFlashing && (
-          <>
-            <div className="hunter-lightning-strike" />
-            <div className="hunter-glitch-bar" />
-            <div className="hunter-glitch-bar hunter-glitch-bar-2" />
-          </>
-        )}
-
-        {/* Sudden activation terror flash */}
-        {!reduceFlashing && flashTrigger > 0 && (
-          <div key={flashTrigger} className="haunted-activation-flash hunter-scare-flash" />
-        )}
-
-        {/* Sudden zoom-out original scary image burst (jumpscare) */}
-        {scareVisible && !jumpscareOff && (
-          <div
-            key={`scare-${scareTrigger}`}
-            className="fixed inset-0 flex items-center justify-center bg-black/70"
-            style={{
-              animation: reduceFlashing
-                ? "none"
-                : "hunterScareZoom 1.2s cubic-bezier(0.16, 1, 0.3, 1) forwards",
-            }}
-          >
-            <img
-              src={scareSrc}
-              alt=""
-              className="w-[min(88vw,780px)] h-[min(88vh,780px)] object-cover rounded-full opacity-90 shadow-[0_0_120px_rgba(180,20,30,0.85)]"
-            />
-          </div>
+          <div className="hunter-glitch-bar" style={{ opacity: 0.25 }} />
         )}
       </div>
 
-      {/* Subtle inline keyframes for smooth GPU jumpscare zoom */}
+      {/* Sudden crisp jumpscare pop (fast strike, zero slow-motion, pointer-events-none) */}
+      {scareVisible && !jumpscareOff && (
+        <div
+          key={`scare-${scareTrigger}`}
+          className="fixed inset-0 pointer-events-none z-[75] flex items-center justify-center bg-black/45"
+          style={{
+            animation: reduceFlashing
+              ? "none"
+              : "hunterScareSnap 0.48s cubic-bezier(0.22, 1, 0.36, 1) forwards",
+          }}
+        >
+          <img
+            src={scareSrc}
+            alt=""
+            className="w-[min(78vw,620px)] h-[min(78vh,620px)] object-cover rounded-2xl border border-rose-500/60 shadow-[0_0_90px_rgba(220,20,40,0.9)]"
+          />
+        </div>
+      )}
+
+      {/* Fast sharp jumpscare keyframes */}
       <style>{`
-        @keyframes hunterScareZoom {
-          0% { opacity: 0; transform: scale(0.72); filter: contrast(1.4) brightness(0.6); }
-          14% { opacity: 0.96; transform: scale(1.18); filter: contrast(1.75) brightness(1.05); }
-          75% { opacity: 0.82; transform: scale(1.52); filter: contrast(1.45) brightness(0.75); }
-          100% { opacity: 0; transform: scale(1.85); filter: contrast(1.2) brightness(0.35); }
+        @keyframes hunterScareSnap {
+          0% { opacity: 0; transform: scale(1.38) rotate(-2deg); filter: contrast(1.85) brightness(1.15); }
+          16% { opacity: 0.96; transform: scale(0.98) rotate(1deg); filter: contrast(1.9) brightness(1.05); }
+          52% { opacity: 0.92; transform: scale(1.04) rotate(-0.8deg); filter: contrast(1.65) brightness(0.9); }
+          100% { opacity: 0; transform: scale(0.88) rotate(0deg); filter: contrast(1.2) brightness(0.5); }
         }
       `}</style>
 

@@ -29,6 +29,8 @@ export const DESKTOP_TOOL_NAMES = new Set<string>([
   "desktop_list_windows",
   "desktop_focus_window",
   "desktop_window_control",
+  "desktop_close_tab",
+  "desktop_close_app",
   "desktop_volume",
   "desktop_media",
   "desktop_notify",
@@ -43,13 +45,13 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "desktop_open_app",
     description:
-      "Open a desktop application on the user's PC (Kali Linux or Windows 10/11, e.g. firefox, chrome, edge, terminal, powershell, files, explorer, vscode, notepad, vlc, spotify, calculator).",
+      "Open a desktop application or Kali Linux tool on the user's PC (e.g. firefox, chrome, terminal, files, vscode, vlc, spotify, wireshark, burpsuite, metasploit/msfconsole, nmap, sqlmap, hydra, nikto, gobuster, john, hashcat). Interactive CLI tools automatically open inside a visible terminal window.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         name: {
           type: Type.STRING,
-          description: "Application name or alias (e.g. firefox, terminal, files, mousepad, vlc).",
+          description: "Application or Kali tool name/alias (e.g. firefox, vscode, msfconsole, nmap, sqlmap, wireshark).",
         },
       },
       required: ["name"],
@@ -166,14 +168,15 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "desktop_move_path",
     description:
-      "Move or rename a file/folder inside the user's home directory on Kali Linux (Tier 2: requires user confirmation & Agent Mode enabled; undoable via Audit Log).",
+      "Move or rename a file/folder inside the user's home directory on Kali Linux (Tier 2: requires user confirmation & Agent Mode enabled; undoable via Audit Log). Provide either 'dst' or 'new_name' for single-file rename.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         src: { type: Type.STRING, description: "Source file or folder path." },
-        dst: { type: Type.STRING, description: "Destination path or target directory." },
+        dst: { type: Type.STRING, description: "Optional destination path or target directory." },
+        new_name: { type: Type.STRING, description: "Optional plain new filename to rename in the same folder." },
       },
-      required: ["src", "dst"],
+      required: ["src"],
     },
   },
   {
@@ -546,6 +549,26 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
       },
       required: ["action"],
+    },
+  },
+  {
+    name: "desktop_close_tab",
+    description: "Close the currently focused browser or editor tab (sends Ctrl+W).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "desktop_close_app",
+    description: "Close an open application window by name/title (requires confirmed=true).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        app: { type: Type.STRING, description: "Application or window title substring (e.g. Firefox, Spotify, Code)." },
+        confirmed: { type: Type.BOOLEAN, description: "Must be true to close the app window." },
+      },
+      required: ["app"],
     },
   },
   {

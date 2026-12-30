@@ -707,6 +707,39 @@ export const MultiAgentOrchestratorPanel: React.FC<MultiAgentOrchestratorPanelPr
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: "var(--m-muted)" }}>
+          <span className="font-semibold" style={{ color: "var(--m-text)" }}>How to use:</span>
+          <span>1. Goal likho ya example chuno</span>
+          <span>→</span>
+          <span>2. &quot;Preview DAG Plan&quot; ya &quot;Plan &amp; Run&quot; dabao</span>
+          <span>→</span>
+          <span>3. Risky step aaye to Approve/Block karo</span>
+          <span>→</span>
+          <span>4. Final result copy karo</span>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            "Plan a Kali Linux port-audit checklist for my home lab and summarize safe steps",
+            "Create a 7-day Japanese Hiragana + basic phrases study plan with daily practice",
+            "Explain how to debug slow React + Electron apps and write a 5-step fix checklist",
+          ].map((ex, i) => (
+            <button
+              key={i}
+              type="button"
+              disabled={isRunning}
+              onClick={() => {
+                setGoal(ex);
+                setOrchError(null);
+              }}
+              className="mayra-panel px-2.5 py-1 text-[11px] rounded-lg cursor-pointer hover:opacity-90 disabled:opacity-50 text-left"
+              style={{ color: "var(--m-text)" }}
+            >
+              Try: {ex.slice(0, 44)}…
+            </button>
+          ))}
+        </div>
+
         <textarea
           rows={2}
           value={goal}
@@ -844,13 +877,27 @@ export const MultiAgentOrchestratorPanel: React.FC<MultiAgentOrchestratorPanelPr
 
       {runResult && (
         <div className="mayra-card p-5 space-y-2 border" style={{ borderColor: "var(--m-accent)" }}>
-          <div className="flex items-center justify-between text-xs font-bold">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
             <span style={{ color: "var(--m-accent)" }}>
               Orchestrator Result ({runResult.status.toUpperCase()} · {runResult.durationMs}ms)
             </span>
-            <span>
-              {runResult.nodes.filter((n) => n.status === "completed").length}/{runResult.nodes.length} completed
-            </span>
+            <div className="flex items-center gap-2">
+              <span>
+                {runResult.nodes.filter((n) => n.status === "completed").length}/{runResult.nodes.length} completed
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    void navigator.clipboard.writeText(runResult.summary);
+                  } catch {}
+                }}
+                className="mayra-panel px-2.5 py-1 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3 h-3" />
+                <span>Copy</span>
+              </button>
+            </div>
           </div>
           <div className="mayra-panel p-3.5 text-xs whitespace-pre-wrap max-h-80 overflow-y-auto">
             {runResult.summary}

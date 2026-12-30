@@ -125,7 +125,11 @@ export const MayraVirtualKeyboard: React.FC<MayraVirtualKeyboardProps> = ({
       setGestureHoverKey(null);
       return;
     }
+    let lastHitCheck = 0;
     const onGestureCursor = (ev: Event) => {
+      const now = performance.now();
+      if (now - lastHitCheck < 60) return;
+      lastHitCheck = now;
       const detail = (ev as CustomEvent<GestureCursorEventDetail>).detail;
       if (!detail) return;
       let hit: string | null = null;
@@ -137,7 +141,7 @@ export const MayraVirtualKeyboard: React.FC<MayraVirtualKeyboardProps> = ({
           break;
         }
       }
-      setGestureHoverKey(hit);
+      setGestureHoverKey((prev) => (prev === hit ? prev : hit));
     };
     window.addEventListener("mayra:gesture-cursor", onGestureCursor);
     return () => window.removeEventListener("mayra:gesture-cursor", onGestureCursor);

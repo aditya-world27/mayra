@@ -548,11 +548,102 @@ export function playCreepyLaughter(volume?: number): void {
 }
 
 /**
- * Plays one of several original eerie ambient cues (slow footsteps, metallic creak, or dissonant music-box notes).
+ * Original synthesized chilling horror scream / shriek (swept vocal formants + cavernous hall reverb).
+ * Strictly respects hunterVolumeLimit and closes cleanly on stopAllHunterEffects().
+ */
+export function playHorrorScream(volume?: number): void {
+  const ctx = createTrackedHunterContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.04, Math.min(0.95, (volume ?? 0.65) * hunterVolumeLimit));
+    const now = ctx.currentTime;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(vol, now);
+    master.connect(ctx.destination);
+
+    const reverb = ctx.createConvolver();
+    reverb.buffer = createDarkReverbImpulse(ctx, 2.4, 2.2);
+    const revGain = ctx.createGain();
+    revGain.gain.value = 0.5;
+    reverb.connect(revGain);
+    revGain.connect(master);
+
+    // Three jagged vocal formant shriek layers
+    const layers = [
+      { start: 620, peak: 1480, end: 490, q: 4.5, g: 0.28 },
+      { start: 940, peak: 2150, end: 720, q: 5.5, g: 0.22 },
+      { start: 340, peak: 760, end: 240, q: 3.0, g: 0.2 },
+    ];
+    for (const l of layers) {
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(l.start, now);
+      osc.frequency.exponentialRampToValueAtTime(l.peak, now + 0.14);
+      osc.frequency.exponentialRampToValueAtTime(l.peak * 0.82, now + 0.48);
+      osc.frequency.exponentialRampToValueAtTime(l.end, now + 1.05);
+
+      const vibrato = ctx.createOscillator();
+      vibrato.frequency.value = 18;
+      const vibG = ctx.createGain();
+      vibG.gain.value = 38;
+      vibrato.connect(vibG);
+      vibG.connect(osc.frequency);
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(l.peak * 0.9, now);
+      bp.Q.value = l.q;
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(l.g, now + 0.06);
+      g.gain.exponentialRampToValueAtTime(l.g * 0.72, now + 0.52);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 1.18);
+
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(master);
+      g.connect(reverb);
+
+      osc.start(now);
+      vibrato.start(now);
+      osc.stop(now + 1.25);
+      vibrato.stop(now + 1.25);
+    }
+
+    // Harsh breathy air rush over the shriek
+    const breath = ctx.createBufferSource();
+    breath.buffer = createNoiseBuffer(ctx, 1.3);
+    const bBp = ctx.createBiquadFilter();
+    bBp.type = "bandpass";
+    bBp.frequency.setValueAtTime(1650, now);
+    bBp.Q.value = 1.9;
+    const bG = ctx.createGain();
+    bG.gain.setValueAtTime(0.001, now);
+    bG.gain.linearRampToValueAtTime(0.28, now + 0.08);
+    bG.gain.exponentialRampToValueAtTime(0.001, now + 1.12);
+    breath.connect(bBp);
+    bBp.connect(bG);
+    bG.connect(reverb);
+    breath.start(now);
+    breath.stop(now + 1.2);
+
+    closeTrackedHunterContext(ctx, 3600);
+  } catch {
+    closeTrackedHunterContext(ctx, 100);
+  }
+}
+
+/**
+ * Plays one of several original eerie ambient cues (horror scream, creepy laughter, slow footsteps, or dissonant music-box notes).
  */
 export function playRandomEerieSound(volume?: number): void {
   const pick = Math.random();
-  if (pick < 0.38) {
+  if (pick < 0.28) {
+    playHorrorScream(volume);
+    return;
+  }
+  if (pick < 0.58) {
     playCreepyLaughter(volume);
     return;
   }
@@ -565,7 +656,7 @@ export function playRandomEerieSound(volume?: number): void {
     master.gain.setValueAtTime(vol, now);
     master.connect(ctx.destination);
 
-    if (pick < 0.7) {
+    if (pick < 0.8) {
       // Distant slow footsteps thuds
       for (const offset of [0.0, 0.72, 1.48, 2.3]) {
         const osc = ctx.createOscillator();
@@ -674,12 +765,16 @@ export function startHunterScareScheduler(opts: {
 
   const scheduleNext = () => {
     if (!hunterSchedulerActive) return;
-    // 30 to 90 seconds randomized interval
-    const waitMs = 30000 + Math.floor(Math.random() * 60000);
+    // 20 to 55 seconds randomized interval for lively creepy screams, laughter & sudden scares
+    const waitMs = 20000 + Math.floor(Math.random() * 35000);
     hunterScareTimer = window.setTimeout(() => {
       if (!hunterSchedulerActive) return;
-      if (!opts.jumpscareOff && opts.onJumpscare && Math.random() < 0.42) {
-        playJumpscareSound(0.82);
+      if (!opts.jumpscareOff && opts.onJumpscare && Math.random() < 0.5) {
+        if (Math.random() < 0.55) {
+          playHorrorScream(0.75);
+        } else {
+          playJumpscareSound(0.78);
+        }
         opts.onJumpscare();
       } else {
         playRandomEerieSound(0.55);

@@ -1378,6 +1378,7 @@ export default function App() {
   const speakAbortRef = useRef<AbortController | null>(null);
   const speakReqIdRef = useRef<number>(0);
   const ttsSkipServerUntilRef = useRef<number>(0);
+  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const outputMeterRafRef = useRef<number | null>(null);
   const workspaceHydratedUidRef = useRef<string | null>(null);
   const workspaceReadyToSyncRef = useRef(false);
@@ -2774,14 +2775,24 @@ export default function App() {
       if (chunks.length === 0) chunks.push(spokenText);
 
       let pulseTimer: number | null = null;
+      let chunkWatchdog: number | null = null;
       let lastBoundaryAt = 0;
       let fallbackCursor = 0;
       let idx = 0;
       let finished = false;
 
+      const clearWatchdog = () => {
+        if (chunkWatchdog !== null) {
+          window.clearTimeout(chunkWatchdog);
+          chunkWatchdog = null;
+        }
+      };
+
       const finishAll = () => {
         if (finished) return;
         finished = true;
+        clearWatchdog();
+        activeUtteranceRef.current = null;
         if (pulseTimer !== null) {
           window.clearInterval(pulseTimer);
           pulseTimer = null;
@@ -2793,7 +2804,9 @@ export default function App() {
       };
 
       const speakNextChunk = () => {
+        clearWatchdog();
         if (finished || speakReqIdRef.current !== myReqId) {
+          activeUtteranceRef.current = null;
           if (pulseTimer !== null) window.clearInterval(pulseTimer);
           return;
         }
@@ -2803,11 +2816,34 @@ export default function App() {
         }
         const chunkText = chunks[idx++];
         const utter = new SpeechSynthesisUtterance(chunkText);
+        // Retain strong reference so Chromium GC never drops onend/onerror mid-sentence
+        activeUtteranceRef.current = utter;
         utter.lang = bcp47;
         utter.rate = isHaunted ? effSpeed : Math.max(0.85, Math.min(1.12, effSpeed));
         utter.pitch = effPitch;
         utter.volume = effVolume;
         if (chosenVoice) utter.voice = chosenVoice;
+
+        let settled = false;
+        const advanceChunk = () => {
+          if (settled) return;
+          settled = true;
+          clearWatchdog();
+          if (speakReqIdRef.current !== myReqId) {
+            activeUtteranceRef.current = null;
+            if (pulseTimer !== null) window.clearInterval(pulseTimer);
+            return;
+          }
+          if (idx < chunks.length) {
+            window.setTimeout(speakNextChunk, 45);
+          } else {
+            finishAll();
+          }
+        };
+
+        // Safety watchdog: if Chrome Linux speechSynthesis hangs silently, recover cleanly
+        const maxChunkMs = Math.min(22000, Math.max(5500, chunkText.length * 140));
+        chunkWatchdog = window.setTimeout(advanceChunk, maxChunkMs);
 
         utter.onboundary = (ev) => {
           lastBoundaryAt = performance.now();
@@ -2828,46 +2864,34 @@ export default function App() {
             }, 120);
           }
         };
-        utter.onend = () => {
-          if (speakReqIdRef.current !== myReqId) {
-            if (pulseTimer !== null) window.clearInterval(pulseTimer);
-            return;
-          }
-          if (idx < chunks.length) {
-            window.setTimeout(speakNextChunk, 45);
-          } else {
-            finishAll();
-          }
-        };
-        utter.onerror = () => {
-          if (speakReqIdRef.current !== myReqId) {
-            if (pulseTimer !== null) window.clearInterval(pulseTimer);
-            return;
-          }
-          if (idx < chunks.length) {
-            window.setTimeout(speakNextChunk, 45);
-          } else {
-            finishAll();
-          }
-        };
+        utter.onend = advanceChunk;
+        utter.onerror = advanceChunk;
         try {
           if (window.speechSynthesis.paused) {
             window.speechSynthesis.resume();
           }
+          window.speechSynthesis.speak(utter);
         } catch {
-          // Ignore browser speechSynthesis state errors
+          advanceChunk();
         }
-        window.speechSynthesis.speak(utter);
       };
 
       setIsSpeaking(true);
       if (inVoiceCallRef.current || isCompanionWindowMode) setVoicePhase("speaking");
+      let needsCancelDelay = false;
       try {
-        window.speechSynthesis.cancel();
+        needsCancelDelay = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+        if (needsCancelDelay) {
+          window.speechSynthesis.cancel();
+        }
       } catch {
         // Ignore browser speechSynthesis state errors
       }
-      speakNextChunk();
+      if (needsCancelDelay) {
+        window.setTimeout(speakNextChunk, 45);
+      } else {
+        speakNextChunk();
+      }
     },
     [voiceSpeed, voicePitch, isCompanionWindowMode, updateLiveAudioLevelUi]
   );
@@ -3129,6 +3153,7 @@ export default function App() {
         if (res.ok && contentType.includes("audio/")) {
           const blob = await res.blob();
           if (speakReqIdRef.current !== myReqId) return;
+          ttsSkipServerUntilRef.current = 0;
           storeInClientCache(blob);
           setTtsFallbackNotice(null);
           if (await playAudioBlobWithLipSync(blob)) {
@@ -7280,21 +7305,20 @@ export default function App() {
   const handleNavigatePage = (nextPage: PageId) => {
     if ((nextPage as string) === "studio") {
       setInitialSettingsTab("appearance");
-      if (inVoiceCallRef.current) {
-        handleEndVoiceCall("settings");
-        return;
-      }
+      // Keep live voice call running in FloatingVoiceOrb while opening Settings/Studio
       setActivePage("settings");
       return;
     }
     if (nextPage === "voice") {
+      // If a live voice call is already running, just return to the Voice view without restarting it
+      if (inVoiceCallRef.current && liveClientRef.current?.isConnected()) {
+        setActivePage("voice");
+        return;
+      }
       handleStartVoiceOrb();
       return;
     }
-    if (inVoiceCallRef.current) {
-      handleEndVoiceCall(nextPage);
-      return;
-    }
+    // Keep live voice conversation active across page changes (FloatingVoiceOrb stays accessible)
     setActivePage(nextPage);
   };
 
@@ -9184,7 +9208,6 @@ export default function App() {
         activePage={activePage}
         onSelectPage={handleNavigatePage}
         onNewChat={() => {
-          if (inVoiceCallRef.current) handleEndVoiceCall("chat");
           handleNewChat();
         }}
         onOpenAvatarPreview={(url, label) => setAvatarPreview({ url, label })}

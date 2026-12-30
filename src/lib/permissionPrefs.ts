@@ -68,6 +68,7 @@ const SAFE_DESKTOP_INTERACTION_TOOLS = new Set<string>([
   "desktop_browser_task",
   "desktop_focus_window",
   "desktop_list_windows",
+  "desktop_close_tab",
   "desktop_search_apps",
   "desktop_check_app",
   "desktop_volume",

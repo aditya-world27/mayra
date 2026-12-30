@@ -173,8 +173,62 @@ APP_ALIASES: Dict[str, List[str]] = {
     "calculator": ["galculator", "gnome-calculator", "kcalc", "xcalc", "calc.exe"],
     "wireshark": ["wireshark", "wireshark.exe"],
     "nmap": ["nmap", "nmap.exe"],
+    "zenmap": ["zenmap"],
+    "burp": ["burpsuite", "BurpSuiteCommunity"],
     "burpsuite": ["burpsuite", "BurpSuiteCommunity"],
     "metasploit": ["msfconsole"],
+    "msfconsole": ["msfconsole"],
+    "sqlmap": ["sqlmap"],
+    "hydra": ["hydra"],
+    "nikto": ["nikto"],
+    "gobuster": ["gobuster"],
+    "dirb": ["dirb"],
+    "john": ["john"],
+    "hashcat": ["hashcat"],
+    "aircrack-ng": ["aircrack-ng"],
+    "aircrack": ["aircrack-ng"],
+    "searchsploit": ["searchsploit"],
+    "ffuf": ["ffuf"],
+    "netcat": ["nc", "netcat"],
+    "nc": ["nc", "netcat"],
+    "tcpdump": ["tcpdump"],
+    "traceroute": ["traceroute"],
+    "whois": ["whois"],
+    "dig": ["dig"],
+    "maltego": ["maltego"],
+    "zaproxy": ["zaproxy"],
+    "owasp zap": ["zaproxy"],
+    "amass": ["amass"],
+    "recon-ng": ["recon-ng"],
+    "theharvester": ["theHarvester", "theharvester"],
+    "responder": ["responder"],
+}
+
+CLI_INTERACTIVE_TOOLS = {
+    "msfconsole",
+    "metasploit",
+    "nmap",
+    "sqlmap",
+    "hydra",
+    "nikto",
+    "gobuster",
+    "dirb",
+    "john",
+    "hashcat",
+    "aircrack-ng",
+    "aircrack",
+    "searchsploit",
+    "ffuf",
+    "netcat",
+    "nc",
+    "tcpdump",
+    "traceroute",
+    "whois",
+    "dig",
+    "amass",
+    "recon-ng",
+    "theharvester",
+    "responder",
 }
 
 PATH_ALIASES: Dict[str, Path] = {
@@ -613,6 +667,41 @@ def launch_detached(cmd: List[str], cfg: Dict[str, Any]) -> subprocess.Popen[byt
     )
 
 
+def _build_terminal_launch_command(cmd: List[str]) -> Optional[List[str]]:
+    """Builds a safe command line that opens an interactive CLI tool inside a visible terminal."""
+    if not cmd:
+        return None
+    if IS_WINDOWS:
+        quoted_ps = " ".join(f'"{part}"' if " " in part else part for part in cmd)
+        if shutil.which("wt.exe"):
+            return ["wt.exe", "powershell.exe", "-NoExit", "-Command", quoted_ps]
+        if shutil.which("powershell.exe"):
+            return ["powershell.exe", "-NoExit", "-Command", quoted_ps]
+        return ["cmd.exe", "/k", quoted_ps]
+
+    shell_cmd = " ".join(shlex.quote(part) for part in cmd)
+    keep_open = f"{shell_cmd}; echo; exec bash"
+    candidates: List[Tuple[str, List[str]]] = [
+        ("qterminal", ["qterminal", "-e", "bash", "-lc", keep_open]),
+        ("xfce4-terminal", ["xfce4-terminal", "-x", "bash", "-lc", keep_open]),
+        ("gnome-terminal", ["gnome-terminal", "--", "bash", "-lc", keep_open]),
+        ("konsole", ["konsole", "-e", "bash", "-lc", keep_open]),
+        ("x-terminal-emulator", ["x-terminal-emulator", "-e", "bash", "-lc", keep_open]),
+        ("xterm", ["xterm", "-e", "bash", "-lc", keep_open]),
+    ]
+    for bin_name, full_cmd in candidates:
+        if shutil.which(bin_name):
+            return full_cmd
+    return None
+
+
+def _launch_in_terminal(cmd: List[str], cfg: Dict[str, Any]) -> Tuple[Optional[subprocess.Popen[bytes]], Optional[List[str]]]:
+    term_cmd = _build_terminal_launch_command(cmd)
+    if not term_cmd:
+        return None, None
+    return launch_detached(term_cmd, cfg), term_cmd
+
+
 def _find_windows_app_shortcut(name_lower: str) -> Optional[Path]:
     start_dirs = [
         Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
@@ -832,6 +921,31 @@ def action_open_app(body: Dict[str, Any]) -> Dict[str, Any]:
     if IS_WINDOWS and method == "start_menu" and len(cmd) == 1 and cmd[0].lower().endswith(".lnk"):
         os.startfile(cmd[0])  # type: ignore[attr-defined]
         return {"ok": True, "installed": True, "verified": True, "app": name, "method": method, "command": cmd}
+
+    name_l = name.lower()
+    bin_l = Path(cmd[0]).name.lower() if cmd else ""
+    is_cli_tool = name_l in CLI_INTERACTIVE_TOOLS or bin_l in CLI_INTERACTIVE_TOOLS
+    if is_cli_tool:
+        # Optional safe extra args only when launching a CLI tool in a visible terminal window
+        proc, term_cmd = _launch_in_terminal(cmd, cfg)
+        if proc is not None and term_cmd is not None:
+            return {
+                "ok": True,
+                "installed": True,
+                "verified": True,
+                "app": name,
+                "method": f"{method}_terminal",
+                "launched_in_terminal": True,
+                "command": term_cmd,
+                "pid": proc.pid,
+            }
+        return {
+            "ok": False,
+            "installed": True,
+            "app": name,
+            "launched_in_terminal": False,
+            "error": f"'{name}' is a CLI tool, but no terminal emulator (qterminal, xfce4-terminal, gnome-terminal, konsole, xterm) was found.",
+        }
 
     proc = launch_detached(cmd, cfg)
     return {
@@ -1957,30 +2071,42 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _parse_int_safe(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(round(float(str(val).strip())))
+    except (ValueError, TypeError):
+        return default
+
+
 def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Dedicated scroll endpoint defaulting to screen center, supporting direction or scroll_y."""
+    """Dedicated scroll endpoint defaulting to screen center, supporting direction or scroll_y with PageUp/Down fallback."""
     cfg = ensure_config()
     sw, sh = get_screen_size(cfg)
     direction = str(body.get("direction") or "").strip().lower()
-    amount = max(1, min(20, int(abs(int(body.get("amount") or body.get("scroll_y") or 5)))))
     raw_scroll_y = body.get("scroll_y")
+    raw_amount = body.get("amount")
+    parsed_amount = _parse_int_safe(raw_amount if raw_amount is not None else raw_scroll_y, 5)
+    amount = max(1, min(20, abs(parsed_amount) if parsed_amount != 0 else 5))
 
-    if direction == "top":
+    if direction in ("top", "home"):
         if not IS_WINDOWS and shutil.which("xdotool"):
             subprocess.run(["xdotool", "key", "--clearmodifiers", "Home"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
-            return {"ok": True, "direction": "top", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
+            return {"ok": True, "direction": "top", "method": "xdotool_key", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
         scroll_y = 15
-    elif direction == "bottom":
+    elif direction in ("bottom", "end"):
         if not IS_WINDOWS and shutil.which("xdotool"):
             subprocess.run(["xdotool", "key", "--clearmodifiers", "End"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
-            return {"ok": True, "direction": "bottom", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
+            return {"ok": True, "direction": "bottom", "method": "xdotool_key", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
         scroll_y = -15
-    elif direction == "up":
+    elif direction in ("up", "prev", "previous"):
         scroll_y = amount
-    elif direction == "down":
+    elif direction in ("down", "next"):
         scroll_y = -amount
     elif raw_scroll_y is not None:
-        scroll_y = int(raw_scroll_y)
+        parsed_sy = _parse_int_safe(raw_scroll_y, -5)
+        scroll_y = parsed_sy if parsed_sy != 0 else -5
     else:
         scroll_y = -5
 
@@ -1996,6 +2122,26 @@ def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
         payload["y"] = sh // 2
 
     res = action_mouse_click(payload)
+    if not res.get("ok") and not IS_WINDOWS and shutil.which("xdotool"):
+        # Fallback to Page_Up / Page_Down when mouse-wheel scroll fails on Wayland/Electron panes
+        key_name = "Page_Up" if scroll_y > 0 else "Page_Down"
+        kproc = subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", key_name],
+            env=gui_env(cfg),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if kproc.returncode == 0:
+            return {
+                "ok": True,
+                "direction": direction or ("up" if scroll_y > 0 else "down"),
+                "method": "xdotool_key_fallback",
+                "key": key_name,
+                "x": sw // 2,
+                "y": sh // 2,
+                "active_window_title": get_active_window_title(cfg),
+            }
     if res.get("ok"):
         res["direction"] = direction or ("up" if scroll_y > 0 else "down")
         res["active_window_title"] = get_active_window_title(cfg)
@@ -2831,6 +2977,29 @@ def action_window_control(body: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "action": action, "target": target_id, "error": str(exc)}
 
 
+def action_close_tab(_body: Dict[str, Any]) -> Dict[str, Any]:
+    """Closes the currently focused browser/editor tab via Ctrl+W."""
+    res = action_press_key({"key": "ctrl+w"})
+    if res.get("ok"):
+        res["action"] = "close_tab"
+        res["active_window_title"] = get_active_window_title()
+    return res
+
+
+def action_close_app(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Closes an open application window by title/name (requires confirmed=true)."""
+    target = str(body.get("app") or body.get("name") or body.get("title") or "").strip()
+    win_id = str(body.get("id") or "").strip()
+    if not target and not win_id:
+        return {"ok": False, "error": "Provide 'app', 'title', or 'id' to close."}
+    return action_window_control({
+        "action": "close",
+        "title": target,
+        "id": win_id,
+        "confirmed": bool(body.get("confirmed", False)),
+    })
+
+
 def action_volume(body: Dict[str, Any]) -> Dict[str, Any]:
     action = str(body.get("action") or "").strip().lower()
     if action not in ("up", "down", "mute", "unmute", "toggle", "set"):
@@ -2925,11 +3094,38 @@ def action_media(body: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": False, "error": f"Windows media control failed: {exc}"}
 
     if not shutil.which("playerctl"):
+        if shutil.which("xdotool"):
+            xf_map = {
+                "play-pause": "XF86AudioPlay",
+                "play": "XF86AudioPlay",
+                "pause": "XF86AudioPause",
+                "next": "XF86AudioNext",
+                "previous": "XF86AudioPrev",
+                "stop": "XF86AudioStop",
+            }
+            xf_key = xf_map.get(subcmd, "XF86AudioPlay")
+            kres = action_press_key({"key": xf_key})
+            if kres.get("ok"):
+                return {"ok": True, "action": action, "method": "xdotool_media_key", "key": xf_key}
         return {"ok": False, "error": "playerctl is not installed"}
 
     env = gui_env()
     proc = subprocess.run(["playerctl", subcmd], env=env, capture_output=True, text=True, timeout=5)
     if proc.returncode != 0:
+        # Fallback for browser-based players (YouTube/Spotify Web) when no MPRIS player answers
+        if shutil.which("xdotool"):
+            xf_map = {
+                "play-pause": "XF86AudioPlay",
+                "play": "XF86AudioPlay",
+                "pause": "XF86AudioPause",
+                "next": "XF86AudioNext",
+                "previous": "XF86AudioPrev",
+                "stop": "XF86AudioStop",
+            }
+            xf_key = xf_map.get(subcmd, "XF86AudioPlay")
+            kres = action_press_key({"key": xf_key})
+            if kres.get("ok"):
+                return {"ok": True, "action": action, "method": "xdotool_media_key_fallback", "key": xf_key}
         return {"ok": False, "error": proc.stderr.strip() or f"playerctl {subcmd} failed (no active MPRIS player?)"}
 
     status_out = ""
@@ -3164,6 +3360,8 @@ ENDPOINT_TIERS: Dict[str, int] = {
     "/automation/routines": 1,
     "/focus_window": 1,
     "/window/control": 1,
+    "/close_tab": 1,
+    "/close_app": 2,
     "/volume": 1,
     "/media": 1,
     "/notify": 1,
@@ -3446,7 +3644,7 @@ def _require_agent_mode(cfg: Dict[str, Any], action_label: str) -> Optional[Dict
         return {
             "ok": False,
             "agent_mode_disabled": True,
-            "error": f"Agent Mode is OFF by default. Enable Agent Mode in MAYRA Settings before running {action_label}.",
+            "error": f"Agent Mode is OFF. Turn ON 'Agent Mode' in Settings -> Desktop Helper before running {action_label}.",
             "_http_status": HTTPStatus.FORBIDDEN,
         }
     return None
@@ -3458,19 +3656,29 @@ def action_move_path(body: Dict[str, Any]) -> Dict[str, Any]:
     if blocked:
         return blocked
 
-    raw_src = str(body.get("src") or body.get("source") or "").strip()
+    raw_src = str(body.get("src") or body.get("source") or body.get("path") or "").strip()
     raw_dst = str(body.get("dst") or body.get("destination") or "").strip()
-    if not raw_src or not raw_dst:
-        return {"ok": False, "error": "Both 'src' and 'dst' paths are required."}
+    new_name = str(body.get("new_name") or "").strip()
+    if not raw_src:
+        return {"ok": False, "error": "Provide 'src' path to move or rename."}
 
     src_path, err1 = resolve_path(raw_src, require_home=True, cfg=cfg)
     if err1 or src_path is None:
         return {"ok": False, "error": err1 or "Invalid src path"}
-    dst_path, err2 = resolve_path(raw_dst, require_home=True, cfg=cfg)
-    if err2 or dst_path is None:
-        return {"ok": False, "error": err2 or "Invalid dst path"}
     if not src_path.exists():
         return {"ok": False, "error": f"Source path does not exist: {src_path}"}
+
+    if new_name and not raw_dst:
+        if "/" in new_name or "\\" in new_name or new_name in (".", ".."):
+            return {"ok": False, "error": "new_name must be a plain filename without path separators."}
+        dst_path = src_path.parent / new_name
+    elif raw_dst:
+        dst_path, err2 = resolve_path(raw_dst, require_home=True, cfg=cfg)
+        if err2 or dst_path is None:
+            return {"ok": False, "error": err2 or "Invalid dst path"}
+    else:
+        return {"ok": False, "error": "Provide either 'dst' or 'new_name'."}
+
     if src_path == dst_path:
         return {"ok": False, "error": "Source and destination paths are identical."}
     if src_path.is_dir() and src_path in dst_path.parents:
@@ -3486,6 +3694,7 @@ def action_move_path(body: Dict[str, Any]) -> Dict[str, Any]:
         "ok": True,
         "src": str(src_path),
         "dst": str(target),
+        "renamed": src_path.parent == target.parent,
         "_undo_spec": {"type": "move_back", "src": str(target), "dst": str(src_path)},
     }
 
@@ -4759,6 +4968,8 @@ ACTION_HANDLERS = {
     "/list_windows": action_list_windows,
     "/focus_window": action_focus_window,
     "/window/control": action_window_control,
+    "/close_tab": action_close_tab,
+    "/close_app": action_close_app,
     "/volume": action_volume,
     "/media": action_media,
     "/notify": action_notify,

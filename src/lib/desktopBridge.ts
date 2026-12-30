@@ -1153,6 +1153,8 @@ export const AGENT_TOOL_TIERS: Record<string, AgentTier> = {
   desktop_web_search: 1,
   desktop_focus_window: 1,
   desktop_window_control: 1,
+  desktop_close_tab: 1,
+  desktop_close_app: 2,
   desktop_volume: 1,
   desktop_media: 1,
   desktop_notify: 1,
@@ -1232,6 +1234,8 @@ const TOOL_TO_ENDPOINT: Record<string, string> = {
   desktop_list_windows: "/list_windows",
   desktop_focus_window: "/focus_window",
   desktop_window_control: "/window/control",
+  desktop_close_tab: "/close_tab",
+  desktop_close_app: "/close_app",
   desktop_volume: "/volume",
   desktop_media: "/media",
   desktop_notify: "/notify",
@@ -1385,16 +1389,18 @@ export async function executeDesktopToolCall(
     }
   }
 
-  // For desktop_scroll, capture lightweight pre-scroll OCR text so we can confirm page moved after scrolling.
-  let preScrollOcr: string | null = null;
+  // For desktop_scroll, take a fast lightweight pre-scroll screenshot fingerprint (no slow OCR)
+  // so scrolling feels instant while still confirming whether the screen moved.
+  let preScrollSig: string | null = null;
   if (endpoint === "/scroll") {
     const preCap = await callDesktopHelper<ScreenContextCaptureResult>(
       "/screen_read",
-      { include_image: false },
-      { skipConfirm: true, silent: true, timeoutMs: 8000, allowDuplicate: true }
+      { include_image: true },
+      { skipConfirm: true, silent: true, timeoutMs: 2500, allowDuplicate: true }
     );
-    if (preCap.ok) {
-      preScrollOcr = String(preCap.data?.text || "").trim().slice(0, 600);
+    const b64 = preCap.ok && typeof preCap.data?.image_base64 === "string" ? preCap.data.image_base64 : "";
+    if (b64) {
+      preScrollSig = `${b64.length}:${b64.slice(0, 64)}:${b64.slice(b64.length >> 1, (b64.length >> 1) + 64)}:${b64.slice(-64)}`;
     }
   }
 
@@ -1436,27 +1442,30 @@ export async function executeDesktopToolCall(
   let screenshotMime: string | undefined;
 
   if (endpoint === "/scroll") {
-    await new Promise((r) => setTimeout(r, 220));
+    await new Promise((r) => setTimeout(r, 180));
     const postCap = await callDesktopHelper<ScreenContextCaptureResult>(
       "/screen_read",
       { include_image: true },
-      { skipConfirm: true, silent: true, timeoutMs: 12000, allowDuplicate: true }
+      { skipConfirm: true, silent: true, timeoutMs: 3500, allowDuplicate: true }
     );
     if (postCap.ok) {
-      const postOcr = String(postCap.data?.text || "").trim().slice(0, 600);
-      if (preScrollOcr !== null) {
-        data.scroll_verified = postOcr !== preScrollOcr;
+      const b64 = typeof postCap.data?.image_base64 === "string" ? postCap.data.image_base64 : "";
+      const postSig = b64
+        ? `${b64.length}:${b64.slice(0, 64)}:${b64.slice(b64.length >> 1, (b64.length >> 1) + 64)}:${b64.slice(-64)}`
+        : "";
+      if (preScrollSig && postSig) {
+        data.scroll_verified = postSig !== preScrollSig;
         data.scroll_check_note =
-          postOcr !== preScrollOcr
-            ? "Screen content changed after scrolling."
-            : "Screen text appeared unchanged after scrolling — try a larger amount or focus the scrollable pane.";
+          postSig !== preScrollSig
+            ? "Screen pixels changed after scrolling."
+            : "Screen appeared unchanged after scrolling — try focusing the scrollable pane or larger amount.";
       } else {
         data.scroll_verified = true;
         data.scroll_check_note = "Post-scroll screenshot captured.";
       }
-      if (typeof postCap.data?.image_base64 === "string" && postCap.data.image_base64) {
-        screenshotBase64 = postCap.data.image_base64;
-        screenshotMime = typeof postCap.data.mime_type === "string" ? postCap.data.mime_type : "image/png";
+      if (b64) {
+        screenshotBase64 = b64;
+        screenshotMime = typeof postCap.data?.mime_type === "string" ? postCap.data.mime_type : "image/png";
       }
     } else {
       data.scroll_verified = false;
