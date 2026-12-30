@@ -3116,8 +3116,8 @@ export default function App() {
         typeof opts?.fastTimeoutMs === "number"
           ? opts.fastTimeoutMs
           : isHaunted
-            ? 16500
-            : 14000;
+            ? 25000
+            : 22000;
       const timeoutTimer = window.setTimeout(() => controller.abort(), fetchTimeoutMs);
 
       try {
@@ -3166,7 +3166,9 @@ export default function App() {
         if (fallbackJson?.fallbackBrowserTTS && !isHaunted) {
           const reasonText = String(fallbackJson?.reason || "Server voice unavailable");
           const isHardLimit = /key missing|quota|invalid|exhausted/i.test(reasonText);
-          ttsSkipServerUntilRef.current = Date.now() + (isHardLimit ? 8 * 1000 : 4 * 1000);
+          if (isHardLimit) {
+            ttsSkipServerUntilRef.current = Date.now() + 6 * 1000;
+          }
           setTtsFallbackNotice(`Browser voice fallback active (${reasonText}).`);
         }
         if (fallbackJson?.cleanText) {
@@ -3177,9 +3179,6 @@ export default function App() {
         window.clearTimeout(timeoutTimer);
         if (speakAbortRef.current === controller) {
           speakAbortRef.current = null;
-        }
-        if (controller.signal.aborted && !isHaunted && speakReqIdRef.current === myReqId) {
-          ttsSkipServerUntilRef.current = Date.now() + 4 * 1000;
         }
         if (speakReqIdRef.current !== myReqId) return;
         if (!controller.signal.aborted && deviceGeminiKey) {

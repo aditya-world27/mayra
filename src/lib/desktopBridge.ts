@@ -1404,9 +1404,38 @@ export async function executeDesktopToolCall(
     }
   }
 
-  const res = await callDesktopHelper<Record<string, unknown>>(endpoint, payload, {
+  let res = await callDesktopHelper<Record<string, unknown>>(endpoint, payload, {
     skipConfirm: Boolean(agentMeta?.skipConfirm || endpoint === "/scroll"),
   });
+
+  // Compatibility fallback if the user's local Kali PC still runs an older mayra_desktop.py without /scroll, /close_tab, or /close_app
+  if (!res.ok && /unknown endpoint/i.test(String(res.error || ""))) {
+    if (endpoint === "/scroll") {
+      const dir = String(payload.direction || "down").toLowerCase();
+      const amt = Math.max(1, Math.min(20, Math.abs(Math.round(Number(payload.amount ?? payload.scroll_y ?? 5) || 5))));
+      const scrollY = dir === "up" || dir === "top" ? amt : -amt;
+      res = await callDesktopHelper<Record<string, unknown>>(
+        "/mouse_click",
+        {
+          x_pct: typeof payload.x_pct === "number" ? payload.x_pct : 50,
+          y_pct: typeof payload.y_pct === "number" ? payload.y_pct : 50,
+          scroll_y: scrollY,
+        },
+        { skipConfirm: true, allowDuplicate: true }
+      );
+      if (res.ok && res.data) {
+        res.data.fallback_method = "legacy_mouse_click_scroll";
+      }
+    } else if (endpoint === "/close_tab") {
+      res = await callDesktopHelper<Record<string, unknown>>("/press_key", { key: "ctrl+w" }, { skipConfirm: true });
+    } else if (endpoint === "/close_app") {
+      res = await callDesktopHelper<Record<string, unknown>>(
+        "/window/control",
+        { action: "close", title: payload.app || payload.title || "", confirmed: Boolean(payload.confirmed) },
+        { skipConfirm: Boolean(agentMeta?.skipConfirm) }
+      );
+    }
+  }
 
   if (!res.ok) {
     const label = endpoint.replace("/", "").replace(/_/g, " ");

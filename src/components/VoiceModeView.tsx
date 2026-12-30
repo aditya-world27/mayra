@@ -12,12 +12,14 @@ import {
   PictureInPicture2,
   RotateCcw,
   Send,
+  Skull,
   SlidersHorizontal,
   Square,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
+import { playCreepyLaughter, playHorrorScream } from "../lib/hauntedAudio";
 import {
   LanguageId,
   VoiceModelId,
@@ -320,6 +322,33 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
               <span className="hidden sm:inline">{pipActive ? "Floating" : "Float Orb"}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => playCreepyLaughter(0.88)}
+            className="h-9 px-2.5 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors hover:bg-white/15"
+            style={{
+              backgroundColor: "rgba(255,255,255,0.07)",
+              color: "#f4f4f5",
+            }}
+            title="Play creepy ghost laughter (Hasi)"
+          >
+            <span>Hasi</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => playHorrorScream(0.9)}
+            className="h-9 px-2.5 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors hover:bg-rose-500/30"
+            style={{
+              backgroundColor: "rgba(255, 30, 66, 0.16)",
+              color: "#fecdd3",
+            }}
+            title="Play horror scream (Cheekh)"
+          >
+            <Skull className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Cheekh</span>
+          </button>
 
           {onToggleHauntedMode && (
             <button

@@ -4889,7 +4889,7 @@ echo "============================================================"
             },
             store: false,
           }),
-          useHorrorVoice ? 7500 : 4500,
+          useHorrorVoice ? 15000 : 12000,
           "primary-tts"
         );
         if (interaction.output_audio?.data) {
@@ -4899,17 +4899,14 @@ echo "============================================================"
         }
       } catch (primaryErr: unknown) {
         const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-        const isTimeout = /timeout/i.test(primaryMsg);
         const isInvalidKey = /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(primaryMsg);
         const isRateLimit = /RESOURCE_EXHAUSTED|quota|429/i.test(primaryMsg);
         if (isInvalidKey) {
-          ttsCooldownUntil = Date.now() + 20 * 1000;
+          ttsCooldownUntil = Date.now() + 15 * 1000;
         } else if (isRateLimit) {
-          ttsCooldownUntil = Date.now() + 8 * 1000;
+          ttsCooldownUntil = Date.now() + 5 * 1000;
         } else {
-          if (!isTimeout) {
-            console.info("[TTS /api/speak] switching to fallback TTS:", sanitizeErrorMessage(primaryMsg));
-          }
+          console.info("[TTS /api/speak] switching to fallback TTS:", sanitizeErrorMessage(primaryMsg));
           try {
             ttsModelUsed = "gemini-2.5-flash-preview-tts";
             const fallbackResp = await withTimeout(
@@ -4927,7 +4924,7 @@ echo "============================================================"
                   },
                 },
               }),
-              useHorrorVoice ? 8000 : 7000,
+              useHorrorVoice ? 14000 : 12000,
               "fallback-tts"
             );
             const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
@@ -4938,12 +4935,10 @@ echo "============================================================"
             }
           } catch (fbErr: unknown) {
             const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
-            if (!/timeout/i.test(fbMsg)) {
-              console.info("[TTS /api/speak] fallback TTS unavailable:", sanitizeErrorMessage(fbMsg));
-            }
+            console.info("[TTS /api/speak] fallback TTS unavailable:", sanitizeErrorMessage(fbMsg));
             // Do NOT lock future replies into robotic voice after a single transient timeout!
             if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(fbMsg) && !useHorrorVoice) {
-              ttsCooldownUntil = Date.now() + 20 * 1000;
+              ttsCooldownUntil = Date.now() + 15 * 1000;
             }
           }
         }

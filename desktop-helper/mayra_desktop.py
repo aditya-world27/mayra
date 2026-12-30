@@ -2535,7 +2535,31 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
 
     if action in ("list_tabs", "switch_tab", "close_tab"):
         if not BROWSER_SESSION.is_available():
-            return {"ok": False, "error": f"{action} requires Playwright browser automation (pip install playwright)."}
+            # Fallback to OS open browser windows instead of failing when Playwright is not installed
+            if action == "list_tabs":
+                windows, werr = get_windows_list()
+                if windows is not None:
+                    browser_re = re.compile(r"chrome|chromium|firefox|edge|brave|opera|youtube|flipkart|amazon", re.I)
+                    b_wins = [w for w in windows if browser_re.search(w.get("title", ""))] or windows
+                    return {
+                        "ok": True,
+                        "action": "list_tabs",
+                        "fallback": "window_list",
+                        "active_index": 0,
+                        "tabs": [{"index": i, "id": w.get("id", ""), "url": "", "title": w.get("title", "")} for i, w in enumerate(b_wins)],
+                        "note": "Playwright not installed — returning open desktop browser windows instead.",
+                    }
+                return {"ok": False, "error": werr or "Could not list browser windows (install playwright for per-tab inspection)."}
+            if action == "close_tab":
+                return action_close_tab({})
+            idx = int(body.get("tab_index") if body.get("tab_index") is not None else 0)
+            windows, _ = get_windows_list()
+            if windows:
+                browser_re = re.compile(r"chrome|chromium|firefox|edge|brave|opera|youtube|flipkart|amazon", re.I)
+                b_wins = [w for w in windows if browser_re.search(w.get("title", ""))] or windows
+                if 0 <= idx < len(b_wins):
+                    return action_focus_window({"id": b_wins[idx].get("id", ""), "title": b_wins[idx].get("title", "")})
+            return {"ok": False, "error": "switch_tab fallback could not find a matching browser window."}
         with BROWSER_SESSION._lock:
             _, pages = BROWSER_SESSION._ensure_open(headless=True)
             if action == "list_tabs":
@@ -2841,9 +2865,51 @@ def action_focus_window(body: Dict[str, Any]) -> Dict[str, Any]:
     cfg = ensure_config()
     cmd = ["wmctrl", "-i", "-a", win_id] if win_id else ["wmctrl", "-a", title]
     proc = subprocess.run(cmd, env=gui_env(cfg), capture_output=True, text=True, timeout=5)
-    if proc.returncode != 0:
-        return {"ok": False, "error": proc.stderr.strip() or f"Could not focus window '{win_id or title}'"}
-    return {"ok": True, "focused": win_id or title}
+    if proc.returncode == 0:
+        return {"ok": True, "focused": win_id or title}
+
+    # Fuzzy fallback for long browser titles containing em-dashes or changing suffixes
+    if not win_id and title:
+        windows, _ = get_windows_list(cfg)
+        if windows:
+            title_l = title.lower()
+            parts = [p.strip().lower() for p in re.split(r"[—–|\-]", title) if len(p.strip()) >= 3]
+            q_tokens = [t for t in re.split(r"[\s—–|\-._]+", title_l) if len(t) >= 3]
+            best_win: Optional[Dict[str, str]] = None
+            best_score = 0
+            for w in windows:
+                wt = str(w.get("title") or "").lower()
+                if not wt:
+                    continue
+                score = 0
+                if title_l in wt or wt in title_l:
+                    score = 100
+                elif any(p in wt for p in parts):
+                    score = 60 + max((len(p) for p in parts if p in wt), default=0)
+                elif q_tokens:
+                    hits = sum(1 for tok in q_tokens if tok in wt)
+                    if hits > 0:
+                        score = hits * 15
+                if score > best_score:
+                    best_score = score
+                    best_win = w
+            if best_win and best_score >= 15 and best_win.get("id"):
+                fb_proc = subprocess.run(
+                    ["wmctrl", "-i", "-a", best_win["id"]],
+                    env=gui_env(cfg),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if fb_proc.returncode == 0:
+                    return {
+                        "ok": True,
+                        "focused": best_win.get("title") or best_win["id"],
+                        "id": best_win["id"],
+                        "method": "fuzzy_title_match",
+                    }
+
+    return {"ok": False, "error": proc.stderr.strip() or f"Could not focus window '{win_id or title}'"}
 
 
 def action_window_control(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -3001,12 +3067,14 @@ def action_close_app(body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_volume(body: Dict[str, Any]) -> Dict[str, Any]:
-    action = str(body.get("action") or "").strip().lower()
-    if action not in ("up", "down", "mute", "unmute", "toggle", "set"):
-        return {"ok": False, "error": "action must be one of: up, down, mute, unmute, toggle, set"}
+    action = str(body.get("action") or "get").strip().lower()
+    if action not in ("get", "status", "up", "down", "mute", "unmute", "toggle", "set"):
+        return {"ok": False, "error": "action must be one of: get, up, down, mute, unmute, toggle, set"}
 
     if IS_WINDOWS:
         try:
+            if action in ("get", "status"):
+                return {"ok": True, "action": "get", "volume": "unknown (Windows)", "mute": ""}
             import ctypes
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
             VK_MUTE, VK_DOWN, VK_UP = 0xAD, 0xAE, 0xAF
@@ -3029,6 +3097,26 @@ def action_volume(body: Dict[str, Any]) -> Dict[str, Any]:
     env = gui_env()
     sink = "@DEFAULT_SINK@"
     raw_val = body.get("value")
+
+    if action in ("get", "status"):
+        vol_out = ""
+        mute_out = ""
+        try:
+            v = subprocess.run(["pactl", "get-sink-volume", sink], env=env, capture_output=True, text=True, timeout=3)
+            vol_out = v.stdout.splitlines()[0].strip() if v.stdout else ""
+            m = subprocess.run(["pactl", "get-sink-mute", sink], env=env, capture_output=True, text=True, timeout=3)
+            mute_out = m.stdout.strip()
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to read volume: {exc}"}
+        pct_match = re.search(r"(\d{1,3})%", vol_out)
+        return {
+            "ok": True,
+            "action": "get",
+            "volume": vol_out,
+            "percent": int(pct_match.group(1)) if pct_match else None,
+            "mute": mute_out,
+            "muted": "yes" in mute_out.lower(),
+        }
 
     if action == "up":
         step = max(1, min(50, int(raw_val))) if raw_val is not None else 10
@@ -3665,6 +3753,22 @@ def action_move_path(body: Dict[str, Any]) -> Dict[str, Any]:
     src_path, err1 = resolve_path(raw_src, require_home=True, cfg=cfg)
     if err1 or src_path is None:
         return {"ok": False, "error": err1 or "Invalid src path"}
+    is_bare_src = "/" not in raw_src and "\\" not in raw_src
+    if not src_path.exists() and is_bare_src:
+        found = action_find_files({"root": "~", "query": raw_src, "max_results": 8})
+        auto_hit = found.get("auto_open_candidate") if isinstance(found, dict) else None
+        matches = found.get("files") if isinstance(found, dict) and isinstance(found.get("files"), list) else []
+        if auto_hit:
+            src_path = Path(str(auto_hit))
+        elif len(matches) == 1:
+            src_path = Path(str(matches[0]["path"]))
+        elif len(matches) > 1:
+            return {
+                "ok": False,
+                "ambiguous_matches": True,
+                "candidates": [m.get("path") for m in matches[:6]],
+                "error": f"Multiple files named '{raw_src}' found. Specify exact 'src' path from candidates.",
+            }
     if not src_path.exists():
         return {"ok": False, "error": f"Source path does not exist: {src_path}"}
 
@@ -3673,9 +3777,14 @@ def action_move_path(body: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": False, "error": "new_name must be a plain filename without path separators."}
         dst_path = src_path.parent / new_name
     elif raw_dst:
-        dst_path, err2 = resolve_path(raw_dst, require_home=True, cfg=cfg)
-        if err2 or dst_path is None:
-            return {"ok": False, "error": err2 or "Invalid dst path"}
+        is_bare_dst = "/" not in raw_dst and "\\" not in raw_dst and not raw_dst.startswith("~")
+        if is_bare_dst and is_bare_src:
+            # Rename inside the discovered file's own folder instead of moving to ~/
+            dst_path = src_path.parent / raw_dst
+        else:
+            dst_path, err2 = resolve_path(raw_dst, require_home=True, cfg=cfg)
+            if err2 or dst_path is None:
+                return {"ok": False, "error": err2 or "Invalid dst path"}
     else:
         return {"ok": False, "error": "Provide either 'dst' or 'new_name'."}
 

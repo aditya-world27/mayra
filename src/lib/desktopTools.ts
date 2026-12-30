@@ -574,13 +574,13 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "desktop_volume",
     description:
-      "Control Kali Linux desktop speaker volume via pactl (up, down, mute, unmute, toggle, or set percentage 0-150).",
+      "Control or read Kali Linux desktop speaker volume via pactl (get, up, down, mute, unmute, toggle, or set percentage 0-150).",
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
-          description: "One of: up, down, mute, unmute, toggle, set",
+          description: "One of: get, up, down, mute, unmute, toggle, set",
         },
         value: {
           type: Type.NUMBER,

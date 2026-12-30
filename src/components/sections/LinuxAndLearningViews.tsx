@@ -532,13 +532,18 @@ export const LinuxDesktopCenterView: React.FC<LinuxDesktopCenterProps> = ({ onLo
       {toolRegistry && (
         <div className="mayra-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-bold flex items-center gap-1.5">
+            <div className="space-y-0.5">
+              <h3 className="text-sm font-bold flex flex-wrap items-center gap-2">
                 <Shield className="w-4 h-4" style={{ color: "var(--m-accent)" }} />
-                <span>Linux Desktop Tool Registry</span>
+                <span>Linux Desktop Tool Registry (Server Host Check)</span>
+                {desktopSnap.status === "connected" && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded border border-emerald-400/50 bg-emerald-500/15 text-emerald-300">
+                    Your Kali PC Helper IS Connected
+                  </span>
+                )}
               </h3>
               <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
-                Detected {toolRegistry.installedCount}/{toolRegistry.totalCount} host utilities · Desktop: {toolRegistry.desktopSession}
+                Detected {toolRegistry.installedCount}/{toolRegistry.totalCount} utilities on the MAYRA backend server host (Desktop: {toolRegistry.desktopSession}). When hosted in the cloud, &quot;Missing&quot; here is normal — your real Kali PC tools run via local <code className="font-mono-tabular">mayra_desktop.py</code>.
               </p>
             </div>
             <button

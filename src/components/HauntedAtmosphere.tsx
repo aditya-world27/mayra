@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ShieldAlert, Volume2, X } from "lucide-react";
+import { ShieldAlert, Skull, Volume2, X, Zap } from "lucide-react";
+import { playCreepyLaughter, playHorrorScream, playJumpscareSound } from "../lib/hauntedAudio";
 
 interface HauntedAtmosphereProps {
   active: boolean;
@@ -34,16 +35,19 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
   onExitHunter,
 }) => {
   const [scareVisible, setScareVisible] = useState(false);
+  const [localScareNonce, setLocalScareNonce] = useState(0);
+
+  const effectiveScareTrigger = scareTrigger + localScareNonce;
 
   useEffect(() => {
-    if (!active || jumpscareOff || scareTrigger <= 0) {
+    if (!active || jumpscareOff || effectiveScareTrigger <= 0) {
       setScareVisible(false);
       return;
     }
     setScareVisible(true);
-    const id = window.setTimeout(() => setScareVisible(false), 520);
+    const id = window.setTimeout(() => setScareVisible(false), 540);
     return () => window.clearTimeout(id);
-  }, [active, jumpscareOff, scareTrigger]);
+  }, [active, jumpscareOff, effectiveScareTrigger]);
 
   const bloodDrips = useMemo(
     () =>
@@ -72,7 +76,7 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
 
   if (!active) return null;
 
-  const scareSrc = SCARE_IMAGES[Math.abs(scareImageIndex) % SCARE_IMAGES.length];
+  const scareSrc = SCARE_IMAGES[Math.abs(scareImageIndex + localScareNonce) % SCARE_IMAGES.length];
 
   return (
     <>
@@ -152,7 +156,7 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
       {/* Sudden crisp jumpscare pop (fast strike, zero slow-motion, pointer-events-none) */}
       {scareVisible && !jumpscareOff && (
         <div
-          key={`scare-${scareTrigger}`}
+          key={`scare-${effectiveScareTrigger}`}
           className="fixed inset-0 pointer-events-none z-[75] flex items-center justify-center bg-black/45"
           style={{
             animation: reduceFlashing
@@ -220,6 +224,36 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           }`}
         >
           Reduce Flash: {reduceFlashing ? "ON" : "OFF"}
+        </button>
+        <button
+          type="button"
+          onClick={() => playCreepyLaughter(0.88)}
+          className="px-2 py-0.5 rounded border border-rose-400/40 bg-rose-500/15 hover:bg-rose-500/30 text-rose-100 text-[10px] font-semibold cursor-pointer"
+          title="Play creepy ghost laughter (Hasi)"
+        >
+          Hasi
+        </button>
+        <button
+          type="button"
+          onClick={() => playHorrorScream(0.9)}
+          className="px-2 py-0.5 rounded border border-rose-400/50 bg-rose-600/25 hover:bg-rose-600/45 text-rose-50 text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+          title="Play horror scream / shriek (Cheekh)"
+        >
+          <Skull className="w-3 h-3" />
+          <span>Cheekh</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            playJumpscareSound(0.92);
+            playHorrorScream(0.75);
+            if (!jumpscareOff) setLocalScareNonce((n) => n + 1);
+          }}
+          className="px-2 py-0.5 rounded border border-amber-400/50 bg-amber-500/20 hover:bg-amber-500/35 text-amber-100 text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+          title="Trigger sudden jumpscare + scream"
+        >
+          <Zap className="w-3 h-3" />
+          <span>Scare</span>
         </button>
         <button
           type="button"
