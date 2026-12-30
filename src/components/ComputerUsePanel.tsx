@@ -2,6 +2,9 @@ import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardCopy,
+  Download,
+  FileText,
   Hand,
   History,
   Monitor,
@@ -9,6 +12,7 @@ import {
   OctagonX,
   Pause,
   Play,
+  RotateCcw,
   Save,
   ShieldAlert,
   Square,
@@ -17,6 +21,11 @@ import {
 import {
   computerUseEngine,
   ComputerUseSnapshot,
+  ComputerUseTaskRecord,
+  generateTaskReport,
+  previewWorkflowPermissions,
+  SavedVisualWorkflow,
+  SmartTaskReport,
 } from "../lib/computerUseEngine";
 import { isCategoryAlwaysAllowed } from "../lib/permissionPrefs";
 
@@ -39,6 +48,29 @@ export const ComputerUsePanel: React.FC<ComputerUsePanelProps> = ({
   const [goalInput, setGoalInput] = useState("");
   const [maxSteps, setMaxSteps] = useState(5);
   const [workflowName, setWorkflowName] = useState("");
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
+  const [previewWorkflow, setPreviewWorkflow] = useState<SavedVisualWorkflow | null>(null);
+  const [activeReport, setActiveReport] = useState<SmartTaskReport | null>(null);
+  const [copiedReport, setCopiedReport] = useState(false);
+
+  const openTaskReport = (rec: ComputerUseTaskRecord) => {
+    setActiveReport(generateTaskReport(rec));
+    setCopiedReport(false);
+  };
+
+  const handleDownloadReport = (rep: SmartTaskReport) => {
+    try {
+      const blob = new Blob([rep.markdown], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mayra-task-report-${rep.taskId}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore download errors
+    }
+  };
 
   useEffect(() => {
     computerUseEngine.attachEmergencyHotkey();
@@ -249,6 +281,19 @@ export const ComputerUsePanel: React.FC<ComputerUsePanelProps> = ({
 
             <button
               type="button"
+              onClick={async () => {
+                const res = await computerUseEngine.undoLastReversibleAction();
+                setRollbackNotice(res.message);
+              }}
+              className="mayra-panel px-3 py-1.5 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              title="Undo last reversible desktop action (Feature A)"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Undo Last</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => computerUseEngine.emergencyStop()}
               className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer ml-auto"
             >
@@ -256,6 +301,12 @@ export const ComputerUsePanel: React.FC<ComputerUsePanelProps> = ({
               <span>Emergency Stop</span>
             </button>
           </div>
+          {rollbackNotice && (
+            <div className="text-[11px] px-2.5 py-1.5 rounded border border-sky-400/30 bg-sky-500/10 text-sky-200 flex items-center justify-between gap-2">
+              <span>{rollbackNotice}</span>
+              <button type="button" onClick={() => setRollbackNotice(null)} className="text-[10px] underline cursor-pointer">Dismiss</button>
+            </div>
+          )}
 
           {/* Progress Bar & Active Step */}
           <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: "var(--m-border)" }}>
@@ -403,23 +454,53 @@ export const ComputerUsePanel: React.FC<ComputerUsePanelProps> = ({
                     <button
                       type="button"
                       disabled={isRunning}
-                      onClick={() =>
-                        void computerUseEngine.startTask({
-                          goal: wf.goal,
-                          maxSteps: wf.actions.length,
-                          presetActions: wf.actions,
-                          getHeaders,
-                        })
-                      }
+                      onClick={() => setPreviewWorkflow(wf)}
                       className="mayra-accent-btn px-2 py-1 text-[10px] font-semibold cursor-pointer disabled:opacity-40"
                     >
-                      Replay
+                      Preview &amp; Replay
                     </button>
                     <button
                       type="button"
                       onClick={() => computerUseEngine.deleteWorkflow(wf.id)}
                       className="mayra-panel p-1 text-rose-400 cursor-pointer"
                       aria-label={`Delete workflow ${wf.name}`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Resumable Task Checkpoints (Feature B) */}
+          {snap.checkpoints.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: "var(--m-border)" }}>
+              <div className="text-[11px] font-semibold" style={{ color: "var(--m-muted)" }}>
+                Saved Checkpoints ({snap.checkpoints.length}) — Resume safely
+              </div>
+              {snap.checkpoints.slice(0, 3).map((cp) => (
+                <div key={cp.id} className="rounded-lg border border-amber-400/25 bg-amber-500/5 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium" style={{ color: "var(--m-text)" }}>{cp.goal}</div>
+                    <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>
+                      Next step {cp.nextStep}/{cp.maxSteps} · {cp.reason}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => void computerUseEngine.resumeFromCheckpoint(cp.id, getHeaders)}
+                      className="mayra-accent-btn px-2 py-0.5 text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                    >
+                      Resume
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => computerUseEngine.deleteCheckpoint(cp.id)}
+                      className="mayra-panel p-1 text-rose-400 cursor-pointer"
+                      aria-label="Delete checkpoint"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -439,9 +520,19 @@ export const ComputerUsePanel: React.FC<ComputerUsePanelProps> = ({
                 <div key={h.id} className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium truncate" style={{ color: "var(--m-text)" }}>{h.goal}</span>
-                    <span className="text-[10px] uppercase shrink-0" style={{ color: "var(--m-muted)" }}>
-                      {h.status} · {h.mode === "helper" ? "OS" : "preview"}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[10px] uppercase" style={{ color: "var(--m-muted)" }}>
+                        {h.status} · {h.mode === "helper" ? "OS" : "preview"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openTaskReport(h)}
+                        className="mayra-panel px-1.5 py-0.5 text-[10px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <FileText className="w-2.5 h-2.5" />
+                        <span>Report</span>
+                      </button>
+                    </div>
                   </div>
                   <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>
                     {h.steps.length} step(s) · {new Date(h.startedAt).toLocaleString()}
@@ -452,6 +543,106 @@ export const ComputerUsePanel: React.FC<ComputerUsePanelProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Feature I: Workflow Permission Preview Modal */}
+      {previewWorkflow && (() => {
+        const preview = previewWorkflowPermissions(previewWorkflow.actions);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+            <div className="mayra-card max-w-md w-full p-5 space-y-3 border border-sky-400/40">
+              <div className="flex items-center gap-2 text-sm font-bold" style={{ color: "var(--m-text)" }}>
+                <ShieldAlert className="w-4 h-4 text-sky-400" />
+                <span>Workflow Permission Preview: {previewWorkflow.name}</span>
+              </div>
+              <p className="text-xs" style={{ color: "var(--m-muted)" }}>{preview.summary}</p>
+              <div className="mayra-panel p-3 space-y-1.5 text-[11px]">
+                <div><strong>Steps:</strong> {preview.totalSteps} ({preview.actionTypes.join(", ")})</div>
+                <div><strong>Local Helper Required:</strong> {preview.requiresHelper ? "Yes" : "No"}</div>
+                {preview.apps.length > 0 && <div><strong>Apps/Windows:</strong> {preview.apps.join(", ")}</div>}
+                {preview.urls.length > 0 && <div><strong>URLs:</strong> {preview.urls.join(", ")}</div>}
+                {preview.riskySteps.length > 0 && (
+                  <div className="text-amber-300">
+                    <strong>Sensitive steps (will ask confirm):</strong>{" "}
+                    {preview.riskySteps.map((r) => `#${r.step} ${r.type}`).join(", ")}
+                  </div>
+                )}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPreviewWorkflow(null)}
+                  className="mayra-panel px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const wf = previewWorkflow;
+                    setPreviewWorkflow(null);
+                    void computerUseEngine.startTask({
+                      goal: wf.goal,
+                      maxSteps: wf.actions.length,
+                      presetActions: wf.actions,
+                      getHeaders,
+                    });
+                  }}
+                  className="mayra-accent-btn px-3.5 py-1.5 text-xs font-bold cursor-pointer"
+                >
+                  Confirm &amp; Replay
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Feature J: Smart Task Report Modal */}
+      {activeReport && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="mayra-card max-w-xl w-full p-5 space-y-3 border border-emerald-400/30 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-bold" style={{ color: "var(--m-text)" }}>
+                Smart Task Report
+              </h4>
+              <button type="button" onClick={() => setActiveReport(null)} className="mayra-panel px-2 py-1 text-xs cursor-pointer">
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-[11px]">
+              <div className="mayra-panel p-2"><div className="opacity-70">Completed</div><div className="font-bold">{activeReport.completedCount}</div></div>
+              <div className="mayra-panel p-2"><div className="opacity-70">Verified</div><div className="font-bold text-emerald-300">{activeReport.verifiedCount}</div></div>
+              <div className="mayra-panel p-2"><div className="opacity-70">Blocked</div><div className="font-bold text-amber-300">{activeReport.blockedCount}</div></div>
+              <div className="mayra-panel p-2"><div className="opacity-70">Failed</div><div className="font-bold text-rose-300">{activeReport.failedCount}</div></div>
+              <div className="mayra-panel p-2"><div className="opacity-70">Rolled Back</div><div className="font-bold text-sky-300">{activeReport.rolledBackCount}</div></div>
+            </div>
+            <pre className="mayra-panel p-3 text-[11px] font-mono overflow-auto flex-1 whitespace-pre-wrap">
+              {activeReport.markdown}
+            </pre>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(activeReport.markdown);
+                  setCopiedReport(true);
+                }}
+                className="mayra-panel px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <ClipboardCopy className="w-3.5 h-3.5" />
+                <span>{copiedReport ? "Copied!" : "Copy Markdown"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadReport(activeReport)}
+                className="mayra-accent-btn px-3.5 py-1.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export .md</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

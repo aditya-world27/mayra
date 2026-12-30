@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ClientActionPayload } from "../types/mayra";
 import { isCapacitorAndroid, resolveApiUrl } from "./mobileRuntime";
+import { logMayraIssue } from "./mayraIssuesLog";
 
 const STORAGE_URL_KEY = "mayra_desktop_helper_url_v1";
 const STORAGE_TOKEN_KEY = "mayra_desktop_helper_token_v1";
@@ -121,6 +122,7 @@ export interface DesktopCallResult<T = Record<string, unknown>> {
   unauthorized?: boolean;
   stopped?: boolean;
   cancelled?: boolean;
+  duplicate?: boolean;
   error?: string;
   data?: T & Record<string, unknown>;
 }
@@ -147,6 +149,38 @@ let activityLogger: ActivityLogger | null = null;
 let authHeadersGetter: AuthHeadersGetter | null = null;
 let activeControllers = new Set<AbortController>();
 const listeners = new Set<(snap: DesktopBridgeSnapshot) => void>();
+const recentToolCalls = new Map<string, number>();
+const DUPLICATE_CALL_WINDOW_MS = 2200;
+
+function isDuplicateDesktopCall(endpoint: string, body: Record<string, unknown>): boolean {
+  // Never block read-only health/state polling or screenshots
+  if (
+    endpoint === "/screen_read" ||
+    endpoint === "/screen_context" ||
+    endpoint === "/voice/state" ||
+    endpoint === "/list_windows" ||
+    endpoint === "/agent/audit"
+  ) {
+    return false;
+  }
+  const cleanPayload = { ...body };
+  delete cleanPayload._agent_task_id;
+  delete cleanPayload._agent_step;
+  const sig = `${endpoint}::${JSON.stringify(cleanPayload)}`;
+  const now = Date.now();
+  const prev = recentToolCalls.get(sig);
+  // Prune stale entries lightly
+  if (recentToolCalls.size > 40) {
+    for (const [k, ts] of recentToolCalls.entries()) {
+      if (now - ts > DUPLICATE_CALL_WINDOW_MS * 2) recentToolCalls.delete(k);
+    }
+  }
+  if (prev && now - prev < DUPLICATE_CALL_WINDOW_MS) {
+    return true;
+  }
+  recentToolCalls.set(sig, now);
+  return false;
+}
 
 function readUrl(): string {
   if (typeof window === "undefined") return DEFAULT_BASE_URL;
@@ -615,11 +649,17 @@ function isDestructiveOrOverwriteAction(path: string, body: Record<string, unkno
 export async function callDesktopHelper<T = Record<string, unknown>>(
   path: string,
   body: Record<string, unknown> = {},
-  options?: { skipConfirm?: boolean; timeoutMs?: number; silent?: boolean }
+  options?: { skipConfirm?: boolean; timeoutMs?: number; silent?: boolean; allowDuplicate?: boolean }
 ): Promise<DesktopCallResult<T>> {
   const normPath = path.startsWith("/") ? path : `/${path}`;
   const baseUrl = readUrl();
   const token = readToken();
+
+  if (!options?.allowDuplicate && isDuplicateDesktopCall(normPath, body || {})) {
+    const msg = `Blocked duplicate tool call (${normPath}) within ${DUPLICATE_CALL_WINDOW_MS}ms.`;
+    logDesktopEvent(`Duplicate blocked: ${normPath}`, msg, "restricted");
+    return { ok: false, duplicate: true, error: msg };
+  }
 
   if (readStopped()) {
     const msg = "Desktop Helper is disabled by Emergency Stop. Click Resume Bridge to re-enable.";
@@ -631,6 +671,13 @@ export async function callDesktopHelper<T = Record<string, unknown>>(
     const msg = `Desktop Helper token is missing.\n${DESKTOP_OFFLINE_INSTALL_GUIDE}`;
     updateSnapshot({ status: "unauthorized", lastError: "Desktop Helper token is empty." });
     logDesktopEvent(`Token missing: ${normPath}`, "Desktop Helper token not configured", "restricted");
+    logMayraIssue({
+      command: `${normPath} ${JSON.stringify(body || {}).slice(0, 120)}`,
+      step: normPath,
+      error: "Desktop Helper token is missing.",
+      status: "blocked",
+      source: "desktopBridge",
+    });
     return { ok: false, unauthorized: true, offline: true, error: msg };
   }
 
@@ -708,12 +755,26 @@ export async function callDesktopHelper<T = Record<string, unknown>>(
       const errMsg = json.error || "Invalid X-Mayra-Token. Check: cat ~/.config/mayra/token";
       updateSnapshot({ status: "unauthorized", lastError: errMsg });
       logDesktopEvent(`Desktop ${normPath}`, errMsg, "restricted");
+      logMayraIssue({
+        command: `${normPath} ${JSON.stringify(requestBody).slice(0, 120)}`,
+        step: normPath,
+        error: errMsg,
+        status: "blocked",
+        source: "desktopBridge",
+      });
       return { ok: false, unauthorized: true, error: errMsg, data: json };
     }
 
     if (!res.ok || json.ok === false) {
       const errMsg = json.error || `Desktop helper returned HTTP ${res.status}`;
       logDesktopEvent(`Desktop ${normPath}`, errMsg, res.status === 403 ? "restricted" : "error");
+      logMayraIssue({
+        command: `${normPath} ${JSON.stringify(requestBody).slice(0, 120)}`,
+        step: normPath,
+        error: errMsg,
+        status: res.status === 403 ? "blocked" : "open",
+        source: "desktopBridge",
+      });
       return { ok: false, error: errMsg, data: json };
     }
 
@@ -752,6 +813,15 @@ export async function callDesktopHelper<T = Record<string, unknown>>(
       checkedAt: Date.now(),
     });
     logDesktopEvent(`Offline: ${normPath}`, rawMsg, "error");
+    if (!options?.silent) {
+      logMayraIssue({
+        command: `${normPath} ${JSON.stringify(requestBody).slice(0, 120)}`,
+        step: normPath,
+        error: errMsg,
+        status: "open",
+        source: "desktopBridge",
+      });
+    }
     return { ok: false, offline: true, error: errMsg };
   }
 }
@@ -1089,6 +1159,7 @@ export const AGENT_TOOL_TIERS: Record<string, AgentTier> = {
   desktop_type_text: 2,
   desktop_press_key: 2,
   desktop_click: 2,
+  desktop_scroll: 1,
   desktop_browser_task: 1,
   desktop_automation_routines: 2,
   desktop_clipboard_write: 2,
@@ -1155,6 +1226,7 @@ const TOOL_TO_ENDPOINT: Record<string, string> = {
   desktop_type_text: "/type_text",
   desktop_press_key: "/press_key",
   desktop_click: "/mouse_click",
+  desktop_scroll: "/scroll",
   desktop_browser_task: "/browser_task",
   desktop_automation_routines: "/automation/routines",
   desktop_list_windows: "/list_windows",
@@ -1313,8 +1385,21 @@ export async function executeDesktopToolCall(
     }
   }
 
+  // For desktop_scroll, capture lightweight pre-scroll OCR text so we can confirm page moved after scrolling.
+  let preScrollOcr: string | null = null;
+  if (endpoint === "/scroll") {
+    const preCap = await callDesktopHelper<ScreenContextCaptureResult>(
+      "/screen_read",
+      { include_image: false },
+      { skipConfirm: true, silent: true, timeoutMs: 8000, allowDuplicate: true }
+    );
+    if (preCap.ok) {
+      preScrollOcr = String(preCap.data?.text || "").trim().slice(0, 600);
+    }
+  }
+
   const res = await callDesktopHelper<Record<string, unknown>>(endpoint, payload, {
-    skipConfirm: Boolean(agentMeta?.skipConfirm),
+    skipConfirm: Boolean(agentMeta?.skipConfirm || endpoint === "/scroll"),
   });
 
   if (!res.ok) {
@@ -1349,6 +1434,36 @@ export async function executeDesktopToolCall(
   const data = { ...(res.data || {}) };
   let screenshotBase64: string | undefined;
   let screenshotMime: string | undefined;
+
+  if (endpoint === "/scroll") {
+    await new Promise((r) => setTimeout(r, 220));
+    const postCap = await callDesktopHelper<ScreenContextCaptureResult>(
+      "/screen_read",
+      { include_image: true },
+      { skipConfirm: true, silent: true, timeoutMs: 12000, allowDuplicate: true }
+    );
+    if (postCap.ok) {
+      const postOcr = String(postCap.data?.text || "").trim().slice(0, 600);
+      if (preScrollOcr !== null) {
+        data.scroll_verified = postOcr !== preScrollOcr;
+        data.scroll_check_note =
+          postOcr !== preScrollOcr
+            ? "Screen content changed after scrolling."
+            : "Screen text appeared unchanged after scrolling — try a larger amount or focus the scrollable pane.";
+      } else {
+        data.scroll_verified = true;
+        data.scroll_check_note = "Post-scroll screenshot captured.";
+      }
+      if (typeof postCap.data?.image_base64 === "string" && postCap.data.image_base64) {
+        screenshotBase64 = postCap.data.image_base64;
+        screenshotMime = typeof postCap.data.mime_type === "string" ? postCap.data.mime_type : "image/png";
+      }
+    } else {
+      data.scroll_verified = false;
+      data.scroll_check_note = "helper_screenshot_unavailable";
+    }
+  }
+
   if (
     (endpoint === "/screen_read" ||
       endpoint === "/screen_context" ||
@@ -1449,6 +1564,11 @@ export async function executeDesktopToolCall(
       ? `Scrolled Screen (${String(args.scroll_y)})`
       : `Clicked ${args.target_element ? String(args.target_element) : `(${String(data.x ?? args.x ?? "")}, ${String(data.y ?? args.y ?? "")})`}`;
     subtitle = `Screen pos (${String(data.x ?? "")}, ${String(data.y ?? "")}) · ${String(data.button || "left")}`;
+  } else if (endpoint === "/scroll") {
+    const dir = String(data.direction || args.direction || "down");
+    const ver = data.scroll_verified === true ? "verified moved" : "unconfirmed";
+    title = `Scrolled ${dir}`;
+    subtitle = `${String(data.scroll_check_note || ver)}`;
   } else if (endpoint === "/browser_task") {
     title = `Browser Task: ${String(args.action || "open_url")}`;
     subtitle = String(data.url || args.url || args.query || data.title || "Executed in browser");

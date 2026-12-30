@@ -1,23 +1,36 @@
 # MAYRA AI — Feature Directory
 
-Every feature below references actual source files, UI components, routes, and database tables inspected in this repository.
+Single source of truth for the live feature inventory is **`src/lib/featureRegistry.ts`** (viewable inside Mission Control -> **Feature Registry**).
 
-| Feature | UI Location | Primary Source Files | Backend / Storage | How to Test |
-| --- | --- | --- | --- | --- |
-| **Clap Mode & 5 Activation Modes** | Dashboard → Command Core | `src/components/FridayCommandDeck.tsx`, `src/lib/clapDetector.ts`, `src/App.tsx` | Browser Web Audio API + `localStorage` (`mayra_clap_config_v1`) | Toggle **Clap Mode ON**, allow mic, click **Test Clap**, clap once (or switch to Double Clap / Push-to-Talk / Hybrid). |
-| **Live Voice Conversation (Orb HUD)** | Sidebar → Voice Mode | `src/components/VoiceModeView.tsx`, `src/lib/liveVoiceClient.ts` | WebSocket `/live`, Gemini Live API | Click **Start Voice Mode**, speak, test **Interrupt**, mute/speaker mute, text cue, and chat history sync. |
-| **Greeting, Humor & Emotion Studio** | Settings → Voice Personality | `src/components/VoicePersonalityPanel.tsx`, `src/data/welcomeSentences.ts` | `user_settings` + `localStorage` | Open **Settings → Voice Personality**, toggle Quiet Mode / Humor / Emotion, add a Japanese/Hindi/Hinglish/English line, click **Test Voice**. |
-| **Smart Task Notifications** | Settings → Notifications | `src/components/CustomNotificationsPanel.tsx`, `src/lib/smartNotificationScheduler.ts` | `user_extended_data` + browser Notifications | Create a custom alert, configure Quiet Hours, verify spoken reminder delivery. |
-| **Instant Flipkart/Amazon, Song & App Launcher** | Dashboard → Command Core & Chat | `src/components/FridayCommandDeck.tsx`, `src/App.tsx` (`sendMessage`), `src/lib/directProviderClient.ts` | Client anchor launch + chat history | Type `flipkart pe earbuds search karo` in Chat or use the quick launcher box. |
-| **AI Provider Manager & BYOK Vault** | Settings → AI Providers | `src/components/ProviderManagerPanel.tsx`, `server/providerManager.ts`, `server/security.ts` | `user_secrets`, `user_settings` | Add a key or select Ollama/Gemini/Groq/OpenRouter, toggle Free-only vs Paid opt-in. |
-| **Linux Desktop Tool Registry** | Sidebar → Linux Desktop | `src/components/sections/LinuxAndLearningViews.tsx`, `server.ts` | `GET /api/desktop/tools/registry` | Open **Linux Desktop**, inspect Ready/Missing tool badges and click **Rescan**. |
-| **Linux Desktop Automation** | Sidebar → Linux Desktop / Helper Card | `src/components/DesktopHelperCard.tsx`, `server/desktopControl.ts`, `desktop-helper/mayra_desktop.py` | `POST /api/desktop/app`, `/api/desktop/media`, `/api/desktop/command`, local `:8765` | Start desktop helper (`bash install.sh`), auto-pair token, test app open & media controls. |
-| **Browser Automation** | Chat tools & Agent Mode | `server/browserAgent.ts`, `src/components/AgentModeModal.tsx` | SSRF-validated HTTP reader + Playwright action runner | Ask MAYRA to open/summarize a public HTTPS webpage. |
-| **ChatGPT-Style Chat History** | Sidebar → Chats / History | `src/components/Sidebar.tsx`, `src/components/ChatView.tsx`, `src/lib/chatExport.ts` | `chat_sessions`, `conversation_messages`, `conversation_folders`, `projects` | Create, rename, pin, search, archive, trash/restore, and export conversations. |
-| **Easy Login + Local Fallback + Quick PIN** | Auth Modal | `src/components/AuthModal.tsx`, `src/lib/authContext.tsx`, `src/lib/localAuthStore.ts`, `server/authRoutes.ts` | `users`, `auth_sessions` (PostgreSQL) or salted SHA-256 `localStorage` | Sign up with optional 4–6 digit Quick PIN, test Remember login, or click **Use Local** when DB is offline. |
-| **1-Click Desktop App Install (PWA + Launchers)** | Top Bar → Install | `src/components/PWAInstallButton.tsx`, `src/lib/desktopLauncherDownload.ts`, `public/manifest.webmanifest`, `public/sw.js` | Client Blob download + Service Worker | Click **Install** in the top bar; install natively or download Windows `.bat` / Linux `.sh`. |
-| **System Center & Health** | Sidebar → System Center | `src/components/SystemCenterView.tsx` | `/api/health`, `/api/system/stats` | Open **System Center** to review live server, DB, and provider status. |
-| **Command Palette** | Global shortcut / Top Bar | `src/components/CommandPaletteModal.tsx` | Client navigation & actions | Open palette and jump to any module or trigger quick commands. |
-| **Plugin Ecosystem** | Sidebar → Plugins | `src/plugins/registry.ts`, `src/plugins/customLoader.ts`, `src/components/plugins/` | Workspace APIs & local tool bridges | Browse built-in plugins and verify permissions. |
-| **Google Workspace Integration** | Sidebar → Workspace panels | `src/components/GoogleWorkspacePanel.tsx`, `src/components/google/*`, `server/workspaceRoutes.ts` | OAuth bearer headers (client-side token flow) | Connect Google Workspace in Settings and inspect Drive/Gmail/Calendar/Tasks. |
-| **Model Compare & Prompt Library** | Chat toolbar | `src/components/ModelCompareModal.tsx`, `src/components/PromptLibraryModal.tsx` | Active provider routes | Compare outputs side-by-side or insert saved prompts. |
+## Architecture Overview
+- **Frontend**: React 19 + TypeScript + Tailwind CSS v4 (Vite)
+- **Backend**: Express + WebSocket (`server.ts`)
+- **Database**: PostgreSQL / Drizzle (optional) + encrypted local fallback vault
+- **Desktop Helper**: Python (`desktop-helper/mayra_desktop.py`, Kali Linux & Windows aware)
+
+## Core Feature Groups
+1. **Core Preserved Systems** (`core_*`): Custom AI Cursor, Virtual Keyboard, 15+ Multi-Language Voice Engine, Live Voice WS, Always-Allow Permission Prefs, Smart Web Showcase, Desktop Helper Bridge, Memory & History.
+2. **Computer Use Engine** (`cu_*`): 30-item Perception → Reasoning → Action → Verification loop with live screen share, AI cursor highlights, duplicate-action guard, 2/3 retry limit, Emergency Stop (`Ctrl+Shift+Esc`), pause/resume, manual takeover, saved visual workflows, **Checkpoints (B)**, **Recovery Strategy Hints (F)**, **Workflow Permission Preview (I)**, and **Smart Task Reports (J)**.
+3. **A. Desktop Automation**: App launcher, window control, smart folder organize (dry-run + undo), Hinglish/fuzzy file search, secret-filtered clipboard intelligence, **Smart Task Rollback (A)**, and **Smart File Change Monitor (E)**.
+4. **B. AI Vision**: Screen context, UI element location, OCR extraction, error dialog diagnosis, pixel-diff verification, phone webcam bridge, Wikimedia visual explainers, and **Webcam Hand Gesture Control (MediaPipe CPU)**.
+5. **C. Voice & Interaction**: Strict language lock, voice previews, barge-in, speed/pitch/volume controls, honest TTS fallback banner, anti-freeze watchdog, **Hunter Mode safety controls** (warning modal, volume cap, reduce flashing, instant `Esc` exit), wake-word + push-to-talk (browser implemented; offline local Vosk/openWakeWord optional).
+6. **D. Productivity**: CSV/Spreadsheet analyzer, daily briefing, relevance-ranked smart memory, grounded web research, multi-agent DAG, 1,000+ Power Deck tools, Google Workspace OAuth, **Offline TF-IDF Local Knowledge Search (D)**, and simulated floating virtual workspace panels.
+7. **E. System Intelligence & Providers**: Diagnostics scan with **real CPU, RAM & disk (`fs.statfsSync`) metrics (G)**, self-healing engine, self-doctor auto-fixer, **MAYRA Issues secret-redacted report page**, **AI Usage & Estimated Cost Tracker with paid→free fallback (H)**, OS capability detection, and hardened auth/security.
+
+## New / Upgraded API Routes
+- `GET /api/providers/usage-costs` — secret-free usage/cost summary (Free & Local = `$0.00`)
+- `POST /api/providers/usage-costs/reset` — clears estimated cost ledger (auth/loopback gated)
+- `GET /api/diagnostics/scan` — includes `cpuLoadPct`, `memUsedPct`, `diskFreeGb`, `diskTotalGb`, `diskUsedPct`, `recommendations`
+- `POST /files/watch_snapshot` (Desktop Helper, Tier 0 read-only) — home-scoped folder snapshot for change monitoring
+
+## Running Verification Tests
+```bash
+npx tsx scripts/test-audit-upgrades.ts
+npx tsx scripts/test-mayra-upgrades.ts
+npx tsx scripts/verify-system.ts
+npx tsx scripts/test-phase4-features.ts
+python3 scripts/test_desktop_helper.py
+python3 -m py_compile desktop-helper/mayra_desktop.py
+npx tsc --noEmit
+npm run build
+```

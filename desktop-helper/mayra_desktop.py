@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import difflib
 import hmac
 import json
 import logging
@@ -1623,17 +1624,77 @@ class ClipboardService:
             self.reload_event.wait(2.0)
 
 
+def _set_x11_clipboard_raw(text: str, env: Dict[str, str]) -> bool:
+    if shutil.which("xclip"):
+        proc = subprocess.run(
+            ["xclip", "-selection", "clipboard"],
+            input=text,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    if shutil.which("xsel"):
+        proc = subprocess.run(
+            ["xsel", "--clipboard", "--input"],
+            input=text,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    return False
+
+
+def _get_x11_clipboard_raw(env: Dict[str, str]) -> Optional[str]:
+    try:
+        if shutil.which("xclip"):
+            proc = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-o"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+        if shutil.which("xsel"):
+            proc = subprocess.run(
+                ["xsel", "--clipboard", "--output"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+    except Exception:
+        return None
+    return None
+
+
 def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
     text = str(body.get("text") or "")
     if not text:
         return {"ok": False, "error": "Missing required field: text"}
+    press_enter = bool(body.get("press_enter", False))
+    force_paste = bool(body.get("use_clipboard", False))
 
     if IS_WINDOWS:
         try:
             from pynput import keyboard  # type: ignore
             ctrl = keyboard.Controller()
             ctrl.type(text)
-            return {"ok": True, "typed_chars": len(text)}
+            if press_enter:
+                ctrl.tap(keyboard.Key.enter)
+            return {
+                "ok": True,
+                "typed_chars": len(text),
+                "method": "pynput",
+                "pressed_enter": press_enter,
+            }
         except Exception as exc:
             return {"ok": False, "error": f"Windows typing failed (install pynput): {exc}"}
 
@@ -1641,16 +1702,73 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": "xdotool is not installed"}
 
     cfg = ensure_config()
-    proc = subprocess.run(
-        ["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", text],
-        env=gui_env(cfg),
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if proc.returncode != 0:
-        return {"ok": False, "error": proc.stderr.strip() or "xdotool type failed"}
-    return {"ok": True, "typed_chars": len(text)}
+    env = gui_env(cfg)
+    active_title = get_active_window_title(cfg)
+    has_non_ascii = any(ord(ch) > 127 for ch in text)
+    use_paste = force_paste or len(text) > 28 or "\n" in text or has_non_ascii
+    method = "xdotool_type"
+
+    if use_paste and (shutil.which("xclip") or shutil.which("xsel")):
+        prev_clip = _get_x11_clipboard_raw(env)
+        if _set_x11_clipboard_raw(text, env):
+            time.sleep(0.05)
+            paste_proc = subprocess.run(
+                ["xdotool", "key", "--clearmodifiers", "ctrl+v"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if paste_proc.returncode == 0:
+                method = "clipboard_paste"
+                # Restore previous clipboard asynchronously so user clipboard isn't clobbered
+                if prev_clip is not None:
+                    def _restore_clip() -> None:
+                        time.sleep(0.35)
+                        try:
+                            _set_x11_clipboard_raw(prev_clip, env)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_restore_clip, daemon=True).start()
+            else:
+                use_paste = False
+        else:
+            use_paste = False
+
+    if method != "clipboard_paste":
+        try:
+            proc = subprocess.run(
+                ["xdotool", "type", "--clearmodifiers", "--delay", "4", "--", text],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            if proc.returncode != 0:
+                return {"ok": False, "error": proc.stderr.strip() or "xdotool type failed"}
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "error": "Typing timed out (install xclip/xsel for instant clipboard paste of long text).",
+            }
+
+    if press_enter:
+        time.sleep(0.06)
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "Return"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    return {
+        "ok": True,
+        "typed_chars": len(text),
+        "method": method,
+        "pressed_enter": press_enter,
+        "active_window_title": active_title,
+    }
 
 
 def action_press_key(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1744,6 +1862,8 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     raw_xp = body.get("x_pct")
     raw_yp = body.get("y_pct")
 
+    scroll_y = int(body.get("scroll_y") or 0)
+
     if raw_xp is not None and raw_yp is not None:
         xp = float(raw_xp)
         yp = float(raw_yp)
@@ -1755,6 +1875,10 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     elif raw_x is not None and raw_y is not None:
         px = max(0, min(sw - 1, int(round(float(raw_x)))))
         py = max(0, min(sh - 1, int(round(float(raw_y)))))
+    elif scroll_y != 0:
+        # Scroll-only calls default cleanly to screen center instead of failing
+        px = sw // 2
+        py = sh // 2
     else:
         return {"ok": False, "error": "Provide either (x, y) pixels or (x_pct, y_pct) coordinates."}
 
@@ -1762,7 +1886,6 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     if button not in ("left", "right", "middle"):
         button = "left"
     clicks = max(1, min(3, int(body.get("clicks") or 1)))
-    scroll_y = int(body.get("scroll_y") or 0)
 
     if IS_WINDOWS:
         try:
@@ -1832,6 +1955,51 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
         "clicks": clicks,
         "scroll_y": scroll_y,
     }
+
+
+def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Dedicated scroll endpoint defaulting to screen center, supporting direction or scroll_y."""
+    cfg = ensure_config()
+    sw, sh = get_screen_size(cfg)
+    direction = str(body.get("direction") or "").strip().lower()
+    amount = max(1, min(20, int(abs(int(body.get("amount") or body.get("scroll_y") or 5)))))
+    raw_scroll_y = body.get("scroll_y")
+
+    if direction == "top":
+        if not IS_WINDOWS and shutil.which("xdotool"):
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "Home"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+            return {"ok": True, "direction": "top", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
+        scroll_y = 15
+    elif direction == "bottom":
+        if not IS_WINDOWS and shutil.which("xdotool"):
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "End"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+            return {"ok": True, "direction": "bottom", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
+        scroll_y = -15
+    elif direction == "up":
+        scroll_y = amount
+    elif direction == "down":
+        scroll_y = -amount
+    elif raw_scroll_y is not None:
+        scroll_y = int(raw_scroll_y)
+    else:
+        scroll_y = -5
+
+    payload: Dict[str, Any] = {"scroll_y": scroll_y}
+    if body.get("x") is not None and body.get("y") is not None:
+        payload["x"] = body.get("x")
+        payload["y"] = body.get("y")
+    elif body.get("x_pct") is not None and body.get("y_pct") is not None:
+        payload["x_pct"] = body.get("x_pct")
+        payload["y_pct"] = body.get("y_pct")
+    else:
+        payload["x"] = sw // 2
+        payload["y"] = sh // 2
+
+    res = action_mouse_click(payload)
+    if res.get("ok"):
+        res["direction"] = direction or ("up" if scroll_y > 0 else "down")
+        res["active_window_title"] = get_active_window_title(cfg)
+    return res
 
 
 class _BrowserHtmlParser(HTMLParser):
@@ -2979,6 +3147,7 @@ ENDPOINT_TIERS: Dict[str, int] = {
     "/list_dir": 0,
     "/read_file": 0,
     "/find_files": 0,
+    "/files/watch_snapshot": 0,
     "/list_windows": 0,
     "/search_apps": 0,
     "/check_app": 0,
@@ -2999,6 +3168,7 @@ ENDPOINT_TIERS: Dict[str, int] = {
     "/media": 1,
     "/notify": 1,
     "/mouse_click": 2,
+    "/scroll": 1,
     "/move_path": 2,
     "/delete_path": 2,
     "/write_file": 2,
@@ -3178,7 +3348,43 @@ def action_find_files(body: Dict[str, Any]) -> Dict[str, Any]:
             if exts and ext not in exts:
                 continue
 
-            name_hit = True if not query else (query in fname.lower() or query in str(fpath).lower())
+            name_lower = fname.lower()
+            stem_lower = fpath.stem.lower()
+            score = 0.0
+            if not query:
+                score = 1.0
+            elif query == name_lower or query == stem_lower:
+                score = 100.0
+            elif query in name_lower:
+                score = 88.0 - min(20.0, len(name_lower) - len(query)) * 0.2
+            elif query in str(fpath).lower():
+                score = 72.0
+            else:
+                q_tokens = [t for t in re.split(r"[\s_\-\.]+", query) if len(t) >= 2]
+                if q_tokens and all(t in name_lower for t in q_tokens):
+                    score = 78.0
+                elif q_tokens and any(t in name_lower for t in q_tokens):
+                    hits = sum(1 for t in q_tokens if t in name_lower)
+                    score = 48.0 + (hits / len(q_tokens)) * 24.0
+                else:
+                    stem_tokens = [t for t in re.split(r"[\s_\-\.]+", stem_lower) if len(t) >= 2]
+                    best_ratio = difflib.SequenceMatcher(None, query, stem_lower).ratio()
+                    for st_tok in stem_tokens:
+                        r = difflib.SequenceMatcher(None, query, st_tok).ratio()
+                        if r > best_ratio:
+                            best_ratio = r
+                    if q_tokens and stem_tokens:
+                        token_scores = [
+                            max(difflib.SequenceMatcher(None, qt, st_tok).ratio() for st_tok in stem_tokens)
+                            for qt in q_tokens
+                        ]
+                        avg_tok = sum(token_scores) / len(token_scores)
+                        if avg_tok > best_ratio:
+                            best_ratio = avg_tok
+                    if best_ratio >= 0.62:
+                        score = round(best_ratio * 70.0, 1)
+
+            name_hit = score > 0
             snippet = ""
             content_hit = False
             if query and not name_hit and search_content:
@@ -3188,6 +3394,7 @@ def action_find_files(body: Dict[str, Any]) -> Dict[str, Any]:
                         pos = txt.lower().find(query)
                         if pos != -1:
                             content_hit = True
+                            score = 50.0
                             start = max(0, pos - 60)
                             snippet = txt[start:pos + 140].replace("\n", " ").strip()
                 except OSError:
@@ -3203,16 +3410,23 @@ def action_find_files(body: Dict[str, Any]) -> Dict[str, Any]:
                     "path": str(fpath),
                     "ext": ext,
                     "size": st.st_size,
+                    "score": round(score, 1),
                     "modified": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat(),
                     **({"snippet": snippet} if snippet else {}),
                 })
             except OSError:
                 continue
 
-            if len(matches) >= max_results:
-                break
-        if len(matches) >= max_results or scanned > 20000:
+        if scanned > 20000:
             break
+
+    matches.sort(key=lambda m: float(m.get("score") or 0), reverse=True)
+    matches = matches[:max_results]
+    auto_open_candidate = None
+    if len(matches) == 1 and float(matches[0].get("score") or 0) >= 60:
+        auto_open_candidate = matches[0]["path"]
+    elif len(matches) > 1 and float(matches[0].get("score") or 0) >= 92 and float(matches[1].get("score") or 0) < 70:
+        auto_open_candidate = matches[0]["path"]
 
     return {
         "ok": True,
@@ -3222,6 +3436,8 @@ def action_find_files(body: Dict[str, Any]) -> Dict[str, Any]:
         "count": len(matches),
         "scanned_files": scanned,
         "files": matches,
+        "auto_open_candidate": auto_open_candidate,
+        "ambiguous_matches": len(matches) > 1 and auto_open_candidate is None,
     }
 
 
@@ -4458,6 +4674,64 @@ def render_mini_orb_html(orb_session_token: str) -> str:
 """
 
 
+def action_files_watch_snapshot(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only Tier 0 folder snapshot for Smart File Change Monitor (Linux & Windows safe)."""
+    raw_dir = str(body.get("path") or "~/Downloads").strip()
+    max_entries = max(10, min(500, int(body.get("max_entries") or 250)))
+    max_depth = max(0, min(3, int(body.get("max_depth") or 1)))
+    cfg = ensure_config()
+    target, err = resolve_path(raw_dir, require_home=True, cfg=cfg)
+    if err or target is None:
+        return {"ok": False, "error": err or "Invalid watch folder path."}
+    if not target.exists() or not target.is_dir():
+        return {"ok": False, "error": f"Folder not found: {target}"}
+
+    files: List[Dict[str, Any]] = []
+    truncated = False
+    base_depth = len(target.parts)
+    try:
+        for root, dirs, filenames in os.walk(target):
+            rel_depth = len(Path(root).parts) - base_depth
+            # Skip hidden/cache/node_modules directories
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if not d.startswith(".") and d not in ("node_modules", "__pycache__", ".git")
+            ]
+            if rel_depth >= max_depth:
+                dirs[:] = []
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fpath = Path(root) / fname
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                rel_path = str(fpath.relative_to(target))
+                files.append({
+                    "relPath": rel_path,
+                    "size": int(st.st_size),
+                    "mtimeMs": int(st.st_mtime * 1000),
+                })
+                if len(files) >= max_entries:
+                    truncated = True
+                    break
+            if truncated:
+                break
+    except OSError as exc:
+        return {"ok": False, "error": f"Failed to scan folder: {exc}"}
+
+    return {
+        "ok": True,
+        "folder": str(target),
+        "platform": "windows" if IS_WINDOWS else "linux",
+        "scannedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "count": len(files),
+        "truncated": truncated,
+        "files": files,
+    }
+
+
 ACTION_HANDLERS = {
     "/open_app": action_open_app,
     "/search_apps": action_search_apps,
@@ -4466,6 +4740,7 @@ ACTION_HANDLERS = {
     "/list_dir": action_list_dir,
     "/read_file": action_read_file,
     "/find_files": action_find_files,
+    "/files/watch_snapshot": action_files_watch_snapshot,
     "/move_path": action_move_path,
     "/delete_path": action_delete_path,
     "/write_file": action_write_file,
@@ -4478,6 +4753,7 @@ ACTION_HANDLERS = {
     "/screen_context": action_screen_context,
     "/screen_region": action_screen_region,
     "/mouse_click": action_mouse_click,
+    "/scroll": action_scroll,
     "/type_text": action_type_text,
     "/press_key": action_press_key,
     "/list_windows": action_list_windows,

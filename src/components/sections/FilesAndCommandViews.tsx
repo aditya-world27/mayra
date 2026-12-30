@@ -39,6 +39,7 @@ import {
   isDesktopBridgeUsable,
 } from "../../lib/desktopBridge";
 import { OsFileSystemGuide } from "../OsFileSystemGuide";
+import { LocalSearchAndMonitorPanel } from "../LocalSearchAndMonitorPanel";
 
 interface FileKnowledgeCenterProps {
   memories: MemoryItem[];
@@ -60,7 +61,7 @@ export const FileKnowledgeCenterView: React.FC<FileKnowledgeCenterProps> = ({
   onAttachDocToChat,
 }) => {
   const { getAuthHeaders } = useAuth();
-  const [subTab, setSubTab] = useState<"documents" | "files" | "knowledge" | "os_guide">("documents");
+  const [subTab, setSubTab] = useState<"documents" | "files" | "knowledge" | "smart_tools" | "os_guide">("documents");
   const [kbTitle, setKbTitle] = useState("");
   const [kbCategory, setKbCategory] = useState("Notes");
   const [kbSummary, setKbSummary] = useState("");
@@ -442,6 +443,13 @@ export const FileKnowledgeCenterView: React.FC<FileKnowledgeCenterProps> = ({
               className={`px-2.5 py-1 font-semibold cursor-pointer ${subTab === "knowledge" ? "mayra-accent-btn" : ""}`}
             >
               Notes Vault ({vault?.knowledge.length || 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("smart_tools")}
+              className={`px-2.5 py-1 font-semibold cursor-pointer ${subTab === "smart_tools" ? "mayra-accent-btn" : ""}`}
+            >
+              Offline Search &amp; Watch
             </button>
             <button
               type="button"
@@ -922,6 +930,15 @@ export const FileKnowledgeCenterView: React.FC<FileKnowledgeCenterProps> = ({
               ))}
           </div>
         </div>
+      )}
+
+      {subTab === "smart_tools" && (
+        <LocalSearchAndMonitorPanel
+          documents={documents}
+          memories={memories}
+          vault={vault}
+          onLogActivity={onLogActivity}
+        />
       )}
 
       {subTab === "os_guide" && (

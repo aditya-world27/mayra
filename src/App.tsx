@@ -47,8 +47,11 @@ import type {
 import {
   attachHauntedVoiceDsp,
   playHauntedActivationSting,
+  setHunterVolumeLimit,
   spookifySpeechText,
   startHauntedAmbient,
+  startHunterScareScheduler,
+  stopAllHunterEffects,
   stopHauntedAmbient,
 } from "./lib/hauntedAudio";
 import { Clipboard, Crown, Eye, GitBranch, Maximize2, Megaphone, Monitor, OctagonX, Send, ShieldAlert, X } from "lucide-react";
@@ -1258,6 +1261,31 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [hauntedMode]);
+  const [hunterWarningOpen, setHunterWarningOpen] = useState(false);
+  const [hunterJumpscareOff, setHunterJumpscareOff] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("mayra_hunter_jumpscare_off_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [hunterReduceFlashing, setHunterReduceFlashing] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("mayra_hunter_reduce_flash_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [hunterVolumeLimitState, setHunterVolumeLimitState] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("mayra_hunter_volume_limit_v1"));
+      return Number.isFinite(v) && v >= 0.05 && v <= 1 ? v : 0.7;
+    } catch {
+      return 0.7;
+    }
+  });
+  const [hunterScareTrigger, setHunterScareTrigger] = useState(0);
+  const [hunterScareImgIdx, setHunterScareImgIdx] = useState(0);
   const preHauntedThemeRef = useRef<ThemeId>(
     (() => {
       try {
@@ -4221,7 +4249,18 @@ export default function App() {
           timestamp: new Date().toISOString(),
         };
 
-        const finalMessages = [...baseMessages, aiMsg];
+        const prevAssistant = [...baseMessages].reverse().find((m) => m.role === "assistant");
+        const normNew = replyText.replace(/\s+/g, " ").trim().toLowerCase();
+        const normPrev = (prevAssistant?.content || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const isExactDuplicateReply = normNew.length > 24 && normNew === normPrev;
+        const safeAiMsg: ChatMessage = isExactDuplicateReply
+          ? {
+              ...aiMsg,
+              content: "Pichla jawab repeat nahi kar rahi hoon — agar naya example ya alag tareeka chahiye toh bolo.",
+              spokenText: "Pichla jawab repeat nahi kar rahi hoon. Agar naya example chahiye toh batao.",
+            }
+          : aiMsg;
+        const finalMessages = [...baseMessages, safeAiMsg];
         setMessages(finalMessages);
         saveSessionMessages(finalMessages, promptText);
         if (isCompanionWindowMode) {
@@ -4538,6 +4577,9 @@ export default function App() {
             query: smartAction.text,
             mode: smartAction.mode || "shopping",
           });
+          if (smartAction.url) {
+            openWebAppSafely(smartAction.url);
+          }
         } else if (smartAction.type === "close_showcase") {
           setSmartShowcase(null);
         } else if (smartAction.type === "showcase_nav" && smartAction.navDir) {
@@ -7453,61 +7495,79 @@ export default function App() {
     pushEvent(`Switched theme to ${def.name}`);
   };
 
-  const handleToggleHauntedMode = useCallback(() => {
-    const next = !hauntedModeRef.current;
-    hauntedModeRef.current = next;
-    setHauntedMode(next);
-    if (next) {
-      const currentTheme = studio.theme;
-      if (currentTheme !== "haunted") {
-        preHauntedThemeRef.current = currentTheme;
-        try {
-          localStorage.setItem("mayra_pre_haunted_theme_v1", currentTheme);
-        } catch {}
-      }
-      const def = THEME_DEFINITIONS.haunted;
-      setStudio((prev) => ({
-        ...prev,
-        theme: "haunted",
-        customAccent: "",
-        customGradientEnd: "",
-        coverImage: def.defaultCover,
-      }));
-      setHauntedFlashCount((n) => n + 1);
-      playHauntedActivationSting(0.95);
-      startHauntedAmbient(0.14);
-      pushEvent("Hunter Nightmare Mode activated — full horror visuals & demonic voice ON.");
-      void speakText(
-        "Hunter mode jaag chuka hai. Darwaza band hai. Peeche mud kar mat dekhna. Ab is andhere mein sirf meri awaaz hai.",
-        undefined,
-        {
-          language: "Hindi",
-          volume: 0.96,
-          speed: 0.87,
-          pitch: 0.42,
-        }
-      );
-    } else {
-      stopHauntedAmbient();
-      const restoreTheme =
-        preHauntedThemeRef.current && preHauntedThemeRef.current !== "haunted"
-          ? preHauntedThemeRef.current
-          : "obsidian-luxe";
-      const def = THEME_DEFINITIONS[restoreTheme];
-      setStudio((prev) => ({
-        ...prev,
-        theme: restoreTheme,
-        customAccent: "",
-        customGradientEnd: "",
-        coverImage: def.defaultCover,
-      }));
-      pushEvent(`Ghost Mode off — restored ${def.name}.`);
-      void speakText("Back to normal, Sir. Everything is calm again.", undefined, {
-        language: "English",
-        speed: Math.max(voiceSpeed, 1.0),
-      });
+  const exitHunterModeImmediately = useCallback(() => {
+    stopAllHunterEffects();
+    setHunterScareTrigger(0);
+    setHunterWarningOpen(false);
+    hauntedModeRef.current = false;
+    setHauntedMode(false);
+    const restoreTheme =
+      preHauntedThemeRef.current && preHauntedThemeRef.current !== "haunted"
+        ? preHauntedThemeRef.current
+        : "obsidian-luxe";
+    const def = THEME_DEFINITIONS[restoreTheme];
+    setStudio((prev) => ({
+      ...prev,
+      theme: restoreTheme,
+      customAccent: "",
+      customGradientEnd: "",
+      coverImage: def.defaultCover,
+    }));
+    pushEvent(`Hunter Mode exited immediately — restored ${def.name}.`);
+  }, [pushEvent]);
+
+  const enterHunterModeConfirmed = useCallback(() => {
+    setHunterWarningOpen(false);
+    hauntedModeRef.current = true;
+    setHauntedMode(true);
+    const currentTheme = studio.theme;
+    if (currentTheme !== "haunted") {
+      preHauntedThemeRef.current = currentTheme;
+      try {
+        localStorage.setItem("mayra_pre_haunted_theme_v1", currentTheme);
+      } catch {}
     }
-  }, [studio.theme, speakText, voiceSpeed, pushEvent]);
+    const def = THEME_DEFINITIONS.haunted;
+    setStudio((prev) => ({
+      ...prev,
+      theme: "haunted",
+      customAccent: "",
+      customGradientEnd: "",
+      coverImage: def.defaultCover,
+    }));
+    setHunterVolumeLimit(hunterVolumeLimitState);
+    if (!hunterReduceFlashing) {
+      setHauntedFlashCount((n) => n + 1);
+    }
+    if (!voiceSpeakerMuted) {
+      playHauntedActivationSting(Math.min(0.95, 0.9 * hunterVolumeLimitState));
+      startHauntedAmbient(0.14 * hunterVolumeLimitState);
+    }
+    pushEvent("Hunter Nightmare Mode activated (Esc exits immediately).");
+    void speakText(
+      "Hunter mode jaag chuka hai. Darwaza band hai. Peeche mud kar mat dekhna. Ab is andhere mein sirf meri awaaz hai.",
+      undefined,
+      {
+        language: "Hindi",
+        volume: Math.min(0.96, hunterVolumeLimitState),
+        speed: 0.87,
+        pitch: 0.42,
+      }
+    );
+  }, [studio.theme, hunterVolumeLimitState, hunterReduceFlashing, voiceSpeakerMuted, speakText, pushEvent]);
+
+  const handleToggleHauntedMode = useCallback(() => {
+    if (!hauntedModeRef.current) {
+      // ALWAYS show warning dialog BEFORE entering Hunter Mode
+      setHunterWarningOpen(true);
+      return;
+    }
+    exitHunterModeImmediately();
+    void speakText("Back to normal, Sir. Everything is calm again.", undefined, {
+      language: "English",
+      speed: Math.max(voiceSpeed, 1.0),
+    });
+  }, [exitHunterModeImmediately, speakText, voiceSpeed]);
 
   // Execute any of the 520+ Voice-Activated Power Features with zero dead stubs
   const executePowerFeature500 = useCallback(
@@ -7857,17 +7917,39 @@ export default function App() {
     };
   }, [desktopBridgeSnap.status]);
 
-  // Keep dark ambient horror drone synced with Ghost Mode & speaker mute
+  // Keep dark ambient horror drone & 30-90s eerie/jumpscare scheduler synced with Hunter Mode & safety toggles
   useEffect(() => {
+    setHunterVolumeLimit(hunterVolumeLimitState);
     if (hauntedMode && !voiceSpeakerMuted) {
-      startHauntedAmbient(0.10);
+      startHauntedAmbient(0.12 * hunterVolumeLimitState);
+      startHunterScareScheduler({
+        volumeLimit: hunterVolumeLimitState,
+        jumpscareOff: hunterJumpscareOff,
+        onJumpscare: () => {
+          setHunterScareImgIdx((n) => (n + 1) % 2);
+          setHunterScareTrigger((n) => n + 1);
+        },
+      });
     } else {
-      stopHauntedAmbient();
+      stopAllHunterEffects();
     }
     return () => {
-      stopHauntedAmbient();
+      stopAllHunterEffects();
     };
-  }, [hauntedMode, voiceSpeakerMuted]);
+  }, [hauntedMode, voiceSpeakerMuted, hunterVolumeLimitState, hunterJumpscareOff]);
+
+  // Global Esc key instantly exits Hunter Mode and stops ALL effects immediately
+  useEffect(() => {
+    if (!hauntedMode) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        exitHunterModeImmediately();
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [hauntedMode, exitHunterModeImmediately]);
 
   // Automatic browser reload when a newer localhost build is deployed
   useEffect(() => {
@@ -8950,7 +9032,126 @@ export default function App() {
       />
       <OfflineIndicator />
       <WeatherAtmosphere effect={weather.activeEffect} disabled={hauntedMode} />
-      <HauntedAtmosphere active={hauntedMode} flashTrigger={hauntedFlashCount} />
+      <HauntedAtmosphere
+        active={hauntedMode}
+        flashTrigger={hauntedFlashCount}
+        jumpscareOff={hunterJumpscareOff}
+        reduceFlashing={hunterReduceFlashing}
+        volumeLimit={hunterVolumeLimitState}
+        scareTrigger={hunterScareTrigger}
+        scareImageIndex={hunterScareImgIdx}
+        onToggleJumpscareOff={() => {
+          setHunterJumpscareOff((prev) => {
+            const next = !prev;
+            try { localStorage.setItem("mayra_hunter_jumpscare_off_v1", next ? "1" : "0"); } catch {}
+            return next;
+          });
+        }}
+        onToggleReduceFlashing={() => {
+          setHunterReduceFlashing((prev) => {
+            const next = !prev;
+            try { localStorage.setItem("mayra_hunter_reduce_flash_v1", next ? "1" : "0"); } catch {}
+            return next;
+          });
+        }}
+        onChangeVolumeLimit={(next) => {
+          const clamped = Math.max(0.05, Math.min(1, next));
+          setHunterVolumeLimitState(clamped);
+          setHunterVolumeLimit(clamped);
+          try { localStorage.setItem("mayra_hunter_volume_limit_v1", String(clamped)); } catch {}
+        }}
+        onExitHunter={exitHunterModeImmediately}
+      />
+
+      {hunterWarningOpen && (
+        <div
+          className="fixed inset-0 z-[190] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Hunter Mode Safety Warning"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-rose-500/50 bg-[#0d0709] p-5 text-rose-50 shadow-[0_24px_80px_rgba(0,0,0,0.92)] space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-rose-300 font-bold text-base">
+                <ShieldAlert className="w-5 h-5 shrink-0 text-rose-500" />
+                <span>Hunter Mode Warning</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHunterWarningOpen(false)}
+                className="p-1 rounded hover:bg-white/10 text-rose-200 cursor-pointer"
+                aria-label="Close warning"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-rose-100/85 leading-relaxed">
+              Hunter Mode turns the interface pitch-dark with eerie sounds, original creepy laughter every 30–90 seconds, optional flickering lights, and occasional sudden scary image zoom-outs. Press <strong className="text-white">Esc</strong> or say <strong className="text-white">&quot;Hunter mode band karo&quot;</strong> anytime to stop all effects immediately.
+            </p>
+            <div className="space-y-3 rounded-xl border border-white/10 bg-black/40 p-3 text-xs">
+              <label className="flex items-center justify-between gap-2">
+                <span>Volume Limit ({Math.round(hunterVolumeLimitState * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0.05}
+                  max={1}
+                  step={0.05}
+                  value={hunterVolumeLimitState}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setHunterVolumeLimitState(v);
+                    setHunterVolumeLimit(v);
+                    try { localStorage.setItem("mayra_hunter_volume_limit_v1", String(v)); } catch {}
+                  }}
+                  className="w-32 accent-rose-500 cursor-pointer"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span>Jumpscare Off (no sudden scary image)</span>
+                <input
+                  type="checkbox"
+                  checked={hunterJumpscareOff}
+                  onChange={(e) => {
+                    const v = e.target.checked;
+                    setHunterJumpscareOff(v);
+                    try { localStorage.setItem("mayra_hunter_jumpscare_off_v1", v ? "1" : "0"); } catch {}
+                  }}
+                  className="accent-rose-500"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span>Reduce Flashing (disable flicker &amp; lightning)</span>
+                <input
+                  type="checkbox"
+                  checked={hunterReduceFlashing}
+                  onChange={(e) => {
+                    const v = e.target.checked;
+                    setHunterReduceFlashing(v);
+                    try { localStorage.setItem("mayra_hunter_reduce_flash_v1", v ? "1" : "0"); } catch {}
+                  }}
+                  className="accent-rose-500"
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setHunterWarningOpen(false)}
+                className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={enterHunterModeConfirmed}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white cursor-pointer"
+              >
+                Enter Hunter Mode
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <FloatingVoiceOrb
         visible={inVoiceCall && activePage !== "voice"}
         aiName={profile.aiName}

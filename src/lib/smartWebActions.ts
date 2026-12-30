@@ -16,7 +16,7 @@ export interface SmartWebAction {
   url?: string;
   text?: string;
   mode?: "shopping" | "visual";
-  navDir?: "next" | "prev" | "open" | "flipkart" | "amazon" | "myntra" | "images" | "detail" | "autotour" | "stop_tour";
+  navDir?: "next" | "prev" | "open" | "flipkart" | "amazon" | "myntra" | "images" | "detail" | "autotour" | "stop_tour" | "example";
   spokenReply: string;
 }
 
@@ -91,6 +91,14 @@ export function matchSmartWebOrUiAction(
       };
     }
     if (options?.showcaseOpen) {
+      if (/\b(nahi\s+samjha|nahi\s+samajh|didn'?t\s+understand|not\s+clear|naya\s+example|new\s+example|another\s+example|phir\s+se\s+samjhao)\b/i.test(q)) {
+        return {
+          type: "showcase_nav",
+          navDir: "example",
+          label: "Explain With New Example",
+          spokenReply: "Koi baat nahi, main ek bilkul naye aur simple example se samjhati hoon.",
+        };
+      }
       if (/\b(detail|details|aur\s+batao|explain|samjhao|feature|features|spec|specs)\b/i.test(q)) {
         return {
           type: "showcase_nav",
@@ -138,7 +146,7 @@ export function matchSmartWebOrUiAction(
   const hasShopItem = SHOPPING_ITEM_RE.test(q);
   const wantsShowOrSearch =
     /\b(dikhao|dikha|show|photo|image|pic|search|khareed|buy|price|best|sasta|recommend|compare|scroll|find|dhundho|dhoondo)\b/i.test(q);
-  if (hasShopItem && wantsShowOrSearch && !/\b(flipkart|amazon)\s+(par|pe|mein|on)\b/i.test(q)) {
+  if (hasShopItem && wantsShowOrSearch && !/\b(flipkart|amazon)\b/i.test(q)) {
     const cleaned = q
       .replace(/\b(mujhe|please|dikhao|dikha|show|me|karo|bhai|yaar|photo|photos|image|images|pic|search|scroll|karke|open|aur|detail|details|batao|ek|achha|ache|acche|wala|wale)\b/gi, " ")
       .replace(/\s+/g, " ")
@@ -227,7 +235,7 @@ export function matchSmartWebOrUiAction(
   }
 
   // Site-specific searches (YouTube, Google, Flipkart, Amazon, Maps)
-  const ytSearch = original.match(/(?:youtube|yt)\s+(?:par|on|pe|mein)?\s*(.+?)\s*(?:search|chalao|play|bajao|dikhao|kholo)$/i);
+  const ytSearch = original.match(/(?:open\s+)?(?:youtube|yt)\s+(?:and\s+|aur\s+|par\s+|on\s+|pe\s+|mein\s+)?(?:search\s+(?:for\s+)?)?(.+?)\s*(?:search|chalao|play|bajao|dikhao|kholo)(?:\s+(?:karo|kijiye|do|please|na))?$/i);
   if (ytSearch && ytSearch[1].trim().length >= 2) {
     const term = ytSearch[1].trim();
     return {
@@ -238,29 +246,49 @@ export function matchSmartWebOrUiAction(
     };
   }
 
-  const fkSearch = original.match(/flipkart\s+(?:par|on|pe|mein)?\s*(.+?)\s*(?:search|dikhao|kholo|dhundho)$/i);
-  if (fkSearch && fkSearch[1].trim().length >= 2) {
-    const term = fkSearch[1].trim();
-    return {
-      type: "open_url",
-      label: `Flipkart: ${term}`,
-      url: `https://www.flipkart.com/search?q=${encodeURIComponent(term)}`,
-      spokenReply: `Flipkart par "${term}" search open kar diya hai.`,
-    };
+  const fkSearch = original.match(
+    /(?:open\s+|kholo\s+)?flipkart\s+(?:kholo\s+)?(?:and\s+|aur\s+|par\s+|on\s+|pe\s+|mein\s+)?(?:search(?:\s+for)?\s+)?(.+?)(?:\s+(?:search|dikhao|kholo|dhundho|dhoondo)(?:\s+(?:karo|kijiye|do|please|na))?)?$/i
+  );
+  if (
+    fkSearch &&
+    fkSearch[1].trim().length >= 2 &&
+    /\b(search|dikhao|dhundho|dhoondo|find|shoes|laptop|phone|watch|earbuds|buy|kharid)/i.test(original)
+  ) {
+    const term = fkSearch[1].replace(/\b(search|karo|kijiye|dikhao|kholo|dhundho|dhoondo|please|for)\b/gi, " ").replace(/\s+/g, " ").trim();
+    if (term.length >= 2) {
+      return {
+        type: "open_showcase",
+        mode: "shopping",
+        text: term,
+        label: `Flipkart: ${term}`,
+        url: `https://www.flipkart.com/search?q=${encodeURIComponent(term)}`,
+        spokenReply: `Flipkart par "${term}" search karke scroll kar rahi hoon — ek product khol kar price, rating aur features batati hoon. Cart mein add sirf tumhare haan bolne par karungi, buy ya pay kabhi nahi.`,
+      };
+    }
   }
 
-  const amzSearch = original.match(/amazon\s+(?:par|on|pe|mein)?\s*(.+?)\s*(?:search|dikhao|kholo|dhundho)$/i);
-  if (amzSearch && amzSearch[1].trim().length >= 2) {
-    const term = amzSearch[1].trim();
-    return {
-      type: "open_url",
-      label: `Amazon: ${term}`,
-      url: `https://www.amazon.in/s?k=${encodeURIComponent(term)}`,
-      spokenReply: `Amazon par "${term}" search open kar diya hai.`,
-    };
+  const amzSearch = original.match(
+    /(?:open\s+|kholo\s+)?amazon\s+(?:kholo\s+)?(?:and\s+|aur\s+|par\s+|on\s+|pe\s+|mein\s+)?(?:search(?:\s+for)?\s+)?(.+?)(?:\s+(?:search|dikhao|kholo|dhundho|dhoondo)(?:\s+(?:karo|kijiye|do|please|na))?)?$/i
+  );
+  if (
+    amzSearch &&
+    amzSearch[1].trim().length >= 2 &&
+    /\b(search|dikhao|dhundho|dhoondo|find|shoes|laptop|phone|watch|earbuds|buy|kharid)/i.test(original)
+  ) {
+    const term = amzSearch[1].replace(/\b(search|karo|kijiye|dikhao|kholo|dhundho|dhoondo|please|for)\b/gi, " ").replace(/\s+/g, " ").trim();
+    if (term.length >= 2) {
+      return {
+        type: "open_showcase",
+        mode: "shopping",
+        text: term,
+        label: `Amazon: ${term}`,
+        url: `https://www.amazon.in/s?k=${encodeURIComponent(term)}`,
+        spokenReply: `Amazon par "${term}" search karke scroll kar rahi hoon — ek product khol kar price, rating aur features batati hoon. Cart mein add sirf tumhare haan bolne par karungi, buy ya pay kabhi nahi.`,
+      };
+    }
   }
 
-  const gSearch = original.match(/(?:google\s+(?:par|on|pe|mein)\s+(.+?)\s*(?:search|dikhao|kholo)?|search\s+google\s+(?:for\s+)?(.+))$/i);
+  const gSearch = original.match(/(?:google\s+(?:par|on|pe|mein)\s+(.+?)(?:\s*(?:search|dikhao|kholo)(?:\s+karo)?)?|search\s+google\s+(?:for\s+)?(.+))$/i);
   const gTerm = (gSearch?.[1] || gSearch?.[2] || "").trim();
   if (gTerm.length >= 2) {
     return {

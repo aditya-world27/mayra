@@ -97,6 +97,59 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
   const [catalogProviderFilter, setCatalogProviderFilter] = useState<string>("all");
   const [catalogTierFilter, setCatalogTierFilter] = useState<string>("all");
 
+  // AI Task Cost Tracker state
+  const [costSummary, setCostSummary] = useState<{
+    totalCalls: number;
+    freeCalls: number;
+    paidCalls: number;
+    fallbackCount: number;
+    todayCostUsd: number;
+    monthCostUsd: number;
+    allTimeCostUsd: number;
+    byProvider: Array<{
+      providerId: string;
+      calls: number;
+      tokens: number;
+      estimatedUsd: number;
+      pricingTier: PricingTier;
+    }>;
+    note: string;
+  } | null>(null);
+
+  const fetchCostSummary = useCallback(async () => {
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch(resolveApiUrl("/api/providers/usage-costs"), {
+        credentials: "include",
+        headers,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setCostSummary(data);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [getAuthHeaders]);
+
+  const handleResetCosts = async () => {
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch(resolveApiUrl("/api/providers/usage-costs/reset"), {
+        method: "POST",
+        credentials: "include",
+        headers,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.summary) setCostSummary(data.summary);
+        setStatusMsg("Estimated cost ledger cleared.");
+      }
+    } catch {
+      setStatusMsg("Failed to reset cost ledger.");
+    }
+  };
+
   const fetchCatalog = useCallback(async () => {
     setLoading(true);
     try {
@@ -108,6 +161,7 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as ProviderCatalogResponse;
       setCatalog(data);
+      void fetchCostSummary();
       setOpenrouterModelDraft(data.policy.openrouterModel || "");
       setGrokModelDraft(data.policy.grokModel || "grok-3-mini");
       setOllamaUrlDraft(data.policy.ollamaBaseUrl || "http://127.0.0.1:11434");
@@ -937,6 +991,69 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* AI Task Cost Tracker (Free vs Paid Transparency) */}
+      {costSummary && (
+        <div className="mayra-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-bold" style={{ color: "var(--m-accent)" }}>
+                AI Usage &amp; Estimated Cost Tracker
+              </h4>
+              <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
+                {costSummary.note}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void fetchCostSummary()}
+                className="mayra-panel px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
+              >
+                Refresh
+              </button>
+              {costSummary.totalCalls > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleResetCosts()}
+                  className="mayra-panel px-2.5 py-1 text-[11px] text-rose-300 font-semibold cursor-pointer"
+                >
+                  Reset Ledger
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div className="mayra-panel p-2.5">
+              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>Today (Est.)</div>
+              <div className="font-mono-tabular font-bold text-sm">${costSummary.todayCostUsd.toFixed(4)}</div>
+            </div>
+            <div className="mayra-panel p-2.5">
+              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>This Month (Est.)</div>
+              <div className="font-mono-tabular font-bold text-sm">${costSummary.monthCostUsd.toFixed(4)}</div>
+            </div>
+            <div className="mayra-panel p-2.5">
+              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>Calls (Free / Paid)</div>
+              <div className="font-mono-tabular font-bold text-sm">{costSummary.freeCalls} / {costSummary.paidCalls}</div>
+            </div>
+            <div className="mayra-panel p-2.5">
+              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>Free Fallbacks</div>
+              <div className="font-mono-tabular font-bold text-sm">{costSummary.fallbackCount}</div>
+            </div>
+          </div>
+
+          {costSummary.byProvider.length > 0 && (
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              {costSummary.byProvider.map((p) => (
+                <span key={p.providerId} className="mayra-panel px-2.5 py-1 font-mono-tabular">
+                  {p.providerId}: {p.calls} call(s) · {Math.round(p.tokens / 1000 * 10) / 10}k tok · ${p.estimatedUsd.toFixed(4)}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Filterable Model Catalog Table */}
       <div className="mayra-card p-5 space-y-3">

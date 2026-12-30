@@ -57,6 +57,10 @@ import {
 
 const execFileAsync = promisify(execFile);
 import { TaskPlanner } from "./server/taskPlanner.ts";
+import {
+  getProviderCostSummary,
+  resetProviderCostLedger,
+} from "./server/providerCostTracker.ts";
 import type {
   AgentTraceStep,
   ExecutionPlan,
@@ -1674,6 +1678,19 @@ async function startServer() {
       groqSource: resolved.groqSource,
     });
     res.json(catalog);
+  });
+
+  app.get("/api/providers/usage-costs", optionalAuth, (_req: AuthRequest, res: Response) => {
+    const limit = Math.max(1, Math.min(50, Number(_req.query?.limit) || 12));
+    res.json(getProviderCostSummary(limit));
+  });
+
+  app.post("/api/providers/usage-costs/reset", optionalAuth, (req: AuthRequest, res: Response) => {
+    if (!req.dbUserId && !isLocalSocketRequest(req)) {
+      return res.status(401).json({ error: "Sign in to reset provider cost history." });
+    }
+    resetProviderCostLedger();
+    res.json({ ok: true, summary: getProviderCostSummary(12) });
   });
 
   app.put("/api/providers/config", optionalAuth, async (req: AuthRequest, res: Response) => {
@@ -3845,6 +3862,25 @@ echo "============================================================"
         });
       }
       const memUsedPct = Math.round(((totalMemMb - freeMemMb) / Math.max(1, totalMemMb)) * 100);
+      const cpuLoadPct = Math.min(100, Math.round((loadAvg1m / cpuCores) * 100));
+      let diskTotalGb: number | null = null;
+      let diskFreeGb: number | null = null;
+      let diskUsedPct: number | null = null;
+      try {
+        const statfsFn = (fs as unknown as { statfsSync?: (p: string) => { blocks: number; bavail: number; bsize: number } }).statfsSync;
+        if (typeof statfsFn === "function") {
+          const st = statfsFn(".");
+          const totalBytes = st.blocks * st.bsize;
+          const freeBytes = st.bavail * st.bsize;
+          if (totalBytes > 0) {
+            diskTotalGb = Number((totalBytes / (1024 ** 3)).toFixed(1));
+            diskFreeGb = Number((freeBytes / (1024 ** 3)).toFixed(1));
+            diskUsedPct = Math.round(((totalBytes - freeBytes) / totalBytes) * 100);
+          }
+        }
+      } catch {
+        // Ignore statfs unavailability on restricted platforms
+      }
       if (memUsedPct >= 90) {
         issues.push({
           id: "iss-high-ram",
@@ -3854,6 +3890,28 @@ echo "============================================================"
           rootCause: `Only ${freeMemMb} MB free out of ${totalMemMb} MB total RAM.`,
           safeAutoFix: null,
           manualStep: "Close unused browser tabs or heavy background processes.",
+        });
+      }
+      if (diskUsedPct !== null && diskUsedPct >= 88) {
+        issues.push({
+          id: "iss-high-disk",
+          severity: diskUsedPct >= 95 ? "high" : "medium",
+          source: "storage",
+          title: `Low Disk Space (${diskUsedPct}% used)`,
+          rootCause: `Only ${diskFreeGb} GB free out of ${diskTotalGb} GB total disk space.`,
+          safeAutoFix: null,
+          manualStep: "Clear temporary downloads, build caches, or unused models to free disk space.",
+        });
+      }
+      if (cpuLoadPct >= 90) {
+        issues.push({
+          id: "iss-high-cpu",
+          severity: "medium",
+          source: "performance",
+          title: `High CPU Load (${cpuLoadPct}%)`,
+          rootCause: `1-minute load average is ${loadAvg1m} across ${cpuCores} core(s).`,
+          safeAutoFix: null,
+          manualStep: "Pause background media/gesture tasks or wait for heavy builds to finish.",
         });
       }
       if (serverDiagnosticErrors.length > 0) {
@@ -3867,6 +3925,13 @@ echo "============================================================"
           manualStep: "Inspect the error list below before clearing if debugging an active failure.",
         });
       }
+
+      const recommendations: string[] = [];
+      if (diskUsedPct !== null && diskUsedPct >= 88) recommendations.push(`Free disk space (${diskFreeGb} GB remaining).`);
+      if (memUsedPct >= 85) recommendations.push(`Reduce active memory load (${memUsedPct}% RAM used).`);
+      if (cpuLoadPct >= 85) recommendations.push(`CPU load elevated (${cpuLoadPct}%); keep background polling light.`);
+      if (!geminiKeyConfigured && !groqKeyConfigured) recommendations.push("Configure Gemini or Groq (free tier) or start local Ollama.");
+      if (recommendations.length === 0) recommendations.push("Host CPU, RAM, disk, and diagnostic buffers are within healthy limits.");
 
       const status = issues.some((i) => i.severity === "high" || i.severity === "critical")
         ? "attention"
@@ -3886,8 +3951,13 @@ echo "============================================================"
           heapTotalMb,
           loadAvg1m,
           cpuCores,
+          cpuLoadPct,
           freeMemMb,
           totalMemMb,
+          memUsedPct,
+          diskFreeGb,
+          diskTotalGb,
+          diskUsedPct,
         },
         providers: {
           geminiKeyConfigured,
@@ -3895,6 +3965,7 @@ echo "============================================================"
           ollamaBaseConfigured,
           activeCooldowns: Array.from(activeProviderCooldowns),
         },
+        recommendations,
         issues,
         recentServerErrors: serverDiagnosticErrors.slice(0, 12),
       });

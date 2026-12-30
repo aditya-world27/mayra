@@ -5,6 +5,7 @@ import {
   ArrowRight,
   BookOpen,
   Brain,
+  Bug,
   CheckCircle2,
   ExternalLink,
   GitBranch,
@@ -29,7 +30,9 @@ import { MultiAgentOrchestratorPanel } from "./MultiAgentOrchestratorPanel";
 import { ComputerUsePanel } from "./ComputerUsePanel";
 import { FeatureRegistryPanel } from "./FeatureRegistryPanel";
 import { GestureWorkspacePanel } from "./GestureWorkspacePanel";
+import { MayraIssuesPanel } from "./MayraIssuesPanel";
 import { MarkdownText } from "./MarkdownText";
+import { getMayraIssues, subscribeMayraIssues } from "../lib/mayraIssuesLog";
 import { useAuth } from "../lib/authContext";
 import { desktopBridge } from "../lib/desktopBridge";
 import {
@@ -58,7 +61,7 @@ import {
   UserProfile,
 } from "../types/mayra";
 
-type MissionTab = "overview" | "workspace" | "computer_use" | "execute" | "registry" | "healing" | "research" | "memory";
+type MissionTab = "overview" | "workspace" | "computer_use" | "execute" | "registry" | "healing" | "issues" | "research" | "memory";
 
 interface ResearchSource {
   title: string;
@@ -115,6 +118,7 @@ const TABS: Array<{
   { id: "execute", label: "Mission Execution", icon: GitBranch },
   { id: "registry", label: "Feature Registry", icon: Layers },
   { id: "healing", label: "Self-Healing", icon: ShieldCheck },
+  { id: "issues", label: "MAYRA Issues", icon: Bug },
   { id: "research", label: "Web Research", icon: Globe },
   { id: "memory", label: "Smart Memory", icon: Brain },
 ];
@@ -148,6 +152,9 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
   const { getAuthHeaders } = useAuth();
   const [tab, setTab] = useState<MissionTab>("overview");
   const [incidents, setIncidents] = useState<HealingIncident[]>(() => getHealingIncidents());
+  const [openIssuesCount, setOpenIssuesCount] = useState<number>(
+    () => getMayraIssues().filter((i) => i.status !== "resolved").length
+  );
   const [scan, setScan] = useState<ServerDiagnosticScan | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -173,6 +180,13 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
   const [editText, setEditText] = useState("");
 
   useEffect(() => subscribeHealingIncidents(setIncidents), []);
+  useEffect(
+    () =>
+      subscribeMayraIssues((list) =>
+        setOpenIssuesCount(list.filter((i) => i.status !== "resolved").length)
+      ),
+    []
+  );
 
   const buildRequestHeaders = useCallback(async () => {
     const authHeaders = await getAuthHeaders();
@@ -423,6 +437,9 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
                 {t.id === "healing" && openIncidents.length > 0 && (
                   <span className="tabular-nums font-semibold">({openIncidents.length})</span>
                 )}
+                {t.id === "issues" && openIssuesCount > 0 && (
+                  <span className="tabular-nums font-semibold text-rose-400">({openIssuesCount})</span>
+                )}
               </button>
             );
           })}
@@ -610,6 +627,9 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
           emergencyStopped={desktopBridge.getSnapshot().emergencyStopped}
         />
       )}
+
+      {/* TAB 3B: MAYRA Issues Report Page */}
+      {tab === "issues" && <MayraIssuesPanel />}
 
       {/* TAB 3: Self-Healing & Diagnostics */}
       {tab === "healing" && (

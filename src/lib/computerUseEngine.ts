@@ -1,10 +1,12 @@
 import {
   callDesktopHelper,
   emergencyStopDesktopBridge,
+  getAgentAuditLog,
   getDesktopHelperSnapshot,
   ScreenContextCaptureResult,
 } from "./desktopBridge";
 import { isHardDestructiveTool, shouldBypassDesktopEndpointConfirm } from "./permissionPrefs";
+import { logMayraIssue } from "./mayraIssuesLog";
 
 export type ComputerUseStatus =
   | "idle"
@@ -51,11 +53,13 @@ export interface ComputerUseAction {
 export interface ComputerUseStepLog {
   step: number;
   timestamp: string;
-  phase: "ok" | "retry" | "skipped" | "blocked" | "error" | "verified";
+  phase: "ok" | "retry" | "skipped" | "blocked" | "error" | "verified" | "rolled_back";
   action: ComputerUseAction;
   resultText: string;
   visualChangePct: number | null;
   verified: boolean;
+  auditId?: string;
+  recoveryHint?: string;
 }
 
 export interface ComputerUseTaskRecord {
@@ -67,6 +71,44 @@ export interface ComputerUseTaskRecord {
   mode: "helper" | "preview_only";
   steps: ComputerUseStepLog[];
   finalNote?: string;
+  rolledBackCount?: number;
+}
+
+export interface TaskCheckpoint {
+  id: string;
+  taskId: string;
+  goal: string;
+  savedAt: string;
+  nextStep: number;
+  maxSteps: number;
+  stepsCompleted: ComputerUseStepLog[];
+  reason: string;
+}
+
+export interface WorkflowPermissionPreview {
+  totalSteps: number;
+  apps: string[];
+  urls: string[];
+  actionTypes: string[];
+  requiresHelper: boolean;
+  riskySteps: Array<{ step: number; type: string; reason: string }>;
+  summary: string;
+}
+
+export interface SmartTaskReport {
+  taskId: string;
+  goal: string;
+  status: ComputerUseStatus;
+  mode: "helper" | "preview_only";
+  durationSec: number;
+  totalSteps: number;
+  completedCount: number;
+  verifiedCount: number;
+  skippedCount: number;
+  blockedCount: number;
+  failedCount: number;
+  rolledBackCount: number;
+  markdown: string;
 }
 
 export interface SavedVisualWorkflow {
@@ -93,10 +135,140 @@ export interface ComputerUseSnapshot {
   steps: ComputerUseStepLog[];
   history: ComputerUseTaskRecord[];
   workflows: SavedVisualWorkflow[];
+  checkpoints: TaskCheckpoint[];
 }
 
 const HISTORY_KEY = "mayra_computer_use_history_v1";
 const WORKFLOWS_KEY = "mayra_visual_workflows_v1";
+const CHECKPOINTS_KEY = "mayra_cu_checkpoints_v1";
+
+/**
+ * Pure helper (Feature F): suggests a concrete alternative strategy when an action fails.
+ */
+export function getRecoveryStrategyHint(action: ComputerUseAction, errorText: string): string {
+  const errLow = (errorText || "").toLowerCase();
+  if (action.type === "type") {
+    return "Typing failed — switch to clipboard paste (use_clipboard=true), verify input focus first via click/focus_window, and avoid long xdotool strings.";
+  }
+  if (action.type === "click" || action.type === "double_click" || action.type === "right_click") {
+    if (errLow.includes("timeout") || errLow.includes("focus")) {
+      return "Click timed out or missed target — call focus_window first or use keyboard hotkey (e.g. Tab/Enter/Ctrl+L).";
+    }
+    return "Click did not change screen — re-inspect OCR coordinates, scroll slightly to bring target into view, or try a keyboard shortcut.";
+  }
+  if (action.type === "scroll") {
+    return "Scroll produced no change — try dedicated /scroll with center coordinates (xPct=50, yPct=50) or PageDown/PageUp hotkey.";
+  }
+  if (action.type === "open_app") {
+    return "App launch failed — check exact installed name or switch to open_url in the browser if a web version exists.";
+  }
+  if (action.type === "focus_window") {
+    return "Window focus failed — use a shorter partial window title or reopen/bring forward the app via open_app.";
+  }
+  return "Previous step failed — change method instead of repeating the same call, or stop and inform the user clearly.";
+}
+
+/**
+ * Pure helper (Feature I): lists exact apps, URLs, action categories & risky steps before workflow replay.
+ */
+export function previewWorkflowPermissions(actions: ComputerUseAction[]): WorkflowPermissionPreview {
+  const apps = new Set<string>();
+  const urls = new Set<string>();
+  const types = new Set<string>();
+  const riskySteps: Array<{ step: number; type: string; reason: string }> = [];
+  let requiresHelper = false;
+
+  actions.forEach((a, idx) => {
+    types.add(a.type);
+    if (a.type !== "wait" && a.type !== "done") requiresHelper = true;
+    if (a.app) apps.add(a.app);
+    if (a.windowTitle) apps.add(a.windowTitle);
+    if (a.url) urls.add(a.url);
+    if (isRiskyAction(a)) {
+      riskySteps.push({ step: idx + 1, type: a.type, reason: a.reason });
+    }
+  });
+
+  const parts: string[] = [];
+  if (apps.size) parts.push(`Apps/windows: ${Array.from(apps).join(", ")}`);
+  if (urls.size) parts.push(`URLs: ${Array.from(urls).join(", ")}`);
+  if (riskySteps.length) parts.push(`${riskySteps.length} sensitive step(s) require explicit confirmation`);
+  if (!parts.length) parts.push("Uses standard screen/input actions only.");
+
+  return {
+    totalSteps: actions.length,
+    apps: Array.from(apps),
+    urls: Array.from(urls),
+    actionTypes: Array.from(types),
+    requiresHelper,
+    riskySteps,
+    summary: parts.join(" · "),
+  };
+}
+
+/**
+ * Pure helper (Feature J): builds structured summary counts and Markdown report for any task run.
+ */
+export function generateTaskReport(record: ComputerUseTaskRecord): SmartTaskReport {
+  const startMs = Date.parse(record.startedAt) || Date.now();
+  const endMs = record.finishedAt ? Date.parse(record.finishedAt) || Date.now() : Date.now();
+  const durationSec = Math.max(0, Math.round((endMs - startMs) / 1000));
+
+  let completedCount = 0;
+  let verifiedCount = 0;
+  let skippedCount = 0;
+  let blockedCount = 0;
+  let failedCount = 0;
+  let rolledBackCount = record.rolledBackCount || 0;
+
+  for (const s of record.steps) {
+    if (s.phase === "verified") {
+      verifiedCount++;
+      completedCount++;
+    } else if (s.phase === "ok") {
+      completedCount++;
+    } else if (s.phase === "skipped") {
+      skippedCount++;
+    } else if (s.phase === "blocked") {
+      blockedCount++;
+    } else if (s.phase === "error") {
+      failedCount++;
+    } else if (s.phase === "rolled_back") {
+      rolledBackCount++;
+    }
+  }
+
+  const lines = [
+    `# MAYRA Smart Task Report`,
+    `- **Goal:** ${record.goal}`,
+    `- **Status:** ${record.status.toUpperCase()} (${record.mode === "helper" ? "Local OS Helper" : "Preview Only"})`,
+    `- **Duration:** ${durationSec}s`,
+    `- **Summary:** ${completedCount} completed (${verifiedCount} verified) · ${skippedCount} skipped · ${blockedCount} blocked · ${failedCount} failed · ${rolledBackCount} rolled back`,
+    record.finalNote ? `- **Note:** ${record.finalNote}` : "",
+    ``,
+    `## Steps`,
+    ...record.steps.map(
+      (s) =>
+        `${s.step}. **[${s.phase.toUpperCase()}]** \`${s.action.type}\`${s.action.label ? ` (${s.action.label})` : ""} — ${s.resultText}${s.visualChangePct !== null ? ` [Δ ${s.visualChangePct}%]` : ""}`
+    ),
+  ].filter((l) => l !== "");
+
+  return {
+    taskId: record.id,
+    goal: record.goal,
+    status: record.status,
+    mode: record.mode,
+    durationSec,
+    totalSteps: record.steps.length,
+    completedCount,
+    verifiedCount,
+    skippedCount,
+    blockedCount,
+    failedCount,
+    rolledBackCount,
+    markdown: lines.join("\n"),
+  };
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   if (typeof window === "undefined") return fallback;
@@ -250,6 +422,7 @@ class ComputerUseEngine {
     steps: [],
     history: loadJson<ComputerUseTaskRecord[]>(HISTORY_KEY, []),
     workflows: loadJson<SavedVisualWorkflow[]>(WORKFLOWS_KEY, []),
+    checkpoints: loadJson<TaskCheckpoint[]>(CHECKPOINTS_KEY, []),
   };
 
   constructor() {
@@ -259,7 +432,13 @@ class ComputerUseEngine {
   private emit() {
     for (const fn of this.listeners) {
       try {
-        fn({ ...this.snap, steps: [...this.snap.steps], history: [...this.snap.history], workflows: [...this.snap.workflows] });
+        fn({
+          ...this.snap,
+          steps: [...this.snap.steps],
+          history: [...this.snap.history],
+          workflows: [...this.snap.workflows],
+          checkpoints: [...this.snap.checkpoints],
+        });
       } catch {
         // Ignore subscriber errors
       }
@@ -526,6 +705,74 @@ class ComputerUseEngine {
     this.patch({ workflows: next });
   }
 
+  private saveCheckpoint(cp: TaskCheckpoint): void {
+    const filtered = this.snap.checkpoints.filter((c) => c.taskId !== cp.taskId);
+    const next = [cp, ...filtered].slice(0, 10);
+    saveJson(CHECKPOINTS_KEY, next);
+    this.patch({ checkpoints: next });
+  }
+
+  public deleteCheckpoint(id: string): void {
+    const next = this.snap.checkpoints.filter((c) => c.id !== id);
+    saveJson(CHECKPOINTS_KEY, next);
+    this.patch({ checkpoints: next });
+  }
+
+  public async resumeFromCheckpoint(
+    checkpointId: string,
+    getHeaders: () => Promise<Record<string, string>>
+  ): Promise<void> {
+    const cp = this.snap.checkpoints.find((c) => c.id === checkpointId);
+    if (!cp) return;
+    await this.startTask({
+      goal: cp.goal,
+      maxSteps: cp.maxSteps,
+      getHeaders,
+      initialSteps: cp.stepsCompleted,
+      startAtStep: cp.nextStep,
+    });
+  }
+
+  /**
+   * Feature A (Smart Task Rollback): undoes the most recent reversible desktop-helper action.
+   */
+  public async undoLastReversibleAction(): Promise<{ ok: boolean; message: string }> {
+    const helperSnap = getDesktopHelperSnapshot();
+    if (helperSnap.status !== "connected") {
+      return {
+        ok: false,
+        message: "Desktop Helper is offline — rollback of OS file/action changes requires mayra_desktop.py.",
+      };
+    }
+
+    const stepWithAudit = [...this.snap.steps].reverse().find((s) => s.auditId && s.phase !== "rolled_back");
+    let targetAuditId = stepWithAudit?.auditId;
+
+    if (!targetAuditId) {
+      const auditRes = await getAgentAuditLog();
+      const rev = (auditRes.data?.entries || []).find((e) => Boolean(e.undoable) && !e.undone);
+      targetAuditId = rev?.id;
+    }
+
+    if (!targetAuditId) {
+      return { ok: false, message: "No reversible action found in the current audit log." };
+    }
+
+    const undoRes = await callDesktopHelper<{ message?: string; error?: string }>(
+      "/agent/undo",
+      { audit_id: targetAuditId },
+      { skipConfirm: false }
+    );
+    if (undoRes.ok) {
+      const nextSteps = this.snap.steps.map((s) =>
+        s.auditId === targetAuditId ? { ...s, phase: "rolled_back" as const, resultText: `${s.resultText} (Rolled back)` } : s
+      );
+      this.patch({ steps: nextSteps });
+      return { ok: true, message: undoRes.data?.message || `Rolled back action ${targetAuditId}.` };
+    }
+    return { ok: false, message: undoRes.error || undoRes.data?.error || "Rollback failed." };
+  }
+
   private async reasonNextAction(opts: {
     goal: string;
     step: number;
@@ -542,7 +789,7 @@ class ComputerUseEngine {
       .slice(-5)
       .map(
         (h) =>
-          `Step ${h.step}: ${h.action.type}(${h.action.label || h.action.app || h.action.text || h.action.key || ""}) -> ${h.resultText} [change=${h.visualChangePct ?? 0}%]`
+          `Step ${h.step}: ${h.action.type}(${h.action.label || h.action.app || h.action.text || h.action.key || ""}) -> ${h.resultText} [change=${h.visualChangePct ?? 0}%]${h.recoveryHint ? ` | RECOVERY HINT: ${h.recoveryHint}` : ""}`
       )
       .join("\n");
 
@@ -579,6 +826,9 @@ class ComputerUseEngine {
       `Return ONLY ONE JSON object (no prose) matching:`,
       `{"type":"click|double_click|right_click|scroll|type|hotkey|open_app|focus_window|open_url|wait|done|ask_confirm","label":"short target","xPct":0-100,"yPct":0-100,"scrollY":0,"text":"","key":"","app":"","url":"","windowTitle":"","reason":"why this step","risky":false}`,
       `Rules:`,
+      `- Start by mentally making a short plan; perform ONLY ONE action per step, then verify the next screenshot.`,
+      `- NEVER repeat the exact same failed action twice. If an action failed twice, CHANGE METHOD (follow RECOVERY HINT when present).`,
+      `- For Flipkart/Amazon shopping requests: search -> scroll -> open a product -> explain price, rating, and features -> ask "Cart mein add karun?". Add to cart ONLY after user says yes. NEVER buy or pay.`,
       `- Mark risky=true or type="ask_confirm" for delete, send email/message, purchase/payment, account settings, or destructive shell.`,
       `- If the goal is achieved or no further safe step is possible, return {"type":"done","reason":"clear concise summary"}.`,
     ].join("\n\n");
@@ -612,7 +862,7 @@ class ComputerUseEngine {
   private async executeAction(
     action: ComputerUseAction,
     helperConnected: boolean
-  ): Promise<{ ok: boolean; detail: string; endpoint?: string }> {
+  ): Promise<{ ok: boolean; detail: string; endpoint?: string; auditId?: string }> {
     if (this.snap.cursorHighlightEnabled && typeof action.xPct === "number" && typeof action.yPct === "number") {
       emitCursorPoint(action.xPct, action.yPct, action.label || action.type);
     }
@@ -656,14 +906,24 @@ class ComputerUseEngine {
       }
       case "scroll": {
         const res = await callDesktopHelper(
-          "/mouse_click",
-          { x_pct: action.xPct ?? 50, y_pct: action.yPct ?? 50, scroll_y: action.scrollY ?? -4 },
-          { skipConfirm }
+          "/scroll",
+          {
+            direction: (action.scrollY ?? -5) > 0 ? "up" : "down",
+            amount: Math.max(1, Math.min(20, Math.abs(action.scrollY ?? 5))),
+            scroll_y: action.scrollY ?? -5,
+            x_pct: action.xPct ?? 50,
+            y_pct: action.yPct ?? 50,
+          },
+          { skipConfirm: true }
         );
-        return { ok: res.ok, detail: res.ok ? `Scrolled ${action.scrollY ?? -4}` : res.error || "Scroll failed" };
+        return { ok: res.ok, detail: res.ok ? `Scrolled ${action.scrollY ?? -5}` : res.error || "Scroll failed" };
       }
       case "type": {
-        const res = await callDesktopHelper("/type_text", { text: action.text || "" }, { skipConfirm });
+        const res = await callDesktopHelper(
+          "/type_text",
+          { text: action.text || "", use_clipboard: (action.text || "").length > 28 },
+          { skipConfirm }
+        );
         return { ok: res.ok, detail: res.ok ? `Typed ${(action.text || "").length} chars` : res.error || "Typing failed" };
       }
       case "hotkey": {
@@ -692,6 +952,8 @@ class ComputerUseEngine {
     maxSteps?: number;
     getHeaders: () => Promise<Record<string, string>>;
     presetActions?: ComputerUseAction[];
+    initialSteps?: ComputerUseStepLog[];
+    startAtStep?: number;
   }): Promise<void> {
     const cleanGoal = opts.goal.trim();
     if (!cleanGoal) return;
@@ -701,30 +963,35 @@ class ComputerUseEngine {
     this.abortCtrl = ctrl;
 
     const maxSteps = Math.max(1, Math.min(12, opts.maxSteps ?? (opts.presetActions ? opts.presetActions.length : 6)));
+    const startAt = Math.max(1, Math.min(maxSteps, opts.startAtStep ?? 1));
     const helperSnap = getDesktopHelperSnapshot();
     const helperConnected = helperSnap.status === "connected" && !helperSnap.emergencyStopped;
     const taskId = `cu_${Date.now()}`;
     const startedAt = new Date().toISOString();
 
+    const stepLogs: ComputerUseStepLog[] = opts.initialSteps ? [...opts.initialSteps] : [];
+
     this.patch({
       status: "capturing",
       goal: cleanGoal,
-      currentStep: 0,
+      currentStep: startAt - 1,
       maxSteps,
       currentAction: null,
       lastError: null,
       lastVisualChangePct: null,
-      steps: [],
+      steps: [...stepLogs],
     });
 
-    const stepLogs: ComputerUseStepLog[] = [];
     let finalStatus: ComputerUseStatus = "completed";
     let finalNote = "";
+    let consecutiveFailures = 0;
+    let lastActionSig = "";
+    let repeatedActionCount = 0;
 
     try {
       const headers = await opts.getHeaders();
 
-      for (let step = 1; step <= maxSteps; step++) {
+      for (let step = startAt; step <= maxSteps; step++) {
         if (ctrl.signal.aborted) {
           finalStatus = this.snap.status === "manual_takeover" ? "manual_takeover" : "stopped";
           break;
@@ -818,6 +1085,42 @@ class ComputerUseEngine {
           }
         }
 
+        // Duplicate action guard (never run the exact same action repeatedly)
+        const actionSig = `${action.type}|${action.label || ""}|${action.text || ""}|${action.key || ""}|${action.xPct ?? ""}|${action.yPct ?? ""}`;
+        if (actionSig === lastActionSig) {
+          repeatedActionCount += 1;
+        } else {
+          lastActionSig = actionSig;
+          repeatedActionCount = 1;
+        }
+        if (repeatedActionCount >= 2 && action.type !== "scroll" && action.type !== "wait") {
+          const dupMsg = `Blocked duplicate action (${action.type}: ${action.label || action.text || action.key || "target"}) — change method instead of repeating.`;
+          stepLogs.push({
+            step,
+            timestamp: new Date().toISOString(),
+            phase: "blocked",
+            action,
+            resultText: dupMsg,
+            visualChangePct: null,
+            verified: false,
+          });
+          this.patch({ steps: [...stepLogs] });
+          logMayraIssue({
+            command: cleanGoal,
+            step: `step ${step}: ${action.type}`,
+            error: dupMsg,
+            status: "blocked",
+            source: "computerUseEngine",
+          });
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 3) {
+            finalStatus = "error";
+            finalNote = `Stopped after 3 failed/repeated attempts: ${dupMsg}`;
+            break;
+          }
+          continue;
+        }
+
         // 3. ACTION
         this.patch({ status: "acting" });
         const execRes = await this.executeAction(action, helperConnected);
@@ -834,6 +1137,7 @@ class ComputerUseEngine {
         }
 
         const verified = execRes.ok && (changePct === null || changePct > 0.2 || action.type === "wait");
+        const recoveryHint = !execRes.ok ? getRecoveryStrategyHint(action, execRes.detail) : undefined;
         stepLogs.push({
           step,
           timestamp: new Date().toISOString(),
@@ -842,14 +1146,46 @@ class ComputerUseEngine {
           resultText: execRes.detail,
           visualChangePct: changePct,
           verified,
+          auditId: execRes.auditId,
+          recoveryHint,
         });
         this.patch({ steps: [...stepLogs] });
 
-        if (!execRes.ok && !helperConnected) {
-          // Honest stop when local helper is not running so we never loop pretending clicks happened
-          finalStatus = "completed";
-          finalNote = "Preview completed (local desktop-helper offline — no physical OS click/type executed).";
-          break;
+        // Save resumable checkpoint after each step (Feature B)
+        if (step < maxSteps) {
+          this.saveCheckpoint({
+            id: `cp_${taskId}`,
+            taskId,
+            goal: cleanGoal,
+            savedAt: new Date().toISOString(),
+            nextStep: step + 1,
+            maxSteps,
+            stepsCompleted: [...stepLogs],
+            reason: execRes.ok ? `Completed step ${step}` : `Paused after error at step ${step}`,
+          });
+        }
+
+        if (!execRes.ok) {
+          consecutiveFailures += 1;
+          logMayraIssue({
+            command: cleanGoal,
+            step: `step ${step}: ${action.type}`,
+            error: execRes.detail,
+            status: consecutiveFailures >= 2 ? "retried" : "open",
+            source: "computerUseEngine",
+          });
+          if (!helperConnected) {
+            finalStatus = "completed";
+            finalNote = "Preview completed (local desktop-helper offline — no physical OS click/type executed).";
+            break;
+          }
+          if (consecutiveFailures >= 3) {
+            finalStatus = "error";
+            finalNote = `Stopped after 3 failed tries: ${execRes.detail}`;
+            break;
+          }
+        } else {
+          consecutiveFailures = 0;
         }
       }
 
@@ -867,6 +1203,13 @@ class ComputerUseEngine {
         const msg = err instanceof Error ? err.message : String(err);
         finalStatus = "error";
         finalNote = msg;
+        logMayraIssue({
+          command: cleanGoal,
+          step: "computer_use_loop",
+          error: msg,
+          status: "open",
+          source: "computerUseEngine",
+        });
         this.patch({ status: "error", lastError: msg, currentAction: null });
       }
     } finally {

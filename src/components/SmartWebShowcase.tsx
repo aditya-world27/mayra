@@ -105,6 +105,8 @@ export const SmartWebShowcase: React.FC<SmartWebShowcaseProps> = ({
   const [statusStep, setStatusStep] = useState<string>("Ready");
   const [autoTour, setAutoTour] = useState(false);
   const [searchDraft, setSearchDraft] = useState("");
+  const [cartConfirmState, setCartConfirmState] = useState<"idle" | "added" | "skipped">("idle");
+  const [understoodState, setUnderstoodState] = useState<"idle" | "yes" | "no">("idle");
   const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const detailRef = useRef<HTMLDivElement | null>(null);
   const spokenIdsRef = useRef<Set<string>>(new Set());
@@ -245,16 +247,23 @@ export const SmartWebShowcase: React.FC<SmartWebShowcaseProps> = ({
         }, 160);
       }, 650);
 
+      setCartConfirmState("idle");
+      setUnderstoodState("idle");
+
       // Step 3: Speak concise natural explanation out loud
       if (speakNow && onSpeak && !spokenIdsRef.current.has(`${item.id}-${Date.now().toString().slice(0, -4)}`)) {
         spokenIdsRef.current.add(item.id);
         const shortSummary = (item.summary || "").replace(/\s+/g, " ").slice(0, 175);
+        const followUpPrompt =
+          mode === "shopping"
+            ? " Cart mein add karun? Main buy ya pay kabhi nahi karungi."
+            : " Samajh aaya? Agar nahi toh 'naya example' bolo.";
         const nextHint =
           items.length > 1 ? " Agla dekhne ke liye 'dusra dikhao' bolo." : "";
-        onSpeak(`Option ${wrapped + 1}: ${item.title}. ${shortSummary}${nextHint}`);
+        onSpeak(`Option ${wrapped + 1}: ${item.title}. ${shortSummary}${followUpPrompt}${nextHint}`);
       }
     },
-    [items, onSpeak]
+    [items, onSpeak, mode]
   );
 
   // Automatic first tour step once results load
@@ -285,7 +294,7 @@ export const SmartWebShowcase: React.FC<SmartWebShowcaseProps> = ({
     if (!state?.open) return;
     const onNav = (ev: Event) => {
       const detail = (ev as CustomEvent<{
-        dir?: "next" | "prev" | "open" | "flipkart" | "amazon" | "myntra" | "images" | "detail" | "autotour" | "stop_tour";
+        dir?: "next" | "prev" | "open" | "flipkart" | "amazon" | "myntra" | "images" | "detail" | "autotour" | "stop_tour" | "example";
       }>).detail;
       if (!detail?.dir) return;
       if (detail.dir === "next") {
@@ -298,6 +307,9 @@ export const SmartWebShowcase: React.FC<SmartWebShowcaseProps> = ({
         setDetailOpen(true);
         dispatchCursorToEl(detailRef.current, `Details: ${activeItem.title}`);
         onSpeak?.(`${activeItem.title}. ${activeItem.summary.slice(0, 260)}`);
+      } else if (detail.dir === "example" && activeItem) {
+        setUnderstoodState("no");
+        onSpeak?.(`Simple example: ${activeItem.title} ko roz ki zindagi ki tarah socho — ${activeItem.summary.slice(0, 210)}. Ab samajh aaya?`);
       } else if (detail.dir === "autotour") {
         setAutoTour(true);
         onSpeak?.("Auto tour chalu kar diya hai. Main ek ek option scroll karke dikhaungi.");
@@ -557,6 +569,78 @@ export const SmartWebShowcase: React.FC<SmartWebShowcaseProps> = ({
                     </button>
                   ))}
                 </div>
+                {/* Explicit Cart Confirmation (shopping) OR Samajh Aaya? (visual info) */}
+                {mode === "shopping" ? (
+                  <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] text-amber-100">
+                      {cartConfirmState === "added"
+                        ? "Product page opened so you can add to cart safely. MAYRA never buys or pays."
+                        : cartConfirmState === "skipped"
+                          ? "Okay, not adding to cart. Say 'dusra dikhao' to check another option."
+                          : "Cart mein add karun? (Only opens product page on Yes — never buys or pays.)"}
+                    </div>
+                    {cartConfirmState === "idle" && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCartConfirmState("added");
+                            const preferred = activeItem.storeLinks?.[0]?.url || activeItem.url;
+                            openExternalSafe(preferred);
+                            onSpeak?.("Maine product page open kar diya hai, wahan se safe Add to Cart kar lo. Buy ya pay main nahi karungi.");
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-bold cursor-pointer"
+                        >
+                          Haan, Open for Cart
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCartConfirmState("skipped");
+                            onSpeak?.("Theek hai, cart mein add nahi kar rahi hoon.");
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 text-slate-100 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Nahi
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] text-sky-100">
+                      {understoodState === "yes"
+                        ? "Awesome! Source link is above if you want to read more."
+                        : understoodState === "no"
+                          ? "Re-explained with a simpler example. Ask if you want another angle!"
+                          : "Samajh aaya? Source page upar link se khol sakte ho."}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnderstoodState("yes");
+                          onSpeak?.("Bahut badhiya! Koi aur sawaal ho toh batao.");
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-bold cursor-pointer"
+                      >
+                        Haan, Samajh Aaya
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnderstoodState("no");
+                          onSpeak?.(
+                            `Koi baat nahi, ek naya simple example lete hain: ${activeItem.title} ka matlab aasan bhasha mein — ${activeItem.summary.slice(0, 210)}. Ab clear hua?`
+                          );
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 text-sky-100 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Nahi · Naya Example
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </>

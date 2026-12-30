@@ -7,6 +7,7 @@ import { GoogleGenAI } from "@google/genai";
 import { db } from "../src/db/index.ts";
 import { userSettings } from "../src/db/schema.ts";
 import { decryptSecret, encryptSecret, maskApiKey } from "./security.ts";
+import { estimateTokens, recordProviderCost } from "./providerCostTracker.ts";
 import type {
   AiProviderId,
   CustomOpenAiProviderConfig,
@@ -855,6 +856,9 @@ export interface ProviderCompletionOutput {
   modelUsed: string;
   latencyMs: number;
   pricingTier: PricingTier;
+  estimatedUsd?: number;
+  fallbackFrom?: AiProviderId;
+  fallbackReason?: string;
 }
 
 export function resolveModelPricingTier(
@@ -984,165 +988,256 @@ export async function completeWithProviderManager(
     });
   }
 
-  if (providerId === "gemini") {
-    const key = input.geminiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
-    if (!key) throw new Error("Gemini API key missing.");
-    const ai = new GoogleGenAI({ apiKey: key, apiVersion: "v1beta" });
-    const resp = await ai.models.generateContent({
-      model: chosenModel,
-      contents: [
-        ...(input.history || []).slice(-8).map((h) => ({
-          role: h.role === "user" ? "user" : "model",
-          parts: [{ text: h.content }],
-        })),
-        { role: "user", parts: [{ text: input.prompt }] },
-      ],
-      config: input.systemInstruction ? { systemInstruction: input.systemInstruction } : undefined,
+  const recordAndReturn = (
+    out: Omit<ProviderCompletionOutput, "estimatedUsd">,
+    endpoint = "/api/ai/complete"
+  ): ProviderCompletionOutput => {
+    const promptTokens = estimateTokens(`${input.systemInstruction || ""}\n${input.prompt}`);
+    const completionTokens = estimateTokens(out.text);
+    const ledger = recordProviderCost({
+      providerId: out.providerUsed,
+      modelId: out.modelUsed,
+      pricingTier: out.pricingTier,
+      endpoint,
+      promptTokens,
+      completionTokens,
+      fallbackFrom: out.fallbackFrom,
     });
-    const text = (resp.text || "").trim();
-    if (!text) throw new Error("Gemini returned an empty response.");
-    return {
-      text,
-      providerUsed: "gemini",
-      modelUsed: chosenModel,
-      latencyMs: Date.now() - started,
-      pricingTier: "free",
-    };
-  }
+    return { ...out, estimatedUsd: ledger.estimatedUsd };
+  };
 
-  if (providerId === "groq") {
-    const key = input.groqKey?.trim() || process.env.GROQ_API_KEY?.trim();
-    if (!key) throw new Error("Groq API key missing.");
-    const text = await callOpenAiCompatibleEndpoint({
-      url: "https://api.groq.com/openai/v1/chat/completions",
-      apiKey: key,
-      model: chosenModel,
-      systemInstruction: input.systemInstruction,
-      prompt: input.prompt,
-      history: input.history,
-      temperature: input.temperature,
-      maxTokens: input.maxTokens,
-      providerName: "Groq",
-    });
-    return {
-      text,
-      providerUsed: "groq",
-      modelUsed: chosenModel,
-      latencyMs: Date.now() - started,
-      pricingTier: "free",
-    };
-  }
-
-  if (providerId === "openrouter") {
-    const key = vault.openrouterKey?.trim() || process.env.OPENROUTER_API_KEY?.trim();
-    if (!key) {
-      throw new Error("OpenRouter API key missing. Add your OpenRouter key in Settings -> AI Providers.");
+  const tryPaidFallback = async (reason: string): Promise<ProviderCompletionOutput | null> => {
+    if (pricingTier !== "paid") return null;
+    const gemKey = input.geminiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
+    const grqKey = input.groqKey?.trim() || process.env.GROQ_API_KEY?.trim();
+    const cleanReason = reason.slice(0, 180);
+    if (gemKey) {
+      const fbModel = "gemini-3.5-flash-lite";
+      const ai = new GoogleGenAI({ apiKey: gemKey, apiVersion: "v1beta" });
+      const resp = await ai.models.generateContent({
+        model: fbModel,
+        contents: [
+          ...(input.history || []).slice(-8).map((h) => ({
+            role: h.role === "user" ? "user" : "model",
+            parts: [{ text: h.content }],
+          })),
+          { role: "user", parts: [{ text: input.prompt }] },
+        ],
+        config: input.systemInstruction ? { systemInstruction: input.systemInstruction } : undefined,
+      });
+      const text = (resp.text || "").trim();
+      if (text) {
+        return recordAndReturn({
+          text,
+          providerUsed: "gemini",
+          modelUsed: fbModel,
+          latencyMs: Date.now() - started,
+          pricingTier: "free",
+          fallbackFrom: providerId,
+          fallbackReason: cleanReason,
+        });
+      }
     }
-    const text = await callOpenAiCompatibleEndpoint({
-      url: "https://openrouter.ai/api/v1/chat/completions",
-      apiKey: key,
-      model: chosenModel,
-      systemInstruction: input.systemInstruction,
-      prompt: input.prompt,
-      history: input.history,
-      temperature: input.temperature,
-      maxTokens: input.maxTokens,
-      extraHeaders: {
-        "HTTP-Referer": process.env.APP_URL || "http://localhost:3000",
-        "X-Title": "MAYRA AI",
-      },
-      providerName: "OpenRouter",
-    });
-    return {
-      text,
-      providerUsed: "openrouter",
-      modelUsed: chosenModel,
-      latencyMs: Date.now() - started,
-      pricingTier,
-    };
-  }
-
-  if (providerId === "grok") {
-    const key = vault.grokKey?.trim() || process.env.GROK_API_KEY?.trim();
-    if (!key) {
-      throw new Error("xAI Grok API key missing. Add your Grok key in Settings -> AI Providers.");
+    if (grqKey) {
+      const fbModel = "llama-3.3-70b-versatile";
+      const text = await callOpenAiCompatibleEndpoint({
+        url: "https://api.groq.com/openai/v1/chat/completions",
+        apiKey: grqKey,
+        model: fbModel,
+        systemInstruction: input.systemInstruction,
+        prompt: input.prompt,
+        history: input.history,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        providerName: "Groq",
+      });
+      if (text) {
+        return recordAndReturn({
+          text,
+          providerUsed: "groq",
+          modelUsed: fbModel,
+          latencyMs: Date.now() - started,
+          pricingTier: "free",
+          fallbackFrom: providerId,
+          fallbackReason: cleanReason,
+        });
+      }
     }
-    const text = await callOpenAiCompatibleEndpoint({
-      url: "https://api.x.ai/v1/chat/completions",
-      apiKey: key,
-      model: chosenModel,
-      systemInstruction: input.systemInstruction,
-      prompt: input.prompt,
-      history: input.history,
-      temperature: input.temperature,
-      maxTokens: input.maxTokens,
-      providerName: "xAI Grok",
-    });
-    return {
-      text,
-      providerUsed: "grok",
-      modelUsed: chosenModel,
-      latencyMs: Date.now() - started,
-      pricingTier: "paid",
-    };
-  }
+    return null;
+  };
 
-  if (providerId === "ollama") {
-    const status = await detectOllamaDaemon(vault.ollamaBaseUrl);
-    if (!status.online) {
-      throw new Error(status.error || "Ollama daemon is offline.");
+  try {
+    if (providerId === "gemini") {
+      const key = input.geminiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
+      if (!key) throw new Error("Gemini API key missing.");
+      const ai = new GoogleGenAI({ apiKey: key, apiVersion: "v1beta" });
+      const resp = await ai.models.generateContent({
+        model: chosenModel,
+        contents: [
+          ...(input.history || []).slice(-8).map((h) => ({
+            role: h.role === "user" ? "user" : "model",
+            parts: [{ text: h.content }],
+          })),
+          { role: "user", parts: [{ text: input.prompt }] },
+        ],
+        config: input.systemInstruction ? { systemInstruction: input.systemInstruction } : undefined,
+      });
+      const text = (resp.text || "").trim();
+      if (!text) throw new Error("Gemini returned an empty response.");
+      return recordAndReturn({
+        text,
+        providerUsed: "gemini",
+        modelUsed: chosenModel,
+        latencyMs: Date.now() - started,
+        pricingTier: "free",
+      });
     }
-    const endpoint = `${status.baseUrl}/v1/chat/completions`;
-    const text = await callOpenAiCompatibleEndpoint({
-      url: endpoint,
-      model: chosenModel,
-      systemInstruction: input.systemInstruction,
-      prompt: input.prompt,
-      history: input.history,
-      temperature: input.temperature,
-      maxTokens: input.maxTokens,
-      providerName: "Ollama",
-    });
-    return {
-      text,
-      providerUsed: "ollama",
-      modelUsed: chosenModel,
-      latencyMs: Date.now() - started,
-      pricingTier: "local",
-    };
-  }
 
-  if (providerId === "custom_openai") {
-    const valid = validateCustomProviderUrl(vault.customOpenAi.baseUrl);
-    if (!valid.valid || !valid.normalized) {
-      throw new Error(valid.error || "Custom OpenAI endpoint is not configured.");
+    if (providerId === "groq") {
+      const key = input.groqKey?.trim() || process.env.GROQ_API_KEY?.trim();
+      if (!key) throw new Error("Groq API key missing.");
+      const text = await callOpenAiCompatibleEndpoint({
+        url: "https://api.groq.com/openai/v1/chat/completions",
+        apiKey: key,
+        model: chosenModel,
+        systemInstruction: input.systemInstruction,
+        prompt: input.prompt,
+        history: input.history,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        providerName: "Groq",
+      });
+      return recordAndReturn({
+        text,
+        providerUsed: "groq",
+        modelUsed: chosenModel,
+        latencyMs: Date.now() - started,
+        pricingTier: "free",
+      });
     }
-    if (!chosenModel) {
-      throw new Error("Custom OpenAI model ID is not configured.");
-    }
-    const endpoint = valid.normalized.endsWith("/chat/completions")
-      ? valid.normalized
-      : `${valid.normalized}/chat/completions`;
-    const text = await callOpenAiCompatibleEndpoint({
-      url: endpoint,
-      apiKey: vault.customOpenAi.apiKey,
-      model: chosenModel,
-      systemInstruction: input.systemInstruction,
-      prompt: input.prompt,
-      history: input.history,
-      temperature: input.temperature,
-      maxTokens: input.maxTokens,
-      extraHeaders: vault.customOpenAi.customHeaders,
-      providerName: vault.customOpenAi.label || "Custom Provider",
-    });
-    return {
-      text,
-      providerUsed: "custom_openai",
-      modelUsed: chosenModel,
-      latencyMs: Date.now() - started,
-      pricingTier,
-    };
-  }
 
-  throw new Error(`Unsupported provider: ${providerId}`);
+    if (providerId === "openrouter") {
+      const key = vault.openrouterKey?.trim() || process.env.OPENROUTER_API_KEY?.trim();
+      if (!key) {
+        throw new Error("OpenRouter API key missing. Add your OpenRouter key in Settings -> AI Providers.");
+      }
+      const text = await callOpenAiCompatibleEndpoint({
+        url: "https://openrouter.ai/api/v1/chat/completions",
+        apiKey: key,
+        model: chosenModel,
+        systemInstruction: input.systemInstruction,
+        prompt: input.prompt,
+        history: input.history,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        extraHeaders: {
+          "HTTP-Referer": process.env.APP_URL || "http://localhost:3000",
+          "X-Title": "MAYRA AI",
+        },
+        providerName: "OpenRouter",
+      });
+      return recordAndReturn({
+        text,
+        providerUsed: "openrouter",
+        modelUsed: chosenModel,
+        latencyMs: Date.now() - started,
+        pricingTier,
+      });
+    }
+
+    if (providerId === "grok") {
+      const key = vault.grokKey?.trim() || process.env.GROK_API_KEY?.trim();
+      if (!key) {
+        throw new Error("xAI Grok API key missing. Add your Grok key in Settings -> AI Providers.");
+      }
+      const text = await callOpenAiCompatibleEndpoint({
+        url: "https://api.x.ai/v1/chat/completions",
+        apiKey: key,
+        model: chosenModel,
+        systemInstruction: input.systemInstruction,
+        prompt: input.prompt,
+        history: input.history,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        providerName: "xAI Grok",
+      });
+      return recordAndReturn({
+        text,
+        providerUsed: "grok",
+        modelUsed: chosenModel,
+        latencyMs: Date.now() - started,
+        pricingTier: "paid",
+      });
+    }
+
+    if (providerId === "ollama") {
+      const status = await detectOllamaDaemon(vault.ollamaBaseUrl);
+      if (!status.online) {
+        throw new Error(status.error || "Ollama daemon is offline.");
+      }
+      const endpoint = `${status.baseUrl}/v1/chat/completions`;
+      const text = await callOpenAiCompatibleEndpoint({
+        url: endpoint,
+        model: chosenModel,
+        systemInstruction: input.systemInstruction,
+        prompt: input.prompt,
+        history: input.history,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        providerName: "Ollama",
+      });
+      return recordAndReturn({
+        text,
+        providerUsed: "ollama",
+        modelUsed: chosenModel,
+        latencyMs: Date.now() - started,
+        pricingTier: "local",
+      });
+    }
+
+    if (providerId === "custom_openai") {
+      const valid = validateCustomProviderUrl(vault.customOpenAi.baseUrl);
+      if (!valid.valid || !valid.normalized) {
+        throw new Error(valid.error || "Custom OpenAI endpoint is not configured.");
+      }
+      if (!chosenModel) {
+        throw new Error("Custom OpenAI model ID is not configured.");
+      }
+      const endpoint = valid.normalized.endsWith("/chat/completions")
+        ? valid.normalized
+        : `${valid.normalized}/chat/completions`;
+      const text = await callOpenAiCompatibleEndpoint({
+        url: endpoint,
+        apiKey: vault.customOpenAi.apiKey,
+        model: chosenModel,
+        systemInstruction: input.systemInstruction,
+        prompt: input.prompt,
+        history: input.history,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        extraHeaders: vault.customOpenAi.customHeaders,
+        providerName: vault.customOpenAi.label || "Custom Provider",
+      });
+      return recordAndReturn({
+        text,
+        providerUsed: "custom_openai",
+        modelUsed: chosenModel,
+        latencyMs: Date.now() - started,
+        pricingTier,
+      });
+    }
+
+    throw new Error(`Unsupported provider: ${providerId}`);
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (pricingTier === "paid") {
+      try {
+        const fb = await tryPaidFallback(errMsg);
+        if (fb) return fb;
+      } catch {
+        // Re-throw original paid provider error if free fallback also fails
+      }
+    }
+    throw err;
+  }
 }

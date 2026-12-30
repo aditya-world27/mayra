@@ -35,6 +35,11 @@ export interface PredictiveInputContext {
   memories: MemoryItem[];
   myLife: MyLifeState;
   sessions: ChatSession[];
+  cpuLoadPct?: number;
+  memUsedPct?: number;
+  diskUsedPct?: number | null;
+  diskFreeGb?: number | null;
+  paidCostUsdToday?: number;
 }
 
 export function generatePredictiveRecommendations(
@@ -96,6 +101,52 @@ export function generatePredictiveRecommendations(
       reason: "Screen Lock, desktop screenshot context, local app launch, and Restart/Power Off require mayra_desktop.py on 127.0.0.1:8765.",
       actionLabel: "Open Linux Desktop",
       targetPage: "linux",
+    });
+  }
+
+  // 3b. Real host disk / RAM / CPU / API cost health checks
+  if (typeof ctx.diskUsedPct === "number" && ctx.diskUsedPct >= 88) {
+    recs.push({
+      id: "rec-disk-pressure",
+      priority: ctx.diskUsedPct >= 95 ? "urgent" : "high",
+      category: "self_heal",
+      title: `Low Disk Space (${ctx.diskUsedPct}% used)`,
+      reason: `Only ${ctx.diskFreeGb ?? "low"} GB remaining on host volume. Clear old caches or downloads before pulling local models.`,
+      actionLabel: "Inspect Diagnostics",
+      targetPage: "mission_control",
+    });
+  }
+  if (typeof ctx.memUsedPct === "number" && ctx.memUsedPct >= 88) {
+    recs.push({
+      id: "rec-ram-pressure",
+      priority: "high",
+      category: "self_heal",
+      title: `High RAM Pressure (${ctx.memUsedPct}%)`,
+      reason: "Close unused tabs or switch to lighter cloud/local models to keep MAYRA responsive.",
+      actionLabel: "Open Settings",
+      targetPage: "settings",
+    });
+  }
+  if (typeof ctx.cpuLoadPct === "number" && ctx.cpuLoadPct >= 88) {
+    recs.push({
+      id: "rec-cpu-pressure",
+      priority: "high",
+      category: "self_heal",
+      title: `High CPU Load (${ctx.cpuLoadPct}%)`,
+      reason: "Host CPU load is elevated; pause heavy background jobs or webcam gesture tracking if lagging.",
+      actionLabel: "Open System Health",
+      targetPage: "mission_control",
+    });
+  }
+  if (typeof ctx.paidCostUsdToday === "number" && ctx.paidCostUsdToday >= 1.0) {
+    recs.push({
+      id: "rec-cost-alert",
+      priority: "high",
+      category: "workflow",
+      title: `Paid AI Spend Today: $${ctx.paidCostUsdToday.toFixed(2)}`,
+      reason: "Review token usage in AI Providers or switch back to Free-Only / Local Ollama routing.",
+      actionLabel: "Open Cost Tracker",
+      targetPage: "settings",
     });
   }
 

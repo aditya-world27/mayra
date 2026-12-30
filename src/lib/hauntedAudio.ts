@@ -3,6 +3,45 @@
 let ambientCtx: AudioContext | null = null;
 let ambientMasterGain: GainNode | null = null;
 let ambientOscs: Array<{ stop: () => void }> = [];
+let hunterVolumeLimit = 0.7;
+const activeHunterContexts = new Set<AudioContext>();
+let hunterScareTimer: number | null = null;
+let hunterSchedulerActive = false;
+
+export function setHunterVolumeLimit(limit: number): void {
+  hunterVolumeLimit = Math.max(0.05, Math.min(1.0, Number.isFinite(limit) ? limit : 0.7));
+  if (ambientCtx && ambientMasterGain && ambientCtx.state !== "closed") {
+    try {
+      ambientMasterGain.gain.setTargetAtTime(Math.min(0.28, 0.14 * hunterVolumeLimit), ambientCtx.currentTime, 0.15);
+    } catch {}
+  }
+}
+
+function createTrackedHunterContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    activeHunterContexts.add(ctx);
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+function closeTrackedHunterContext(ctx: AudioContext, delayMs: number): void {
+  window.setTimeout(() => {
+    activeHunterContexts.delete(ctx);
+    try {
+      if (ctx.state !== "closed") void ctx.close().catch(() => {});
+    } catch {}
+  }, delayMs);
+}
 
 function createDarkReverbImpulse(ctx: AudioContext, durationSec = 3.1, decay = 2.8): AudioBuffer {
   const sampleRate = ctx.sampleRate;
@@ -430,4 +469,261 @@ export function spookifySpeechText(raw: string): string {
     .replace(/^[,\s.]+|[,\s]+$/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Original synthesized creepy ghostly laughter (formant-filtered chuckles + dark hall reverb).
+ * Strictly respects hunterVolumeLimit and stops immediately on stopAllHunterEffects().
+ */
+export function playCreepyLaughter(volume?: number): void {
+  const ctx = createTrackedHunterContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.03, Math.min(1.0, (volume ?? 0.55) * hunterVolumeLimit));
+    const now = ctx.currentTime;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(vol, now);
+    master.connect(ctx.destination);
+
+    const reverb = ctx.createConvolver();
+    reverb.buffer = createDarkReverbImpulse(ctx, 2.2, 2.5);
+    const revGain = ctx.createGain();
+    revGain.gain.value = 0.42;
+    reverb.connect(revGain);
+    revGain.connect(master);
+
+    // 5 uneven spectral chuckle pulses descending into a rasp
+    const pulses = [
+      { t: 0.0, d: 0.16, f: 420 },
+      { t: 0.24, d: 0.17, f: 375 },
+      { t: 0.50, d: 0.18, f: 325 },
+      { t: 0.78, d: 0.21, f: 270 },
+      { t: 1.08, d: 0.32, f: 215 },
+    ];
+    for (const p of pulses) {
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(p.f, now + p.t);
+      osc.frequency.exponentialRampToValueAtTime(p.f * 0.72, now + p.t + p.d);
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(p.f * 2.1, now + p.t);
+      bp.Q.value = 5.5;
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now + p.t);
+      g.gain.linearRampToValueAtTime(0.28, now + p.t + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, now + p.t + p.d);
+
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(master);
+      g.connect(reverb);
+      osc.start(now + p.t);
+      osc.stop(now + p.t + p.d + 0.05);
+    }
+
+    // Breathy eerie whisper layer
+    const noise = ctx.createBufferSource();
+    noise.buffer = createNoiseBuffer(ctx, 1.7);
+    const nBp = ctx.createBiquadFilter();
+    nBp.type = "bandpass";
+    nBp.frequency.value = 920;
+    nBp.Q.value = 2.8;
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.18, now + 0.15);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 1.55);
+    noise.connect(nBp);
+    nBp.connect(nGain);
+    nGain.connect(reverb);
+    noise.start(now);
+    noise.stop(now + 1.65);
+
+    closeTrackedHunterContext(ctx, 3400);
+  } catch {
+    closeTrackedHunterContext(ctx, 100);
+  }
+}
+
+/**
+ * Plays one of several original eerie ambient cues (slow footsteps, metallic creak, or dissonant music-box notes).
+ */
+export function playRandomEerieSound(volume?: number): void {
+  const pick = Math.random();
+  if (pick < 0.38) {
+    playCreepyLaughter(volume);
+    return;
+  }
+  const ctx = createTrackedHunterContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.03, Math.min(1.0, (volume ?? 0.45) * hunterVolumeLimit));
+    const now = ctx.currentTime;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(vol, now);
+    master.connect(ctx.destination);
+
+    if (pick < 0.7) {
+      // Distant slow footsteps thuds
+      for (const offset of [0.0, 0.72, 1.48, 2.3]) {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(76, now + offset);
+        osc.frequency.exponentialRampToValueAtTime(28, now + offset + 0.18);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, now + offset);
+        g.gain.linearRampToValueAtTime(0.42, now + offset + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.24);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(now + offset);
+        osc.stop(now + offset + 0.28);
+      }
+      closeTrackedHunterContext(ctx, 3000);
+    } else {
+      // Haunted detuned music-box tritone chime
+      const notes = [523.25, 493.88, 369.99, 349.23];
+      notes.forEach((freq, i) => {
+        const t = now + i * 0.48;
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(freq, t);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.965, t + 1.1);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.18, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0008, t + 1.35);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t);
+        osc.stop(t + 1.45);
+      });
+      closeTrackedHunterContext(ctx, 3600);
+    }
+  } catch {
+    closeTrackedHunterContext(ctx, 100);
+  }
+}
+
+/**
+ * Plays a sudden startling jumpscare sting capped by hunterVolumeLimit.
+ */
+export function playJumpscareSound(volume?: number): void {
+  const ctx = createTrackedHunterContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.05, Math.min(1.0, (volume ?? 0.85) * hunterVolumeLimit));
+    const now = ctx.currentTime;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(vol, now);
+    master.connect(ctx.destination);
+
+    // Sub impact slam
+    const sub = ctx.createOscillator();
+    sub.type = "sine";
+    sub.frequency.setValueAtTime(110, now);
+    sub.frequency.exponentialRampToValueAtTime(26, now + 0.85);
+    const subG = ctx.createGain();
+    subG.gain.setValueAtTime(0.85, now);
+    subG.gain.exponentialRampToValueAtTime(0.001, now + 1.05);
+    sub.connect(subG);
+    subG.connect(master);
+    sub.start(now);
+    sub.stop(now + 1.1);
+
+    // Sharp dissonant metallic screech burst
+    for (const f of [932, 1318, 1760]) {
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.68, now + 0.82);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = f;
+      bp.Q.value = 3.2;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.24, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.92);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(master);
+      osc.start(now);
+      osc.stop(now + 0.98);
+    }
+
+    closeTrackedHunterContext(ctx, 1400);
+  } catch {
+    closeTrackedHunterContext(ctx, 100);
+  }
+}
+
+/**
+ * Schedules random eerie sounds & original creepy laughter every 30-90 seconds,
+ * with occasional sudden jumpscare callbacks when jumpscareOff is false.
+ */
+export function startHunterScareScheduler(opts: {
+  volumeLimit: number;
+  jumpscareOff: boolean;
+  onJumpscare?: () => void;
+}): void {
+  stopHunterScareSchedulerOnly();
+  setHunterVolumeLimit(opts.volumeLimit);
+  hunterSchedulerActive = true;
+
+  const scheduleNext = () => {
+    if (!hunterSchedulerActive) return;
+    // 30 to 90 seconds randomized interval
+    const waitMs = 30000 + Math.floor(Math.random() * 60000);
+    hunterScareTimer = window.setTimeout(() => {
+      if (!hunterSchedulerActive) return;
+      if (!opts.jumpscareOff && opts.onJumpscare && Math.random() < 0.42) {
+        playJumpscareSound(0.82);
+        opts.onJumpscare();
+      } else {
+        playRandomEerieSound(0.55);
+      }
+      scheduleNext();
+    }, waitMs);
+  };
+
+  scheduleNext();
+}
+
+function stopHunterScareSchedulerOnly(): void {
+  hunterSchedulerActive = false;
+  if (hunterScareTimer !== null) {
+    window.clearTimeout(hunterScareTimer);
+    hunterScareTimer = null;
+  }
+}
+
+/**
+ * Immediate emergency kill switch: cancels all Hunter timers, stops ambient drone,
+ * and closes every active horror AudioContext immediately with zero delay.
+ */
+export function stopAllHunterEffects(): void {
+  stopHunterScareSchedulerOnly();
+  const ctx = ambientCtx;
+  const oscs = ambientOscs;
+  ambientCtx = null;
+  ambientMasterGain = null;
+  ambientOscs = [];
+  if (ctx) {
+    for (const osc of oscs) {
+      try {
+        osc.stop();
+      } catch {}
+    }
+    try {
+      if (ctx.state !== "closed") void ctx.close().catch(() => {});
+    } catch {}
+  }
+  for (const hCtx of Array.from(activeHunterContexts)) {
+    activeHunterContexts.delete(hCtx);
+    try {
+      if (hCtx.state !== "closed") void hCtx.close().catch(() => {});
+    } catch {}
+  }
 }

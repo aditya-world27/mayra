@@ -23,6 +23,7 @@ export const DESKTOP_TOOL_NAMES = new Set<string>([
   "desktop_type_text",
   "desktop_press_key",
   "desktop_click",
+  "desktop_scroll",
   "desktop_browser_task",
   "desktop_automation_routines",
   "desktop_list_windows",
@@ -322,11 +323,19 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "desktop_type_text",
     description:
-      "Type text into the currently focused desktop window on Kali Linux via xdotool (triggers user confirmation modal first).",
+      "Fast keyboard typing into the currently focused desktop window on Kali Linux/Windows. Long, multiline, or non-ASCII text automatically uses fast clipboard paste to avoid xdotool timeouts. Set press_enter=true to submit immediately after typing.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        text: { type: Type.STRING, description: "Exact text to type on the keyboard." },
+        text: { type: Type.STRING, description: "Exact text to type or paste." },
+        press_enter: {
+          type: Type.BOOLEAN,
+          description: "If true, press Enter/Return right after typing to submit/search.",
+        },
+        use_clipboard: {
+          type: Type.BOOLEAN,
+          description: "If true, force fast clipboard paste instead of key-by-key typing.",
+        },
       },
       required: ["text"],
     },
@@ -346,7 +355,7 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "desktop_click",
     description:
-      "Click or scroll anywhere on the user's Kali Linux or Windows desktop screen. Provide either target_element (natural-language UI description like 'Submit button', 'YouTube search bar', 'Close icon') to locate visually via screen capture, OR numeric x/y pixel or x_pct/y_pct (0-100) coordinates. Triggers confirmation first.",
+      "Click anywhere on the user's Kali Linux or Windows desktop screen. Provide either target_element (natural-language UI description) OR numeric x/y pixel or x_pct/y_pct (0-100) coordinates. If scroll_y is supplied without coordinates, it defaults to the screen center (prefer desktop_scroll for scrolling).",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -380,7 +389,37 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         scroll_y: {
           type: Type.INTEGER,
-          description: "Optional vertical scroll wheel steps (positive=up, negative=down).",
+          description: "Optional vertical scroll wheel steps (positive=up, negative=down). Defaults to screen center if no coordinates provided.",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_scroll",
+    description:
+      "Dedicated screen scroll tool (defaults to screen center if no coordinates given). Automatically checks the screen before and after scrolling to verify whether the page actually moved.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        direction: {
+          type: Type.STRING,
+          description: "Scroll direction: 'down' (default), 'up', 'top', or 'bottom'.",
+        },
+        amount: {
+          type: Type.INTEGER,
+          description: "Scroll wheel notch steps (1-20, default 5).",
+        },
+        scroll_y: {
+          type: Type.INTEGER,
+          description: "Optional signed scroll steps (negative=down, positive=up).",
+        },
+        x_pct: {
+          type: Type.NUMBER,
+          description: "Optional horizontal percentage (0-100, defaults to 50 center).",
+        },
+        y_pct: {
+          type: Type.NUMBER,
+          description: "Optional vertical percentage (0-100, defaults to 50 center).",
         },
       },
     },
