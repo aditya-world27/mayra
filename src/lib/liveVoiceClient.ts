@@ -158,6 +158,8 @@ export class LiveVoiceClient {
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
   private keepaliveTimer: number | null = null;
+  private processingWatchdogTimer: number | null = null;
+  private outputIdleTimer: number | null = null;
   private lastOptions: LiveVoiceConnectOptions | null = null;
   private seenToolCallKeys = new Set<string>();
   private recentTurnsContext: string[] = [];
@@ -197,6 +199,39 @@ export class LiveVoiceClient {
     }
   }
 
+  private clearProcessingWatchdog(): void {
+    if (this.processingWatchdogTimer !== null) {
+      window.clearTimeout(this.processingWatchdogTimer);
+      this.processingWatchdogTimer = null;
+    }
+  }
+
+  private armProcessingWatchdog(ms = 14000): void {
+    this.clearProcessingWatchdog();
+    this.processingWatchdogTimer = window.setTimeout(() => {
+      this.processingWatchdogTimer = null;
+      if (this.closed || this.manualDisconnect) return;
+      if (this.activeSources.size > 0) return;
+      if (this.sessionState === "PROCESSING") {
+        this.lastInputTranscript = "";
+        this.lastOutputTranscript = "";
+        this.applyMicTrackPause(false);
+        this.callbacks.onSpeakingChange(false);
+        this.setState(this.micEnabled ? "LISTENING" : "MUTED");
+        this.callbacks.onStatusChange(
+          this.micEnabled ? "Ready · Listening again" : "Microphone Muted"
+        );
+      }
+    }, ms);
+  }
+
+  private clearOutputIdleTimer(): void {
+    if (this.outputIdleTimer !== null) {
+      window.clearTimeout(this.outputIdleTimer);
+      this.outputIdleTimer = null;
+    }
+  }
+
   private clearTimers(): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
@@ -206,6 +241,8 @@ export class LiveVoiceClient {
       window.clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
+    this.clearProcessingWatchdog();
+    this.clearOutputIdleTimer();
   }
 
   private applyMicTrackPause(paused: boolean): void {
@@ -440,15 +477,18 @@ export class LiveVoiceClient {
             }, 250);
           }
         } else if (msg.type === "audio" && typeof msg.audio === "string") {
+          this.clearProcessingWatchdog();
           this.scheduleOutputAudio(msg.audio);
         } else if (msg.type === "inputTranscript" && typeof msg.text === "string") {
           const isDup = msg.text.trim().length >= 4 && msg.text === this.lastInputTranscript;
           if (!isDup) {
             this.lastInputTranscript = msg.text;
             this.setState("PROCESSING");
+            this.armProcessingWatchdog(14000);
             this.callbacks.onInputTranscript(msg.text);
           }
         } else if (msg.type === "outputTranscript" && typeof msg.text === "string") {
+          this.clearProcessingWatchdog();
           const isDup = msg.text.trim().length >= 4 && msg.text === this.lastOutputTranscript;
           if (!isDup) {
             this.lastOutputTranscript = msg.text;
@@ -468,12 +508,14 @@ export class LiveVoiceClient {
           });
           if (uniqueCalls.length > 0 && this.callbacks.onToolCalls) {
             this.setState("PROCESSING");
+            this.armProcessingWatchdog(20000);
             this.callbacks.onStatusChange(`Running ${uniqueCalls.map((c) => c.name).join(", ")}...`);
             void this.callbacks
               .onToolCalls(uniqueCalls)
               .then((responses) => {
                 if (!this.closed && this.ws && this.ws.readyState === WebSocket.OPEN) {
                   this.ws.send(JSON.stringify({ type: "tool_response", responses }));
+                  this.armProcessingWatchdog(14000);
                 }
               })
               .catch((err) => {
@@ -489,17 +531,22 @@ export class LiveVoiceClient {
                       })),
                     })
                   );
+                  this.armProcessingWatchdog(12000);
                 }
               });
           }
         } else if (msg.type === "interrupted") {
+          this.clearProcessingWatchdog();
+          this.clearOutputIdleTimer();
           this.lastOutputTranscript = "";
           this.interruptPlayback();
           this.callbacks.onStatusChange(this.micEnabled ? "Interrupted · Listening" : "Microphone Muted");
         } else if (msg.type === "turnComplete") {
+          this.clearProcessingWatchdog();
           this.lastInputTranscript = "";
           this.lastOutputTranscript = "";
           if (this.activeSources.size === 0) {
+            this.clearOutputIdleTimer();
             this.applyMicTrackPause(false);
             this.callbacks.onSpeakingChange(false);
             this.setState(this.micEnabled ? "LISTENING" : "MUTED");
@@ -726,6 +773,7 @@ export class LiveVoiceClient {
     source.onended = () => {
       this.activeSources.delete(source);
       if (this.activeSources.size === 0 && !this.closed && !this.manualDisconnect) {
+        this.clearOutputIdleTimer();
         this.stopOutputPump();
         this.callbacks.onAudioLevel(0);
         this.callbacks.onSpeakingChange(false);
@@ -736,6 +784,25 @@ export class LiveVoiceClient {
         );
       }
     };
+
+    // Safety fallback if a Web Audio source stalls or never fires onended
+    const remainingMs = Math.max(2500, Math.round((this.nextStartTime - this.outputCtx.currentTime) * 1000) + 2500);
+    this.clearOutputIdleTimer();
+    this.outputIdleTimer = window.setTimeout(() => {
+      this.outputIdleTimer = null;
+      if (this.closed || this.manualDisconnect) return;
+      if (this.activeSources.size > 0) {
+        this.activeSources.clear();
+      }
+      this.stopOutputPump();
+      this.callbacks.onAudioLevel(0);
+      this.callbacks.onSpeakingChange(false);
+      this.applyMicTrackPause(false);
+      this.setState(this.micEnabled ? "LISTENING" : "MUTED");
+      this.callbacks.onStatusChange(
+        this.micEnabled ? "Gemini Live · Listening" : "Microphone Muted"
+      );
+    }, remainingMs);
 
     source.start(startAt);
   }
@@ -794,6 +861,7 @@ export class LiveVoiceClient {
     if (!clean) return;
     this.recordContextTurn("user", clean);
     this.setState("PROCESSING");
+    this.armProcessingWatchdog(14000);
     this.ws.send(JSON.stringify({ type: "text", text: clean }));
   }
 

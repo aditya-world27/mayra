@@ -28,6 +28,7 @@ import {
 } from "../lib/permissionPrefs";
 import { loadMayraBrainConfig, saveMayraBrainConfig } from "../lib/mayraBrain";
 import { playSoftTestTone, unlockSharedAudioContext } from "../lib/audioUnlock";
+import { desktopBridge } from "../lib/desktopBridge";
 
 export type GuideDoctorTab = "guide" | "permissions" | "doctor";
 
@@ -76,13 +77,51 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
   const [checks, setChecks] = useState<DoctorCheck[]>([]);
   const [runningDoctor, setRunningDoctor] = useState(false);
   const [fixSummary, setFixSummary] = useState<string | null>(null);
+  const [liveBrowserPerms, setLiveBrowserPerms] = useState<Record<string, string>>({});
+  const [helperOnline, setHelperOnline] = useState(false);
+  const [serverCaps, setServerCaps] = useState<Record<string, boolean> | null>(null);
+
+  const probePermissionHealth = useCallback(async () => {
+    const helperSnap = desktopBridge.getSnapshot();
+    setHelperOnline(helperSnap.status === "connected" && !helperSnap.emergencyStopped);
+
+    const browserMap: Record<string, string> = {};
+    if (typeof navigator !== "undefined" && navigator.permissions?.query) {
+      for (const name of ["microphone", "camera", "notifications"] as const) {
+        try {
+          const st = await navigator.permissions.query({ name: name as PermissionName });
+          browserMap[name] = st.state;
+        } catch {
+          browserMap[name] = "unknown";
+        }
+      }
+    }
+    setLiveBrowserPerms(browserMap);
+
+    try {
+      const r = await fetch("/api/permissions", { credentials: "include" });
+      if (r.ok) {
+        const data = (await r.json()) as { capabilities?: Record<string, unknown> };
+        if (data.capabilities && typeof data.capabilities === "object") {
+          const boolMap: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(data.capabilities)) {
+            if (typeof v === "boolean") boolMap[k] = v;
+          }
+          setServerCaps(boolMap);
+        }
+      }
+    } catch {
+      setServerCaps(null);
+    }
+  }, []);
 
   useEffect(() => {
     if (open) {
       setTab(initialTab);
       setPrefs(loadPermissionPrefs());
+      void probePermissionHealth();
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, probePermissionHealth]);
 
   const runDiagnostics = useCallback(async () => {
     setRunningDoctor(true);
@@ -555,55 +594,136 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
 
           {tab === "permissions" && (
             <div className="space-y-3">
-              <div className="rounded-xl border border-emerald-400/35 bg-emerald-950/30 p-3 flex items-center justify-between gap-3">
+              <div className="rounded-xl border border-emerald-400/35 bg-emerald-950/30 p-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div className="text-xs font-bold text-emerald-200">Always Allow All Safe Actions</div>
+                  <div className="text-xs font-bold text-emerald-200">Centralized Permission Manager &amp; Always Allow</div>
                   <p className="text-[11px] text-slate-300">
-                    Ek baar ON karo — MAYRA mic, camera, cursor, keyboard &amp; web apps open karte waqt baar-baar permission nahi mangegi.
+                    Safe actions can bypass repeat popups. Hard-destructive actions (delete, shell, payments, email/message send) always ask confirmation.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = setAlwaysAllowAll(!prefs.alwaysAllowAll);
-                    setPrefs(next);
-                  }}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap ${
-                    prefs.alwaysAllowAll
-                      ? "bg-emerald-500 text-slate-950"
-                      : "bg-slate-800 border border-white/20 text-slate-200"
-                  }`}
-                >
-                  {prefs.alwaysAllowAll ? "ON · Always Allowed" : "Enable All"}
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void probePermissionHealth()}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-white/20 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    Re-check Health
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = setAlwaysAllowAll(!prefs.alwaysAllowAll);
+                      setPrefs(next);
+                    }}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap ${
+                      prefs.alwaysAllowAll
+                        ? "bg-emerald-500 text-slate-950"
+                        : "bg-slate-800 border border-white/20 text-slate-200"
+                    }`}
+                  >
+                    {prefs.alwaysAllowAll ? "ON · Safe Always Allowed" : "Enable All Safe"}
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-2">
                 {ALWAYS_ALLOW_CATEGORIES.map((cat) => {
                   const allowed = prefs.alwaysAllowAll || prefs.categories[cat.key];
+                  const isRequired = ["microphone", "screen_capture", "accessibility"].includes(cat.key);
+                  const browserState =
+                    cat.key === "microphone" || cat.key === "camera" || cat.key === "notifications"
+                      ? liveBrowserPerms[cat.key] || "unknown"
+                      : null;
+                  const needsHelper = ["accessibility", "application_control", "file_access"].includes(cat.key);
+                  const realHealthy = browserState
+                    ? browserState === "granted"
+                    : needsHelper
+                      ? helperOnline
+                      : true;
+                  const warningText =
+                    browserState === "denied"
+                      ? "Blocked by browser! Allow in site lock icon → Site Settings."
+                      : browserState === "prompt"
+                        ? "Browser permission not granted yet — browser will prompt on first use."
+                        : needsHelper && !helperOnline
+                          ? "Local desktop-helper (127.0.0.1:8765) is offline — physical OS control unavailable."
+                          : null;
+                  const grantHint =
+                    cat.key === "microphone" || cat.key === "camera" || cat.key === "notifications"
+                      ? `Browser: Lock icon → ${cat.label} → Allow`
+                      : cat.key === "screen_capture"
+                        ? "Browser: Click 'Share Screen' when prompted (or run desktop-helper on Kali/Windows)."
+                        : cat.key === "browser_control"
+                          ? "Allow pop-ups for this site so MAYRA can launch web apps cleanly."
+                          : "Start local desktop-helper (./desktop-helper/install.sh) and grant OS Accessibility / X11 input.";
                   return (
                     <div
                       key={cat.key}
-                      className="rounded-xl border border-white/10 bg-slate-900/70 p-2.5 flex items-center justify-between gap-2"
+                      className="rounded-xl border border-white/10 bg-slate-900/70 p-3 space-y-1.5"
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-white truncate">{cat.label}</div>
-                        <div className="text-[10px] text-slate-400 truncate">{cat.desc}</div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-white">{cat.label}</span>
+                            <span
+                              className={`text-[9px] uppercase font-bold px-1.5 py-0.5 rounded ${
+                                isRequired
+                                  ? "bg-sky-500/20 text-sky-200"
+                                  : "bg-slate-700/80 text-slate-300"
+                              }`}
+                            >
+                              {isRequired ? "Required" : "Optional"}
+                            </span>
+                            <span
+                              className={`text-[9px] uppercase font-bold px-1.5 py-0.5 rounded ${
+                                realHealthy
+                                  ? "bg-emerald-500/20 text-emerald-200"
+                                  : "bg-amber-500/20 text-amber-200"
+                              }`}
+                            >
+                              {browserState
+                                ? `Browser: ${browserState}`
+                                : needsHelper
+                                  ? helperOnline
+                                    ? "Helper: Online"
+                                    : "Helper: Offline"
+                                  : "Ready"}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-0.5">{cat.desc}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleCategory(cat.key)}
+                          className={`px-3 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap ${
+                            allowed
+                              ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/40"
+                              : "bg-slate-800 text-slate-300 border border-white/15"
+                          }`}
+                        >
+                          {allowed ? "Always Allow" : "Ask First"}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => toggleCategory(cat.key)}
-                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap ${
-                          allowed
-                            ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/40"
-                            : "bg-slate-800 text-slate-300 border border-white/15"
-                        }`}
-                      >
-                        {allowed ? "Always Allow" : "Ask"}
-                      </button>
+                      {warningText && (
+                        <div className="text-[10px] text-amber-300 flex items-center gap-1.5">
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span>{warningText}</span>
+                        </div>
+                      )}
+                      <div className="text-[10px] text-slate-400">
+                        Grant instructions: {grantHint}
+                      </div>
                     </div>
                   );
                 })}
               </div>
+              {serverCaps && (
+                <div className="rounded-lg border border-white/10 bg-slate-900/50 px-3 py-2 text-[10px] text-slate-400">
+                  Server host OS capabilities detected:{" "}
+                  {Object.entries(serverCaps)
+                    .map(([k, v]) => `${k}=${v ? "yes" : "no"}`)
+                    .join(" · ")}
+                </div>
+              )}
             </div>
           )}
 

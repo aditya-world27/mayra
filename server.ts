@@ -4763,7 +4763,34 @@ echo "============================================================"
         });
       };
 
-      // Primary: @google/genai 3.x v1beta Interactions API (bounded so speech falls back quickly instead of hanging)
+      const targetTtsLang =
+        language === "Hindi"
+          ? "hi-IN"
+          : language === "Japanese"
+            ? "ja-JP"
+            : voiceSpec.bcp47 || "en-IN";
+
+      const SAFE_PRIMARY_VOICES = new Set([
+        "Kore",
+        "Zephyr",
+        "Aoede",
+        "Leda",
+        "Despina",
+        "Puck",
+        "Charon",
+        "Fenrir",
+        "Orus",
+        "Enceladus",
+      ]);
+      const safePrimaryVoice = SAFE_PRIMARY_VOICES.has(activeVoiceName)
+        ? activeVoiceName
+        : voiceSpec.gender === "male"
+          ? "Puck"
+          : voiceSpec.gender === "horror"
+            ? "Fenrir"
+            : "Kore";
+
+      // Primary: @google/genai 3.x v1beta Interactions API
       try {
         const interaction = await withTimeout(
           ai.interactions.create({
@@ -4784,14 +4811,14 @@ echo "============================================================"
             generation_config: {
               speech_config: [
                 {
-                  language: voiceSpec.bcp47,
-                  voice: activeVoiceName,
+                  language: targetTtsLang,
+                  voice: safePrimaryVoice,
                 },
               ],
             },
             store: false,
           }),
-          useHorrorVoice ? 7000 : 3800,
+          useHorrorVoice ? 7500 : 4500,
           "primary-tts"
         );
         if (interaction.output_audio?.data) {
@@ -4802,9 +4829,12 @@ echo "============================================================"
       } catch (primaryErr: unknown) {
         const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
         const isTimeout = /timeout/i.test(primaryMsg);
-        const isAuthOrQuota = /API_KEY_INVALID|API key not valid|PERMISSION_DENIED|RESOURCE_EXHAUSTED|quota/i.test(primaryMsg);
-        if (isAuthOrQuota) {
-          ttsCooldownUntil = Date.now() + 3 * 60 * 1000;
+        const isInvalidKey = /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(primaryMsg);
+        const isRateLimit = /RESOURCE_EXHAUSTED|quota|429/i.test(primaryMsg);
+        if (isInvalidKey) {
+          ttsCooldownUntil = Date.now() + 20 * 1000;
+        } else if (isRateLimit) {
+          ttsCooldownUntil = Date.now() + 8 * 1000;
         } else {
           if (!isTimeout) {
             console.info("[TTS /api/speak] switching to fallback TTS:", sanitizeErrorMessage(primaryMsg));
@@ -4820,13 +4850,13 @@ echo "============================================================"
                   speechConfig: {
                     voiceConfig: {
                       prebuiltVoiceConfig: {
-                        voiceName: activeVoiceName,
+                        voiceName: safePrimaryVoice,
                       },
                     },
                   },
                 },
               }),
-              useHorrorVoice ? 4500 : 2500,
+              useHorrorVoice ? 8000 : 7000,
               "fallback-tts"
             );
             const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
@@ -4840,8 +4870,9 @@ echo "============================================================"
             if (!/timeout/i.test(fbMsg)) {
               console.info("[TTS /api/speak] fallback TTS unavailable:", sanitizeErrorMessage(fbMsg));
             }
-            if (!useHorrorVoice) {
-              ttsCooldownUntil = Date.now() + 15 * 1000;
+            // Do NOT lock future replies into robotic voice after a single transient timeout!
+            if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(fbMsg) && !useHorrorVoice) {
+              ttsCooldownUntil = Date.now() + 20 * 1000;
             }
           }
         }
@@ -5271,7 +5302,11 @@ export class ErrorOverlay extends HTMLElement {}
         : gfEnabled
           ? `Companion Mode is ACTIVE (style: ${gfStyle}, warmth: ${gfAffection}/100): blend polished professionalism with soft, affectionate, cute warmth in natural Hinglish, Hindi, or English.`
           : "Always balance polished professionalism (smart, composed, clear, genuinely helpful) with gentle, cute warmth and affectionate care.",
-      `Respond naturally in ${language} and automatically match the user's spoken language (Hindi, Hinglish, English, or Japanese).`,
+      language === "Hindi"
+        ? "STRICT LANGUAGE LOCK: Reply ONLY in natural spoken Hindi (clear Devanagari or simple Hindi words) on EVERY turn, regardless of accent/voice preset name, unless the user explicitly asks to switch language."
+        : language === "Japanese"
+          ? "STRICT LANGUAGE LOCK: Reply ONLY in natural polite Japanese (です・ます form) on EVERY turn, regardless of voice preset, unless the user explicitly asks to switch language."
+          : "STRICT LANGUAGE LOCK: Stay consistently in natural Hinglish (Hindi in English letters) OR clear English matching the user's sentence on EVERY turn. Do NOT switch into Japanese or pure Devanagari scripts unless the user explicitly asks to switch language.",
       "CONVERSATION PRIORITY: Always prioritize the ongoing conversation topic over random one-shot actions. When the user gives follow-up commands ('uske baad', 'usko play karo', 'is temple ke baare mein batao', 'yahan click karo'), resolve them from the active conversation and active screen first.",
       "NOISE REJECTION: Ignore background PC fan hiss, static sounds, coughs, or garbled ambient bursts. Do NOT execute any tool or random command unless the user clearly speaks an intentional instruction.",
       "YOUTUBE & BROWSER HANDS-FREE: When the user genuinely asks to play a song or video on YouTube, prefer direct playback (watch URL / autoplay) rather than leaving them on search results. When the user says 'screen padho', 'is page ke baare mein batao', 'yahan click karo', or 'yahan search karo', call desktop_screen_read / desktop_screen_context / desktop_click / desktop_type_text right away.",

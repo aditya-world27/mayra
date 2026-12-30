@@ -957,6 +957,8 @@ export default function App() {
     attachGlobalAudioUnlockListeners();
     const onVisualDemo = () => handleTriggerVisualDemo();
     const onOpenKeyboard = () => setVirtualKeyboardOpen(true);
+    const onToggleKeyboard = () => setVirtualKeyboardOpen((v) => !v);
+    const onOpenWorkspace = () => setActivePage("mission_control");
     const onOpenVision = () => setPhoneVisionOpen(true);
     const onOpenGuideDoctor = (ev: Event) => {
       const tab = (ev as CustomEvent<{ tab?: GuideDoctorTab }>).detail?.tab || "guide";
@@ -979,12 +981,16 @@ export default function App() {
     };
     window.addEventListener("mayra:visual-demo", onVisualDemo);
     window.addEventListener("mayra:open-keyboard", onOpenKeyboard);
+    window.addEventListener("mayra:toggle-keyboard", onToggleKeyboard);
+    window.addEventListener("mayra:open-workspace", onOpenWorkspace);
     window.addEventListener("mayra:open-vision", onOpenVision);
     window.addEventListener("mayra:open-guide-doctor", onOpenGuideDoctor);
     window.addEventListener("mayra:auto-fix-applied", onAutoFixApplied);
     return () => {
       window.removeEventListener("mayra:visual-demo", onVisualDemo);
       window.removeEventListener("mayra:open-keyboard", onOpenKeyboard);
+      window.removeEventListener("mayra:toggle-keyboard", onToggleKeyboard);
+      window.removeEventListener("mayra:open-workspace", onOpenWorkspace);
       window.removeEventListener("mayra:open-vision", onOpenVision);
       window.removeEventListener("mayra:open-guide-doctor", onOpenGuideDoctor);
       window.removeEventListener("mayra:auto-fix-applied", onAutoFixApplied);
@@ -3058,8 +3064,8 @@ export default function App() {
         typeof opts?.fastTimeoutMs === "number"
           ? opts.fastTimeoutMs
           : isHaunted
-            ? 12000
-            : 8500;
+            ? 16500
+            : 14000;
       const timeoutTimer = window.setTimeout(() => controller.abort(), fetchTimeoutMs);
 
       try {
@@ -3106,8 +3112,8 @@ export default function App() {
         if (speakReqIdRef.current !== myReqId) return;
         if (fallbackJson?.fallbackBrowserTTS && !isHaunted) {
           const reasonText = String(fallbackJson?.reason || "Server voice unavailable");
-          const isHardLimit = /key missing|quota|cooldown|exhausted|invalid/i.test(reasonText);
-          ttsSkipServerUntilRef.current = Date.now() + (isHardLimit ? 90 * 1000 : 20 * 1000);
+          const isHardLimit = /key missing|quota|invalid|exhausted/i.test(reasonText);
+          ttsSkipServerUntilRef.current = Date.now() + (isHardLimit ? 8 * 1000 : 4 * 1000);
           setTtsFallbackNotice(`Browser voice fallback active (${reasonText}).`);
         }
         if (fallbackJson?.cleanText) {
@@ -3120,7 +3126,7 @@ export default function App() {
           speakAbortRef.current = null;
         }
         if (controller.signal.aborted && !isHaunted && speakReqIdRef.current === myReqId) {
-          ttsSkipServerUntilRef.current = Date.now() + 20 * 1000;
+          ttsSkipServerUntilRef.current = Date.now() + 4 * 1000;
         }
         if (speakReqIdRef.current !== myReqId) return;
         if (!controller.signal.aborted && deviceGeminiKey) {
@@ -3162,7 +3168,20 @@ export default function App() {
   );
 
   const handleSelectLanguage = (lang: LanguageId) => {
+    languageRef.current = lang;
     setLanguage(lang);
+    ttsSkipServerUntilRef.current = 0;
+    setTtsFallbackNotice(null);
+    if (inVoiceCallRef.current && liveClientRef.current) {
+      try {
+        liveClientRef.current.disconnect();
+      } catch {}
+      window.setTimeout(() => {
+        if (inVoiceCallRef.current) {
+          connectGeminiLiveRef.current(voiceModelRef.current, lang);
+        }
+      }, 150);
+    }
   };
 
   const handleSelectVoiceModelSync = useCallback(

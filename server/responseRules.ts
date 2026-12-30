@@ -23,10 +23,10 @@ export interface PromptContextInput {
 export function buildStructuredSystemPrompt(input: PromptContextInput): string {
   const languageDirective =
     input.language === "Hindi"
-      ? "Respond in natural, warm conversational Hindi or Hinglish (matching the user's script). Keep the feminine persona natural and respectful."
+      ? "STRICT LANGUAGE LOCK: Always reply ONLY in natural, warm conversational Hindi (clear Devanagari or simple Hindi). Do NOT switch to Japanese or pure English unless the user explicitly asks to change language."
       : input.language === "Japanese"
-        ? "Respond in natural, polite conversational Japanese (です・ます form) with clear explanations."
-        : "Respond in crisp, natural, articulate studio English.";
+        ? "STRICT LANGUAGE LOCK: Always reply ONLY in natural, polite conversational Japanese (です・ます form). Do NOT switch to Hindi or English unless the user explicitly asks to change language."
+        : "STRICT LANGUAGE LOCK: Stay consistently in natural Hinglish (easy Hindi written in English letters) OR crisp English matching the user's message. Do NOT randomly switch to Japanese or Devanagari script unless the user explicitly asks to change language.";
 
   const styleDirective =
     input.responseStyle === "concise"

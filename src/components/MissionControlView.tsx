@@ -9,8 +9,11 @@ import {
   ExternalLink,
   GitBranch,
   Globe,
+  Hand,
+  Layers,
   Loader2,
   Monitor,
+  MousePointer2,
   Pencil,
   Plus,
   RefreshCw,
@@ -23,6 +26,9 @@ import {
 } from "lucide-react";
 import { MayraAiCore3D, AiCoreState } from "./MayraAiCore3D";
 import { MultiAgentOrchestratorPanel } from "./MultiAgentOrchestratorPanel";
+import { ComputerUsePanel } from "./ComputerUsePanel";
+import { FeatureRegistryPanel } from "./FeatureRegistryPanel";
+import { GestureWorkspacePanel } from "./GestureWorkspacePanel";
 import { MarkdownText } from "./MarkdownText";
 import { useAuth } from "../lib/authContext";
 import { desktopBridge } from "../lib/desktopBridge";
@@ -52,7 +58,7 @@ import {
   UserProfile,
 } from "../types/mayra";
 
-type MissionTab = "overview" | "execute" | "healing" | "research" | "memory";
+type MissionTab = "overview" | "workspace" | "computer_use" | "execute" | "registry" | "healing" | "research" | "memory";
 
 interface ResearchSource {
   title: string;
@@ -104,7 +110,10 @@ const TABS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: "overview", label: "Overview", icon: Activity },
+  { id: "workspace", label: "Gesture Workspace", icon: Hand },
+  { id: "computer_use", label: "Computer Use", icon: MousePointer2 },
   { id: "execute", label: "Mission Execution", icon: GitBranch },
+  { id: "registry", label: "Feature Registry", icon: Layers },
   { id: "healing", label: "Self-Healing", icon: ShieldCheck },
   { id: "research", label: "Web Research", icon: Globe },
   { id: "memory", label: "Smart Memory", icon: Brain },
@@ -471,11 +480,27 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => setTab("execute")}
+                  onClick={() => setTab("computer_use")}
                   className="mayra-accent-btn px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <MousePointer2 className="w-3.5 h-3.5" />
+                  <span>Open Computer Use Engine</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab("execute")}
+                  className="mayra-panel px-3.5 py-2 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <GitBranch className="w-3.5 h-3.5" />
                   <span>Plan Autonomous Mission</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab("registry")}
+                  className="mayra-panel px-3.5 py-2 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Feature Registry</span>
                 </button>
                 <button
                   type="button"
@@ -543,6 +568,27 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
         </div>
       )}
 
+      {/* TAB 1A: Additive Futuristic Gesture Workspace */}
+      {tab === "workspace" && (
+        <GestureWorkspacePanel
+          helperConnected={helperConnected}
+          scan={scan}
+          provider={provider}
+          onNavigateChat={() => onNavigate("chat")}
+          onOpenKeyboard={() => window.dispatchEvent(new CustomEvent("mayra:toggle-keyboard"))}
+        />
+      )}
+
+      {/* TAB 1B: Unified Skydive-Inspired Computer Use Engine */}
+      {tab === "computer_use" && (
+        <ComputerUsePanel
+          helperConnected={helperConnected}
+          geminiConfigured={geminiConfigured || Boolean(scan?.providers.geminiKeyConfigured)}
+          groqConfigured={groqConfigured || Boolean(scan?.providers.groqKeyConfigured)}
+          getHeaders={buildRequestHeaders}
+        />
+      )}
+
       {/* TAB 2: Autonomous Multi-Agent Mission Execution (reuses existing orchestrator DAG) */}
       {tab === "execute" && (
         <MultiAgentOrchestratorPanel
@@ -552,6 +598,16 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
           groqModel={groqModel}
           language={language}
           profile={profile}
+        />
+      )}
+
+      {/* TAB 2B: Centralized Feature Registry */}
+      {tab === "registry" && (
+        <FeatureRegistryPanel
+          helperConnected={helperConnected}
+          geminiConfigured={geminiConfigured || Boolean(scan?.providers.geminiKeyConfigured)}
+          groqConfigured={groqConfigured || Boolean(scan?.providers.groqKeyConfigured)}
+          emergencyStopped={desktopBridge.getSnapshot().emergencyStopped}
         />
       )}
 

@@ -102,6 +102,7 @@ export const POWER_FEATURES_50: PowerFeatureItem[] = [
   { id: "sys_info", num: 48, title: "Device & Screen Info", desc: "Browser, cores, resolution, OS", category: "system" },
   { id: "net_status", num: 49, title: "Network Status Check", desc: "Online status & connection info", category: "system" },
   { id: "boot_cleanup", num: 50, title: "PC Boot Cleanup Cmd", desc: "Copy old-app delete + autostart", category: "system" },
+  { id: "csv_analyzer", num: 51, title: "CSV / Spreadsheet Analyzer", desc: "Upload/paste CSV for instant column stats & AI summary", category: "productivity" },
 ];
 
 interface PowerDeck50ViewProps {
@@ -699,6 +700,101 @@ export const PowerDeck50View: React.FC<PowerDeck50ViewProps> = ({
             </button>
           </div>
         );
+
+      case "csv_analyzer": {
+        const analyzeCsv = (raw: string) => {
+          const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          if (lines.length < 2) {
+            setToolOutput("Need at least 1 header row and 1 data row.");
+            return;
+          }
+          const parseLine = (line: string): string[] => {
+            const out: string[] = [];
+            let cur = "";
+            let inQuotes = false;
+            for (let i = 0; i < line.length; i++) {
+              const ch = line[i];
+              if (ch === '"') {
+                inQuotes = !inQuotes;
+              } else if (ch === "," && !inQuotes) {
+                out.push(cur.trim());
+                cur = "";
+              } else {
+                cur += ch;
+              }
+            }
+            out.push(cur.trim());
+            return out;
+          };
+          const headers = parseLine(lines[0]);
+          const rows = lines.slice(1).map(parseLine);
+          const report: string[] = [`Rows: ${rows.length} | Columns: ${headers.length} (${headers.join(", ")})`];
+          headers.forEach((col, ci) => {
+            const vals = rows.map((r) => r[ci] ?? "").filter((v) => v !== "");
+            const nums = vals.map((v) => Number(v.replace(/[₹$,%\s]/g, ""))).filter((n) => Number.isFinite(n));
+            if (nums.length >= Math.max(1, Math.floor(vals.length * 0.6))) {
+              const sum = nums.reduce((a, b) => a + b, 0);
+              const avg = sum / nums.length;
+              const min = Math.min(...nums);
+              const max = Math.max(...nums);
+              report.push(`• ${col} [num]: count=${nums.length}, sum=${sum.toFixed(2)}, avg=${avg.toFixed(2)}, min=${min}, max=${max}`);
+            } else {
+              const unique = new Set(vals).size;
+              report.push(`• ${col} [text]: count=${vals.length}, unique=${unique}`);
+            }
+          });
+          setToolOutput(report.join("\n"));
+        };
+        return (
+          <div className="space-y-2">
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              aria-label="Upload CSV file"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const text = String(reader.result || "");
+                  setToolText(text);
+                  analyzeCsv(text);
+                };
+                reader.readAsText(file);
+              }}
+              className="text-[11px] block w-full text-slate-300 file:mr-2 file:px-2.5 file:py-1 file:rounded file:border-0 file:bg-sky-500/20 file:text-sky-200 file:cursor-pointer"
+            />
+            <textarea
+              rows={5}
+              value={toolText}
+              onChange={(e) => setToolText(e.target.value)}
+              placeholder={"name,category,amount\nShoes,Fashion,2499\nBook,Study,450\nMouse,Tech,899"}
+              className="mayra-input w-full px-2.5 py-2 text-xs font-mono"
+            />
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => analyzeCsv(toolText)}
+                className="mayra-accent-btn px-3 py-1.5 text-xs font-semibold cursor-pointer"
+              >
+                Analyze CSV
+              </button>
+              <button
+                type="button"
+                disabled={!toolText.trim()}
+                onClick={() =>
+                  onRunPrompt(
+                    `Analyze this CSV dataset and highlight key patterns, totals, outliers, and 3 actionable insights:\n\n${toolText.slice(0, 3500)}`
+                  )
+                }
+                className="mayra-panel px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-40"
+              >
+                Ask AI Summary
+              </button>
+            </div>
+          </div>
+        );
+      }
 
       case "unit_conv":
         return (

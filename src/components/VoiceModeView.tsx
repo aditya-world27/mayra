@@ -266,10 +266,12 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
         <div className="flex items-center gap-2.5 text-sm font-medium text-zinc-200 min-w-0">
           <span className="truncate">{aiName}</span>
           {language && (
-            <span className="text-xs text-zinc-500 whitespace-nowrap">· {language}</span>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-zinc-200 whitespace-nowrap">
+              {language === "English" ? "Hinglish/EN Lock" : `${language} Lock`}
+            </span>
           )}
           {isLive && (
-            <span className="text-xs text-zinc-500 font-mono-tabular whitespace-nowrap">
+            <span className="text-xs text-zinc-400 font-mono-tabular whitespace-nowrap">
               · {formatTimer(elapsedSec)}
             </span>
           )}
@@ -374,7 +376,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
       )}
 
       {/* Main Centered Stage: Voice Orb or 3D Animated Avatar */}
-      <main className="flex-1 min-h-0 flex flex-col items-center justify-center px-6 relative">
+      <main className="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-6 py-3 relative">
         {showAvatar3D ? (
           <MayraAvatar3D
             action={avatarAction}
@@ -382,7 +384,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
             speaking={phase === "speaking"}
             hauntedMode={hauntedMode}
             onActionChange={setAvatarAction}
-            size={260}
+            size={210}
           />
         ) : (
         <button
@@ -397,8 +399,8 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
             }
           }}
           aria-label={isInactiveOrEnded ? "Start voice conversation" : isBusy ? "Stop speaking" : isMuted ? "Unmute" : "Mute"}
-          className="relative flex items-center justify-center cursor-pointer focus:outline-none group"
-          style={{ width: "260px", height: "260px" }}
+          className="relative flex items-center justify-center cursor-pointer focus:outline-none group shrink-0"
+          style={{ width: "210px", height: "210px" }}
         >
           {/* Ambient soft halo */}
           <div
@@ -454,12 +456,12 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
         )}
 
         {/* Clean Minimal Caption */}
-        <div className="mt-5 text-center space-y-1.5 max-w-lg px-4">
+        <div className="mt-3 text-center space-y-1 max-w-xl px-4 pb-2 shrink-0">
           <p className="text-sm font-medium text-zinc-200 tracking-wide">
             {stateLabel}
           </p>
-          <p className="text-xs text-zinc-400 leading-relaxed min-h-[1.25rem]">
-            {liveTranscriptLine.trim() || lastAssistantText.slice(0, 140) || statusText || "Speak in Hindi, Hinglish, or English"}
+          <p className="text-xs text-zinc-300 leading-relaxed min-h-[1.25rem] line-clamp-3">
+            {liveTranscriptLine.trim() || lastAssistantText.slice(0, 180) || statusText || "Speak in Hindi, Hinglish, or English"}
           </p>
         </div>
 
@@ -535,7 +537,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
       </main>
 
       {/* Bottom Minimal Dock + Live Screen Agent Strip */}
-      <footer className="px-4 pb-6 pt-2 flex flex-col items-center gap-3 shrink-0 z-10">
+      <footer className="relative px-4 pb-5 pt-2 flex flex-col items-center gap-2.5 shrink-0 z-20 border-t border-white/5 bg-black/25">
         {onSendVideoFrame && onEmergencyStop && (
           <LiveScreenAgentBar
             isLiveConnected={isLive}
@@ -544,7 +546,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
           />
         )}
         {showQuickSettings && (
-          <div className="w-full max-w-xl rounded-2xl border border-white/12 bg-zinc-900/95 p-3.5 space-y-3 text-xs">
+          <div className="absolute bottom-full mb-3 left-1/2 -translate-x-1/2 w-[min(94vw,620px)] max-h-[52vh] overflow-y-auto rounded-2xl border border-white/15 bg-zinc-900/98 backdrop-blur-xl shadow-2xl p-3.5 space-y-3 text-xs z-40">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-zinc-100">Voice &amp; Mic Settings</span>
               <button
