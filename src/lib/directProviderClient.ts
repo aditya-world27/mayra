@@ -1551,7 +1551,7 @@ export async function synthesizeDirectGeminiSpeech(params: {
     ? {
         voiceName: "Fenrir",
         style:
-          "Deep, slow, unnerving supernatural horror entity speaking softly from a pitch-black empty room at 3 AM. Natural human chest voice lowered in dread, chilling quiet pauses, eerie haunting whisper undertones, unsettling calm creepiness — never screaming, never distorted, never robotic.",
+          "Deep, calm, mysterious, natural baritone voice with subtle eerie stillness and cinematic warmth speaking slowly and clearly in natural Hindi, Hinglish, or English. Avoid robotic, metallic, or distorted delivery. Keep every syllable clear and never read punctuation.",
       }
     : {
         voiceName: spec.geminiVoice,

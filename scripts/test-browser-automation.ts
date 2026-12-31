@@ -23,6 +23,7 @@ import {
   verifyYouTubeSongMatch,
 } from "../src/lib/browserAutomationEngine";
 import { matchSmartWebOrUiAction } from "../src/lib/smartWebActions";
+import { POWER_FEATURES_500, POWER_500_COUNT } from "../src/lib/powerFeatures500";
 
 async function run() {
   let passed = 0;
@@ -314,7 +315,48 @@ async function run() {
     assert.equal(fkShop.type, "open_showcase");
   });
 
-  console.log(`\nALL ${passed}/13 BROWSER AUTOMATION TESTS PASSED.`);
+  // 14. Generic coordinate-free multi-site search
+  await check("14. Multi-site generic search routing (Myntra, GitHub, Wikipedia, Stack Overflow)", () => {
+    const myn = matchSmartWebOrUiAction("Myntra par denim jacket search karo");
+    assert.ok(myn);
+    assert.equal(myn.type, "open_showcase");
+    assert.ok(myn.url?.startsWith("https://www.myntra.com/"));
+
+    const gh = matchSmartWebOrUiAction("GitHub par mayra search karo");
+    assert.ok(gh);
+    assert.equal(gh.type, "open_url");
+    assert.ok(gh.url?.includes("github.com/search?q=mayra"));
+
+    const wiki = matchSmartWebOrUiAction("Wikipedia par Kali Linux search karo");
+    assert.ok(wiki);
+    assert.equal(wiki.type, "open_url");
+    assert.ok(wiki.url?.includes("wikipedia.org/w/index.php?search=Kali%20Linux"));
+
+    const so = matchSmartWebOrUiAction("Stack Overflow par typescript error search karo");
+    assert.ok(so);
+    assert.equal(so.type, "open_url");
+    assert.ok(so.url?.includes("stackoverflow.com/search?q=typescript%20error"));
+  });
+
+  // 15. Consolidated 500 curated feature catalog integrity
+  await check("15. Consolidated feature catalog is <=500 unique features with zero duplicate titles/triggers", () => {
+    assert.ok(POWER_500_COUNT >= 450 && POWER_500_COUNT <= 500, `Unexpected count: ${POWER_500_COUNT}`);
+    const titles = new Set<string>();
+    const triggers = new Set<string>();
+    for (const f of POWER_FEATURES_500) {
+      const tk = f.title.toLowerCase().trim();
+      assert.ok(!titles.has(tk), `Duplicate title: ${f.title}`);
+      titles.add(tk);
+      assert.ok(f.voiceTriggers.length >= 1, `Missing trigger for ${f.title}`);
+      for (const tr of f.voiceTriggers) {
+        const key = tr.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+        assert.ok(!triggers.has(key), `Duplicate trigger: ${tr}`);
+        triggers.add(key);
+      }
+    }
+  });
+
+  console.log(`\nALL ${passed}/15 BROWSER & FEATURE TESTS PASSED.`);
 }
 
 run().catch((err) => {

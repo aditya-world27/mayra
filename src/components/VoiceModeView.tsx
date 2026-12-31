@@ -72,6 +72,8 @@ interface VoiceModeViewProps {
   onEmergencyStop?: () => void;
   ttsFallbackNotice?: string | null;
   onDismissTtsFallback?: () => void;
+  allowHunterBrowserFallback?: boolean;
+  onToggleAllowHunterBrowserFallback?: (enabled: boolean) => void;
 }
 
 const QUICK_VOICE_CHIPS = [
@@ -128,6 +130,8 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
   onEmergencyStop,
   ttsFallbackNotice = null,
   onDismissTtsFallback,
+  allowHunterBrowserFallback = false,
+  onToggleAllowHunterBrowserFallback,
 }) => {
   const [cueInput, setCueInput] = useState("");
   const [showTextCue, setShowTextCue] = useState(false);
@@ -410,7 +414,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
               height: "240px",
               transform: `scale(${(orbScale * 1.12).toFixed(3)})`,
               background: hauntedMode
-                ? "radial-gradient(circle, rgba(255, 30, 66, 0.32) 0%, rgba(120, 4, 24, 0.1) 50%, transparent 72%)"
+                ? "radial-gradient(circle, rgba(159, 18, 57, 0.22) 0%, rgba(45, 10, 20, 0.08) 52%, transparent 74%)"
                 : phase === "speaking"
                   ? "radial-gradient(circle, rgba(125, 211, 252, 0.28) 0%, rgba(56, 189, 248, 0.08) 52%, transparent 74%)"
                   : "radial-gradient(circle, rgba(255, 255, 255, 0.14) 0%, transparent 68%)",
@@ -427,14 +431,14 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
               height: "196px",
               transform: `scale(${orbScale.toFixed(3)})`,
               background: hauntedMode
-                ? "radial-gradient(circle at 38% 30%, #ff4d6d 0%, #990a24 38%, #26030b 72%, #050104 100%)"
+                ? "radial-gradient(circle at 36% 28%, #52525b 0%, #271219 36%, #110b0e 70%, #050608 100%)"
                 : isMuted
                   ? "radial-gradient(circle at 35% 28%, #52525b 0%, #27272a 58%, #18181b 100%)"
                   : phase === "speaking"
                     ? "radial-gradient(circle at 34% 28%, #ffffff 0%, #e0f2fe 26%, #7dd3fc 52%, #0ea5e9 78%, #075985 100%)"
                     : "radial-gradient(circle at 34% 28%, #ffffff 0%, #f4f4f5 28%, #a1a1aa 62%, #27272a 94%)",
               boxShadow: hauntedMode
-                ? "0 0 60px -6px rgba(255, 30, 66, 0.72), inset 0 0 36px rgba(0, 240, 210, 0.36)"
+                ? "0 0 48px -10px rgba(159, 18, 57, 0.42), inset -12px -18px 34px rgba(0, 0, 0, 0.85), inset 0 1px 22px rgba(226, 232, 240, 0.14)"
                 : phase === "speaking"
                   ? "0 0 58px -8px rgba(56, 189, 248, 0.52), inset -12px -18px 34px rgba(12, 74, 110, 0.45)"
                   : isMuted
@@ -447,7 +451,7 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
               className="absolute inset-3 rounded-full pointer-events-none"
               style={{
                 background: hauntedMode
-                  ? "radial-gradient(circle at 36% 42%, rgba(255, 255, 255, 0.25) 0%, transparent 12%), radial-gradient(circle at 64% 42%, rgba(255, 30, 66, 0.65) 0%, transparent 14%)"
+                  ? "radial-gradient(ellipse at 32% 24%, rgba(226, 232, 240, 0.18) 0%, transparent 48%), radial-gradient(ellipse at 68% 76%, rgba(159, 18, 57, 0.18) 0%, transparent 48%)"
                   : "radial-gradient(ellipse at 32% 24%, rgba(255,255,255,0.68) 0%, transparent 45%)",
               }}
             />
@@ -696,6 +700,17 @@ export const VoiceModeView: React.FC<VoiceModeViewProps> = ({
                 </label>
               )}
             </div>
+            {onToggleAllowHunterBrowserFallback && (
+              <label className="flex items-center justify-between gap-2 pt-2 border-t border-white/10 text-[11px] text-zinc-300 cursor-pointer">
+                <span>Allow browser voice fallback in Hunter Mode</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(allowHunterBrowserFallback)}
+                  onChange={(e) => onToggleAllowHunterBrowserFallback(e.target.checked)}
+                  className="accent-rose-500 cursor-pointer"
+                />
+              </label>
+            )}
           </div>
         )}
 

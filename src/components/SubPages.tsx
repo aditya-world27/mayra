@@ -211,6 +211,8 @@ interface SubPagesProps {
   onOpenVoiceMode: () => void;
   autoSpeak: boolean;
   onToggleAutoSpeak: () => void;
+  allowHunterBrowserFallback?: boolean;
+  onToggleAllowHunterBrowserFallback?: (enabled: boolean) => void;
   wakeWordEnabled?: boolean;
   onToggleWakeWord?: (enabled: boolean) => void;
   voicePersonality?: VoicePersonalitySettings;
@@ -3274,6 +3276,24 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                       style={{ accentColor: "var(--m-accent)" }}
                     />
                   </label>
+
+                  {props.onToggleAllowHunterBrowserFallback && (
+                    <label className="mayra-panel p-3 flex items-center justify-between gap-2 text-xs cursor-pointer">
+                      <div>
+                        <div className="font-bold">Hunter Browser Fallback</div>
+                        <div className="text-[11px]" style={{ color: "var(--m-muted)" }}>
+                          Off keeps one consistent voice (shows error instead of robotic OS voice).
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(props.allowHunterBrowserFallback)}
+                        onChange={(e) => props.onToggleAllowHunterBrowserFallback?.(e.target.checked)}
+                        className="w-4 h-4 cursor-pointer"
+                        style={{ accentColor: "var(--m-accent)" }}
+                      />
+                    </label>
+                  )}
 
                   {props.onToggleWakeWord && (
                     <label className="mayra-panel p-3 flex items-center justify-between gap-2 text-xs cursor-pointer">

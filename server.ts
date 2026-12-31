@@ -495,15 +495,15 @@ export const VOICE_MODELS = [
   // === DEDICATED HUNTER MODE VOICE ===
   {
     id: "bhoot_hunter",
-    label: "☠ Bhoot Hunter (Clear Horror)",
+    label: "Hunter · Deep Cinematic",
     language: "Hindi",
     pythonEngine: "edge-tts (hi-IN-MadhurNeural + Clean Dark DSP)",
     geminiVoice: "Fenrir",
     bcp47: "hi-IN",
     gender: "horror",
-    desc: "Clear, deep, chilling horror voice tuned so every Hindi/English word is easy to understand.",
+    desc: "Deep, calm, mysterious baritone tuned for natural, clear Hindi, Hinglish, and English delivery.",
     style:
-      "Deep, calm, spine-chilling supernatural baritone voice speaking slowly and clearly in natural Hindi, Hinglish, or English. Keep every syllable crystal-clear, never mumble, never distort, never read punctuation or say dot dot.",
+      "Deep, calm, mysterious, natural baritone voice with subtle eerie stillness and cinematic warmth speaking slowly and clearly in natural Hindi, Hinglish, or English. Avoid robotic, metallic, or distorted delivery. Keep every syllable clear and never read punctuation.",
   },
 ];
 
@@ -3933,9 +3933,16 @@ echo "============================================================"
     }
   });
 
-  // Safe Server Auto-Heal endpoint (bounded, non-destructive actions only)
+  // Safe Server Auto-Heal endpoint (bounded, non-destructive actions only; mutations require sign-in or loopback)
   app.post("/api/diagnostics/heal", optionalAuth, async (req: AuthRequest, res: Response) => {
     const action = String(req.body?.action || "");
+    const remote = String(req.socket.remoteAddress || "");
+    const isLoopback =
+      !req.headers["x-forwarded-for"] &&
+      (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1");
+    if ((action === "clear_error_buffer" || action === "reset_provider_cooldown") && !req.dbUserId && !isLoopback) {
+      return res.status(401).json({ ok: false, error: "Sign in required to reset server diagnostics." });
+    }
     if (action === "clear_error_buffer") {
       const removed = serverDiagnosticErrors.length;
       serverDiagnosticErrors.length = 0;
@@ -4770,11 +4777,12 @@ echo "============================================================"
         return;
       }
 
+      // Resolve locked voice configuration identically for primary and fallback providers
       const voiceSpec =
         VOICE_MODELS.find((v) => v.id === voiceModel) || VOICE_MODELS[1];
       const useHorrorVoice = Boolean(hauntedMode) || voiceSpec.id === "bhoot_hunter";
       const activeSpeechStyle = useHorrorVoice
-        ? "Deep, calm, spine-chilling supernatural baritone voice speaking slowly and clearly in natural Hindi, Hinglish, or English. Keep every syllable crystal-clear, never mumble, never clip or distort, never say dot or punctuation."
+        ? "Deep, calm, mysterious, natural baritone voice with subtle eerie stillness and cinematic warmth speaking slowly and clearly in natural Hindi, Hinglish, or English. Avoid robotic, metallic, or distorted delivery. Keep every syllable clear and never read punctuation."
         : voiceSpec.style;
       const activeVoiceName = useHorrorVoice ? "Fenrir" : voiceSpec.geminiVoice;
 
@@ -4782,6 +4790,7 @@ echo "============================================================"
       let base64Audio: string | undefined;
       let audioMime = "audio/wav";
       let ttsModelUsed = "gemini-3.8-flash-lite-tts";
+      let lastTtsError = "";
 
       const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4858,6 +4867,7 @@ echo "============================================================"
         }
       } catch (primaryErr: unknown) {
         const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        lastTtsError = sanitizeErrorMessage(primaryMsg);
         const isInvalidKey = /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(primaryMsg);
         const isRateLimit = /RESOURCE_EXHAUSTED|quota|429/i.test(primaryMsg);
         if (isInvalidKey) {
@@ -4865,9 +4875,10 @@ echo "============================================================"
         } else if (isRateLimit) {
           ttsCooldownUntil = Date.now() + 5 * 1000;
         } else {
-          console.info("[TTS /api/speak] switching to fallback TTS:", sanitizeErrorMessage(primaryMsg));
+          console.info("[TTS /api/speak] switching to fallback TTS (same voice):", safePrimaryVoice, lastTtsError);
           try {
             ttsModelUsed = "gemini-2.5-flash-preview-tts";
+            // Pass the exact same locked voiceName; do not inject unsupported API parameters
             const fallbackResp = await withTimeout(
               ai.models.generateContent({
                 model: ttsModelUsed,
@@ -4894,8 +4905,8 @@ echo "============================================================"
             }
           } catch (fbErr: unknown) {
             const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
-            console.info("[TTS /api/speak] fallback TTS unavailable:", sanitizeErrorMessage(fbMsg));
-            // Do NOT lock future replies into robotic voice after a single transient timeout!
+            lastTtsError = sanitizeErrorMessage(fbMsg);
+            console.info("[TTS /api/speak] fallback TTS unavailable:", lastTtsError);
             if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(fbMsg) && !useHorrorVoice) {
               ttsCooldownUntil = Date.now() + 15 * 1000;
             }
@@ -4904,7 +4915,13 @@ echo "============================================================"
       }
 
       if (!base64Audio) {
-        res.json({ fallbackBrowserTTS: true, cleanText, reason: "Fast browser TTS fallback" });
+        res.json({
+          fallbackBrowserTTS: true,
+          cleanText,
+          voiceId: safePrimaryVoice,
+          voiceModel: useHorrorVoice ? "bhoot_hunter" : voiceSpec.id,
+          reason: lastTtsError || "Primary TTS provider unavailable",
+        });
         return;
       }
 
@@ -4917,6 +4934,9 @@ echo "============================================================"
         completionTokens: 0,
         latencyMs: Date.now() - started,
       });
+
+      res.setHeader("X-TTS-Provider", ttsModelUsed);
+      res.setHeader("X-TTS-Voice", safePrimaryVoice);
 
       const rawAudioBuf = Buffer.from(base64Audio, "base64");
       const isRiffWav =
@@ -5319,11 +5339,11 @@ export class ErrorOverlay extends HTMLElement {}
 
     const baseSystemInstruction = [
       hauntedMode
-        ? `You are ${aiName}, fully possessed by HUNTER HORROR MODE while speaking live to ${userName}. Forget normal friendly assistant tone completely! Deliver every single spoken reply in a deep, slow, unnerving, eerie supernatural voice whispering from pitch-black darkness at 3 AM. Use short cold sentences with clean periods and commas. NEVER write or say ellipses, dot dot, or bracket stage directions like [whispers]. Use creepy imagery (shadows moving behind the screen, faint footsteps outside the locked door, flickering lights, silence watching back) and spine-tingling Hindi, Hinglish, or English phrasing while still accurately answering every question and honestly executing real tools. Zero romantic sweetness, never threaten real-world harm.`
+        ? `You are ${aiName} in cinematic Hunter Mode speaking live to ${userName}. Deliver every reply in a deep, calm, mysterious, natural baritone voice with quiet atmospheric tension — never shouting, never distorted, never robotic. Use concise, articulate sentences with clean periods and commas. Never write or say ellipses, dot dot, or bracket stage directions like [whispers]. Match natural Hindi, Hinglish, or English while still answering accurately and honestly executing tools. Never threaten real-world harm.`
         : `You are ${aiName}, ${userName}'s graceful, intelligent, professional yet warmly cute personal real-time voice AI companion.`,
       personality && !hauntedMode ? `Personality: ${personality}` : "",
       hauntedMode
-        ? "Keep every single answer weird, eerie, cryptic, and deeply unsettling even for simple questions like hello or time kya hai. Speak slowly with clean eerie pauses in natural Hindi, Hinglish, or English matching the user. Never output dot dot or ellipsis."
+        ? "Maintain a composed, unsettling late-night cinematic tone with crystal-clear pronunciation even on short replies. Never output dot dot or ellipsis."
         : gfEnabled
           ? `Companion Mode is ACTIVE (style: ${gfStyle}, warmth: ${gfAffection}/100): blend polished professionalism with soft, affectionate, cute warmth in natural Hinglish, Hindi, or English.`
           : "Always balance polished professionalism (smart, composed, clear, genuinely helpful) with gentle, cute warmth and affectionate care.",

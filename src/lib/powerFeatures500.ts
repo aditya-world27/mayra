@@ -1,9 +1,6 @@
-// MAYRA AI — 1,000+ UNIQUE Executable Voice-Activated Features & Instant Command Engine
-// Every single feature has unique title & voice trigger phrases (English + Hinglish) with ZERO duplicates,
-// executing directly (instant JS utility, weather/season switch, Hunter FX, visual cards, Japan N5,
-// YouTube/Media, browser launch, Linux Desktop Helper command, or structured AI prompt).
-
-import { EXTRA_VOICE_SEEDS_480 } from "./extraVoiceFeatures480";
+// MAYRA AI — 500 Curated UNIQUE Executable Voice-Activated Features & Instant Command Engine
+// Consolidated from 1,000+ by removing inflated/duplicate seeds; every entry has a unique title &
+// unambiguous English/Hinglish voice triggers executing real desktop, browser, media, or AI actions.
 
 export type Power500Category =
   | "all"
@@ -50,7 +47,7 @@ export interface PowerFeature500 {
 }
 
 export const POWER_500_CATEGORIES: Array<{ id: Power500Category; label: string }> = [
-  { id: "all", label: "All 1,000" },
+  { id: "all", label: "All 500" },
   { id: "linux", label: "Linux Apps" },
   { id: "terminal", label: "Terminal & Dev" },
   { id: "media", label: "Music & Media" },
@@ -684,19 +681,6 @@ const RAW_ALL: Omit<PowerFeature500, "num">[] = [
   ...expandGroup("ai", "ai_prompts", SMART_AI),
 ];
 
-const EXTRA_MERGED: Omit<PowerFeature500, "num">[] = EXTRA_VOICE_SEEDS_480.map(
-  ([title, desc, voiceTriggers, kind, payload, speakAck, cat], idx) => ({
-    id: `ex_${idx + 1}`,
-    title,
-    desc,
-    category: cat || "ai_prompts",
-    voiceTriggers,
-    kind,
-    payload,
-    speakAck,
-  })
-);
-
 function canonKey(s: string): string {
   return s
     .toLowerCase()
@@ -705,12 +689,12 @@ function canonKey(s: string): string {
     .trim();
 }
 
-// Strict zero-duplicate deduplication across titles AND primary voice triggers
+// Strict zero-duplicate deduplication across titles AND primary voice triggers (curated ~500 core set)
 const DEDUPED_ALL: Omit<PowerFeature500, "num">[] = [];
 const seenTitles = new Set<string>();
 const seenTriggers = new Set<string>();
 
-for (const item of [...RAW_ALL, ...EXTRA_MERGED]) {
+for (const item of RAW_ALL) {
   const titleKey = canonKey(item.title);
   if (!titleKey || seenTitles.has(titleKey)) continue;
 
@@ -734,7 +718,7 @@ for (const item of [...RAW_ALL, ...EXTRA_MERGED]) {
   });
 }
 
-export const POWER_FEATURES_500: PowerFeature500[] = DEDUPED_ALL.slice(0, 1000).map((item, idx) => ({
+export const POWER_FEATURES_500: PowerFeature500[] = DEDUPED_ALL.slice(0, 500).map((item, idx) => ({
   ...item,
   id: `f_${String(idx + 1).padStart(4, "0")}`,
   num: idx + 1,

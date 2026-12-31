@@ -1,98 +1,108 @@
 # Security Summary
 
-**Reviewed Files**: 14 (`server.ts`, `server/providerManager.ts`, `server/permissions.ts`, `server/desktopControl.ts`, `server/companionHub.ts`, `server/browserAgent.ts`, `server/visionEngine.ts`, `server/integrations.ts`, `server/security.ts`, `server/authRoutes.ts`, `src/db/users.ts`, `src/agents/orchestrator.ts`, `src/components/ProviderManagerPanel.tsx`, `desktop-helper/mayra_desktop.py`)
-**Issues Resolved**: 6
+**Reviewed Files**: 14 core files across frontend plugins, backend routes, WebSocket handlers, desktop helper, and dependencies (`bun audit`)
+**Issues Resolved**: 4
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Symlink Boundary Bypass | `server/desktopControl.ts` | 164 | `resolveAllowedPath` only checked lexical `path.resolve()` without resolving symlinks via `fs.realpathSync()`, allowing symlinks inside allowed folders to read outside targets. | High | Fixed | Added `resolveRealOrNearestAncestor()` and verified both lexical and canonical realpath targets remain inside workspace/home/validated extra directories and free of `.ssh`/`.gnupg`/`.env` segments. |
-| Sandbox Symlink Escape | `server/companionHub.ts` | 163 | `resolveUserSandboxPath` validated lexical paths inside `data/workspaces/user_<id>`, leaving symlink escapes and credential directory names unblocked. | High | Fixed | Added canonical ancestor realpath verification and blocked `.ssh`, `.gnupg`, `.aws`, `.kube`, and `.env` path segments. |
-| Desktop Helper Sensitive Paths | `desktop-helper/mayra_desktop.py` | 450 | Local file resolver normalized paths inside `$HOME` without excluding sensitive credential subdirectories. | Medium | Fixed | Blocked `.ssh`, `.gnupg`, `.aws`, `.kube`, and `.env` segments inside `resolve_path`. |
-| Shared Global Permission State | `server/permissions.ts`, `server.ts` | 285, 1211 | `permissionManager` singleton could be mutated on admin updates and read globally across routes, leaking permission toggles across concurrent users. | High | Fixed | Added `resolveUserPermissionChecker(userId)` backed by per-user DB settings, removed global singleton mutation on `POST /api/permissions`, and threaded user-scoped checkers through vision, desktop, file, automation, and chat tool routes. |
-| Cloud SQL Read-Only Validator | `server.ts` | 1096 | Freeform `SELECT` inspection did not block SQL comment tokens (`--`, `/*`) or Postgres file/config inspection functions (`pg_read_file`, `lo_export`, `dblink`). | Medium | Fixed | Blocked SQL comment markers and privileged Postgres system functions before executing scoped read-only queries. |
-| SSRF & Plaintext Endpoints on Custom Providers | `server/providerManager.ts` | 277 | User-configured OpenAI-compatible base URLs needed explicit network boundary checks to prevent internal metadata/LAN probing or unencrypted remote API key transmission. | High | Fixed | Enforced `https://` for remote hosts (permitting `http://` only for loopback) and blocked link-local (`169.254.169.254`), RFC1918 private ranges, `.internal`, and `.local` hosts. |
+| Dynamic Script Execution | `src/plugins/customLoader.ts` | 283 | Custom plugins executed arbitrary JavaScript via `new Function(...)` guarded only by a keyword regex that could be bypassed. | High | Fixed | Disabled arbitrary plugin script execution entirely; custom plugins now only run validated declarative HTTP handlers or safe data passthrough. |
+| Local Helper Cross-Origin Policy | `desktop-helper/mayra_desktop.py` | 6036 | The localhost helper returned wildcard `Access-Control-Allow-Origin: *` when no origin matched and sent private-network access headers unconditionally. | High | Fixed | Restricted CORS reflection and private-network headers to an explicit trusted origin allowlist (`localhost`, `127.0.0.1`, `.run.app`, `.web.app`, `.firebaseapp.com`, and `MAYRA_ALLOWED_ORIGINS`). |
+| Unauthenticated Diagnostic Mutation | `server.ts` | 3937 | `POST /api/diagnostics/heal` allowed resetting the server error buffer and provider cooldowns without checking sign-in or loopback origin. | Medium | Fixed | Added authentication/direct-loopback verification on state-mutating diagnostic actions (`clear_error_buffer` and `reset_provider_cooldown`). |
+| Outdated WebSocket Dependency | `package.json` | 27 | Direct dependency `ws@8.23.0` carried four high-severity denial-of-service advisories in frame parsing and decompression. | High | Fixed | Upgraded `ws` to the latest patched version via package manager. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| Encrypted Server Key Storage | `server/providerManager.ts`, `src/db/users.ts` | Provider API keys (`openrouterKey`, `grokKey`, `customOpenAi.apiKey`) are encrypted with AES-256-GCM (`__serverProviderVaultEnc`) and stripped from `/api/workspace` responses. |
-| Paid Provider Cost Guard | `server/providerManager.ts` | Default `free_only` routing strictly blocks paid/unknown models unless the user switches mode and confirms explicit Paid Opt-In. |
-| Multi-Agent Pre-Flight Gate | `src/agents/orchestrator.ts` | Hard-blocks `sudo`, destructive root deletion, `/etc/shadow`, `.ssh`, and metadata endpoints before execution; requires approval for Tier-2 tasks. |
-| Authentication & Error Hygiene | `server/security.ts`, `server/authRoutes.ts` | Uses `scrypt` password hashing with `timingSafeEqual`, `HttpOnly` session cookies with CSRF origin checks, and redacts Gemini/Groq/OpenRouter keys from logs and errors. |
-| Dependency Audit (`bun audit`) | `bun.lock` | Audited lockfile: transitive build/SDK advisories were observed in upstream SDK subpackages (`@grpc/grpc-js` via Firebase, `cross-spawn` / `tar` via Capacitor CLI, `esbuild` dev server, `websocket-driver` via Firebase Realtime DB); no untrusted archives or batch shell commands are processed by app routes. |
+| API Keys & Secrets | `server/security.ts`, `server.ts` | Private keys load from server environment variables (`process.env`) or AES-256-GCM encrypted storage, with strict masking and redaction. |
+| Keyboard Shortcut Validation | `desktop-helper/mayra_desktop.py` | `_normalize_x11_key` restricts shortcut tokens to an allowlisted keysym map, F1–F12, and single alphanumeric characters. |
+| Browser Automation Safety | `src/lib/browserAutomationEngine.ts`, `desktop-helper/mayra_desktop.py` | Blocks CAPTCHA/auth bypass, loopback/private metadata URL fetches, automatic purchases/payments, and isolates webpage content as untrusted data. |
+| Local Token Access | `server.ts:1985` | `/api/desktop/local-token` checks for direct loopback origin with no `X-Forwarded-For` header and disables caching. |
+| Auth & Passwords | `server/security.ts`, `server/authRoutes.ts` | Uses salted `scrypt` password hashing, constant-time comparisons, rate limiting, and CSRF origin checks. |
+| Transitive Dependencies | `bun.lock` | `esbuild`, `@grpc/grpc-js`, and `websocket-driver` are transitive dependencies inside `firebase`/`firebase-admin`/`drizzle-kit`/`vite`/`tsx` (Needs Follow-Up when upstream packages release updates). |
 
 ## PoC Verification
 
-### 1. Symlink Boundary Bypass (`resolveAllowedPath` & `resolveUserSandboxPath`)
-
-#### Summary
+### 1. Arbitrary Plugin Script Execution
 | Field | Value |
 |---|---|
-| Issue Type | Path Traversal / Symlink Escape |
+| Issue Type | Dynamic JavaScript execution in browser plugin loader |
 | Impact | High |
-| Affected File | `server/desktopControl.ts:191`, `server/companionHub.ts:171` |
-| Test Scenario | Create symlink `escape-link -> /tmp/mayra-verify-sec-*/outside` inside an allowlisted directory and pass `escape-link/secret.txt` (and `../../etc/passwd`) to `resolveAllowedPath` and `resolveUserSandboxPath`. |
+| Affected File | `src/plugins/customLoader.ts:283` |
+| Test Scenario | Custom plugin defines `handler.script` using bracket notation to reach `Function` / global state. |
 
 #### How It Was Fixed
-Both `resolveAllowedPath` and `resolveUserSandboxPath` now resolve the canonical filesystem path of the target (or nearest existing ancestor when creating new files) via `fs.realpathSync()` and verify containment against normalized allowed roots plus blocked credential segments.
+Removed the `new Function(...)` call completely so custom plugin `script` strings are rejected before any code runs.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | `resolveAllowedPath(symlinkPath, [allowedSub])` normalizes `resolved` | Lexical path appears inside `allowedSub` |
-| 2 | `resolveRealOrNearestAncestor(resolved)` at `server/desktopControl.ts:192` resolves symlink | Returns `/tmp/mayra-verify-sec-*/outside/secret.txt` |
-| 3 | `isInsideAnyRoot(realResolved)` at `server/desktopControl.ts:202` checks `allowedRoots` | **Handled Safely** — returns `{ ok: false }` (`Path outside allowed workspace/home directories`) |
+| 1 | Plugin tool call enters handler with non-empty `toolSpec.handler.script` | Input enters handler |
+| 2 | Reaches `if (declaredScript.length > 0)` at `src/plugins/customLoader.ts:286` | Immediately throws safeguard error |
+| 3 | Final result | **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** - Verified programmatically in `scripts/verify-system.ts` Suite 5 (`npx tsx scripts/verify-system.ts`); both `resolveAllowedPath` and `resolveUserSandboxPath` reject dot-dot traversal, `.ssh`/`.env` targets, and external symlink escapes.
+**Fix Verified** - Custom plugins can no longer execute arbitrary JavaScript in the browser context.
 
----
-
-### 2. Per-User Permission Isolation
-
-#### Summary
+### 2. Local Helper Wildcard CORS + Private Network Header
 | Field | Value |
 |---|---|
-| Issue Type | Cross-User Authorization State Leak |
+| Issue Type | Overly permissive cross-origin policy on localhost desktop helper |
 | Impact | High |
-| Affected File | `server/permissions.ts:285`, `server.ts:1182` |
-| Test Scenario | User A grants `file_access` while User B denies `file_access`, then both invoke desktop/file endpoints concurrently. |
+| Affected File | `desktop-helper/mayra_desktop.py:6036` |
+| Test Scenario | Malicious website sends a request to `http://127.0.0.1:8765` with `Origin: https://evil.example`. |
 
 #### How It Was Fixed
-Removed shared `permissionManager.setStatus(...)` mutation from `POST /api/permissions` and threaded `resolveUserPermissionChecker(req.dbUserId)` into every permission-gated route and tool execution chain.
+Added `_is_trusted_helper_origin` checking scheme and exact trusted hostnames before returning `Access-Control-Allow-Origin` or `Access-Control-Allow-Private-Network`.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | Request enters `/api/files/op` or `executeUnifiedChat` | Route calls `resolveUserPermissionChecker(req.dbUserId)` |
-| 2 | `server/permissions.ts:297` queries `userSettings.permissionsJson` for `req.dbUserId` | Builds isolated `PermissionChecker` instance for that user only |
-| 3 | `scopedFileOperation` calls `permChecker.check("file_access")` | **Handled Safely** — User A proceeds while User B receives `permission_denied` |
+| 1 | Request arrives with `Origin: https://evil.example` | Enters `_send_cors_headers()` |
+| 2 | `_is_trusted_helper_origin("https://evil.example")` returns `False` | Neither CORS origin nor private-network header is emitted |
+| 3 | Final result | **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** - Verified in `scripts/verify-system.ts` Suite 6; user permission states are isolated and cannot overwrite another user's policy.
+**Fix Verified** - Untrusted third-party sites no longer receive CORS or private-network access grants from the local helper.
 
----
-
-### 3. Custom OpenAI Endpoint SSRF & Paid Provider Cost Guard
-
-#### Summary
+### 3. Unauthenticated Server Diagnostic Reset
 | Field | Value |
 |---|---|
-| Issue Type | SSRF / Unauthorized Network & Paid Model Routing |
-| Impact | High |
-| Affected File | `server/providerManager.ts:277`, `server/providerManager.ts:307` |
-| Test Scenario | Submit `http://169.254.169.254/latest/meta-data` or `https://10.0.0.5/v1` as Custom OpenAI URL, and attempt to invoke paid `grok-3-mini` while `routingMode` is `free_only`. |
+| Issue Type | Missing sign-in check on server mutation route |
+| Impact | Medium |
+| Affected File | `server.ts:3937` |
+| Test Scenario | Remote unauthenticated client calls `POST /api/diagnostics/heal` with `{"action":"clear_error_buffer"}`. |
 
 #### How It Was Fixed
-Added strict hostname/protocol SSRF validation (`validateCustomProviderUrl`) rejecting metadata IPs, RFC1918 private ranges, and remote plaintext HTTP, plus `enforceRoutingPolicy()` enforcing explicit Paid Opt-In before any paid/unknown tier executes.
+Added a guard requiring either an authenticated user (`req.dbUserId`) or a direct local loopback socket without proxy forwarding headers.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | `PUT /api/providers/config` passes `baseUrl` to `validateCustomProviderUrl` at `server.ts:1358` | Detects private/metadata host and returns HTTP 400 |
-| 2 | `executeUnifiedChat` / `completeWithProviderManager` runs `enforceRoutingPolicy` at `server/providerManager.ts:307` | Evaluates `routingMode === "free_only"` against `pricingTier === "paid"` |
-| 3 | Final result | **Handled Safely** — returns HTTP 403 blocking silent paid charges and SSRF targets |
+| 1 | Remote unauthenticated POST reaches `/api/diagnostics/heal` | Enters handler |
+| 2 | `!req.dbUserId && !isLoopback` evaluates to `true` | Returns HTTP `401` before modifying buffer |
+| 3 | Final result | **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** - Verified in `scripts/verify-system.ts` Suites 1 and 3.
+**Fix Verified** - Remote unauthenticated callers can no longer clear server diagnostics or provider cooldown state.
+
+### 4. Malformed Keyboard Shortcut Injection
+| Field | Value |
+|---|---|
+| Issue Type | Unvalidated key token passed to desktop automation |
+| Impact | Medium |
+| Affected File | `desktop-helper/mayra_desktop.py:1855` |
+| Test Scenario | Caller sends `{"key": "Return; rm -rf /"}` to `/press_key`. |
+
+#### How It Was Fixed
+Added `_normalize_x11_key` allowing only known keysym aliases, `F1`–`F12`, and single alphanumeric characters.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Shortcut string enters `action_press_key` | Calls `_normalize_x11_key` |
+| 2 | Token `Return; rm -rf /` fails allowlist validation | Returns `{ok: False, error: "Unsupported or unsafe key token..."}` |
+| 3 | Final result | **Handled Safely** |
+
+#### Conclusion
+**Fix Verified** - Only validated X11 keysyms can be passed to `xdotool`.

@@ -1792,12 +1792,103 @@ def _get_x11_clipboard_raw(env: Dict[str, str]) -> Optional[str]:
     return None
 
 
+def _is_terminal_window_title(title: str) -> bool:
+    t = (title or "").lower()
+    return any(
+        k in t
+        for k in (
+            "terminal",
+            "qterminal",
+            "xfce4-terminal",
+            "gnome-terminal",
+            "konsole",
+            "xterm",
+            "alacritty",
+            "kitty",
+            "bash",
+            "zsh",
+            "powershell",
+            "cmd.exe",
+        )
+    )
+
+
+_X11_KEY_ALIASES: Dict[str, str] = {
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "space",
+    "backspace": "BackSpace",
+    "bksp": "BackSpace",
+    "del": "Delete",
+    "delete": "Delete",
+    "ins": "Insert",
+    "insert": "Insert",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Page_Up",
+    "page_up": "Page_Up",
+    "pgup": "Page_Up",
+    "pagedown": "Page_Down",
+    "page_down": "Page_Down",
+    "pgdn": "Page_Down",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "control_l": "ctrl",
+    "alt": "alt",
+    "alt_l": "alt",
+    "shift": "shift",
+    "shift_l": "shift",
+    "super": "Super_L",
+    "meta": "Super_L",
+    "win": "Super_L",
+    "cmd": "Super_L",
+}
+
+
+def _normalize_x11_key(raw_key: str) -> Tuple[Optional[str], Optional[str]]:
+    """Normalizes friendly/AI key names ('enter', 'ctrl+enter', 'pagedown') to valid xdotool keysyms."""
+    cleaned = str(raw_key or "").strip()
+    if not cleaned or len(cleaned) > 64:
+        return None, "Invalid key specification."
+    parts = [p.strip() for p in cleaned.split("+") if p.strip()]
+    if not parts or len(parts) > 4:
+        return None, "Key shortcut must contain 1-4 valid key tokens."
+    out: List[str] = []
+    for p in parts:
+        low = p.lower()
+        if low in _X11_KEY_ALIASES:
+            out.append(_X11_KEY_ALIASES[low])
+        elif re.match(r"^f([1-9]|1[0-2])$", low):
+            out.append(low.upper())
+        elif re.match(r"^[A-Za-z0-9_]$", p):
+            out.append(p)
+        else:
+            return None, f"Unsupported or unsafe key token: '{p}'"
+    return "+".join(out), None
+
+
 def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
     text = str(body.get("text") or "")
     if not text:
         return {"ok": False, "error": "Missing required field: text"}
+    if len(text) > 10000:
+        return {"ok": False, "error": "Text too long (max 10,000 characters)."}
     press_enter = bool(body.get("press_enter", False))
     force_paste = bool(body.get("use_clipboard", False))
+    target_window = str(body.get("window_title") or body.get("focus_window") or "").strip()
+
+    if target_window:
+        f_res = action_focus_window({"title": target_window})
+        if not f_res.get("ok"):
+            return {"ok": False, "error": f"Could not focus target window '{target_window}' before typing: {f_res.get('error')}"}
+        time.sleep(0.12)
 
     if IS_WINDOWS:
         try:
@@ -1805,12 +1896,14 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
             ctrl = keyboard.Controller()
             ctrl.type(text)
             if press_enter:
+                time.sleep(0.05)
                 ctrl.tap(keyboard.Key.enter)
             return {
                 "ok": True,
                 "typed_chars": len(text),
                 "method": "pynput",
                 "pressed_enter": press_enter,
+                "verified_enter": press_enter,
             }
         except Exception as exc:
             return {"ok": False, "error": f"Windows typing failed (install pynput): {exc}"}
@@ -1821,27 +1914,29 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
     cfg = ensure_config()
     env = gui_env(cfg)
     active_title = get_active_window_title(cfg)
+    is_term = _is_terminal_window_title(active_title)
     has_non_ascii = any(ord(ch) > 127 for ch in text)
-    use_paste = force_paste or len(text) > 28 or "\n" in text or has_non_ascii
+    use_paste = force_paste or len(text) > 24 or "\n" in text or has_non_ascii
     method = "xdotool_type"
+    paste_combo = "ctrl+shift+v" if is_term else "ctrl+v"
 
     if use_paste and (shutil.which("xclip") or shutil.which("xsel")):
         prev_clip = _get_x11_clipboard_raw(env)
         if _set_x11_clipboard_raw(text, env):
-            time.sleep(0.05)
+            time.sleep(0.06)
             paste_proc = subprocess.run(
-                ["xdotool", "key", "--clearmodifiers", "ctrl+v"],
+                ["xdotool", "key", "--clearmodifiers", paste_combo],
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
             if paste_proc.returncode == 0:
-                method = "clipboard_paste"
-                # Restore previous clipboard asynchronously so user clipboard isn't clobbered
+                method = f"clipboard_paste({paste_combo})"
+                # Restore previous clipboard after a safer delay so slow Electron/browser apps finish pasting
                 if prev_clip is not None:
                     def _restore_clip() -> None:
-                        time.sleep(0.35)
+                        time.sleep(0.85)
                         try:
                             _set_x11_clipboard_raw(prev_clip, env)
                         except Exception:
@@ -1852,10 +1947,10 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
         else:
             use_paste = False
 
-    if method != "clipboard_paste":
+    if not method.startswith("clipboard_paste"):
         try:
             proc = subprocess.run(
-                ["xdotool", "type", "--clearmodifiers", "--delay", "4", "--", text],
+                ["xdotool", "type", "--clearmodifiers", "--delay", "6", "--", text],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -1866,24 +1961,37 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
         except subprocess.TimeoutExpired:
             return {
                 "ok": False,
-                "error": "Typing timed out (install xclip/xsel for instant clipboard paste of long text).",
+                "error": "Typing timed out (install xclip/xsel for instant clipboard paste of long/Hindi text).",
             }
 
+    enter_ok = False
     if press_enter:
-        time.sleep(0.06)
-        subprocess.run(
+        time.sleep(0.08)
+        e_proc = subprocess.run(
             ["xdotool", "key", "--clearmodifiers", "Return"],
             env=env,
             capture_output=True,
             text=True,
             timeout=5,
         )
+        if e_proc.returncode != 0:
+            return {
+                "ok": False,
+                "typed_chars": len(text),
+                "method": method,
+                "pressed_enter": False,
+                "error": e_proc.stderr.strip() or "Text typed, but pressing Enter failed.",
+                "active_window_title": active_title,
+            }
+        enter_ok = True
 
     return {
         "ok": True,
         "typed_chars": len(text),
         "method": method,
-        "pressed_enter": press_enter,
+        "pressed_enter": enter_ok,
+        "verified_enter": enter_ok,
+        "unicode_text": has_non_ascii,
         "active_window_title": active_title,
     }
 
@@ -1932,17 +2040,21 @@ def action_press_key(body: Dict[str, Any]) -> Dict[str, Any]:
     if not shutil.which("xdotool"):
         return {"ok": False, "error": "xdotool is not installed"}
 
+    normalized_key, key_err = _normalize_x11_key(key)
+    if not normalized_key:
+        return {"ok": False, "error": key_err or f"Invalid key '{key}'"}
+
     cfg = ensure_config()
     proc = subprocess.run(
-        ["xdotool", "key", "--clearmodifiers", key],
+        ["xdotool", "key", "--clearmodifiers", normalized_key],
         env=gui_env(cfg),
         capture_output=True,
         text=True,
         timeout=10,
     )
     if proc.returncode != 0:
-        return {"ok": False, "error": proc.stderr.strip() or f"xdotool key failed for '{key}'"}
-    return {"ok": True, "key": key}
+        return {"ok": False, "error": proc.stderr.strip() or f"xdotool key failed for '{normalized_key}'"}
+    return {"ok": True, "key": normalized_key, "requested_key": key, "active_window_title": get_active_window_title(cfg)}
 
 
 def get_screen_size(cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
@@ -1950,6 +2062,11 @@ def get_screen_size(cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
         try:
             import ctypes
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            # Try DPI-aware physical pixel resolution first
+            try:
+                user32.SetProcessDPIAware()
+            except Exception:
+                pass
             w = int(user32.GetSystemMetrics(0) or 1920)
             h = int(user32.GetSystemMetrics(1) or 1080)
             return max(320, w), max(240, h)
@@ -1957,6 +2074,18 @@ def get_screen_size(cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
             return 1920, 1080
 
     env = gui_env(cfg)
+    # Multi-monitor aware primary screen detection via xrandr
+    if shutil.which("xrandr"):
+        try:
+            xr = subprocess.run(["xrandr", "--current"], env=env, capture_output=True, text=True, timeout=3)
+            if xr.returncode == 0 and xr.stdout:
+                m = re.search(r"\bconnected\s+primary\s+(\d+)x(\d+)\+", xr.stdout)
+                if not m:
+                    m = re.search(r"\bconnected\s+(\d+)x(\d+)\+", xr.stdout)
+                if m:
+                    return max(320, int(m.group(1))), max(240, int(m.group(2)))
+        except Exception:
+            pass
     if shutil.which("xdotool"):
         try:
             proc = subprocess.run(["xdotool", "getdisplaygeometry"], env=env, capture_output=True, text=True, timeout=3)
@@ -6033,16 +6162,35 @@ def make_handler(
         def log_message(self, format: str, *args: Any) -> None:
             LOGGER.info("HTTP %s - %s", self.address_string(), format % args)
 
+        def _is_trusted_helper_origin(self, origin: str) -> bool:
+            if not origin:
+                return False
+            try:
+                parsed = urllib.parse.urlparse(origin)
+                if parsed.scheme not in ("http", "https", "capacitor"):
+                    return False
+                host = (parsed.hostname or "").lower()
+                if host in ("localhost", "127.0.0.1"):
+                    return True
+                if host.endswith(".run.app") or host.endswith(".web.app") or host.endswith(".firebaseapp.com"):
+                    return True
+                extra = os.environ.get("MAYRA_ALLOWED_ORIGINS", "")
+                for item in extra.split(","):
+                    cleaned = item.strip().rstrip("/")
+                    if cleaned and origin.rstrip("/") == cleaned:
+                        return True
+                return False
+            except Exception:
+                return False
+
         def _send_cors_headers(self) -> None:
-            origin = self.headers.get("Origin")
-            if origin:
+            origin = self.headers.get("Origin") or ""
+            if origin and self._is_trusted_helper_origin(origin):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-            else:
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Mayra-Token, Authorization")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Cache-Control", "no-store")
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:

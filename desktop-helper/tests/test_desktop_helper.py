@@ -320,5 +320,28 @@ class TestVisibleCursorAndOverlay(unittest.TestCase):
             set_cursor_listener(None)
 
 
+class TestKeyboardAndSecurityHelpers(unittest.TestCase):
+    def test_x11_key_normalization_and_safety(self):
+        import mayra_desktop as md
+
+        self.assertEqual(md._normalize_x11_key("enter"), ("Return", None))
+        self.assertEqual(md._normalize_x11_key("ctrl+enter"), ("ctrl+Return", None))
+        self.assertEqual(md._normalize_x11_key("esc"), ("Escape", None))
+        self.assertEqual(md._normalize_x11_key("pagedown"), ("Page_Down", None))
+        self.assertEqual(md._normalize_x11_key("ctrl+shift+v"), ("ctrl+shift+v", None))
+        self.assertEqual(md._normalize_x11_key("F5"), ("F5", None))
+
+        bad_key, err = md._normalize_x11_key("Return; rm -rf /")
+        self.assertIsNone(bad_key)
+        self.assertIsNotNone(err)
+
+    def test_terminal_detection_for_clipboard_paste(self):
+        import mayra_desktop as md
+
+        self.assertTrue(md._is_terminal_window_title("aditya@kali: ~ — xfce4-terminal"))
+        self.assertTrue(md._is_terminal_window_title("QTerminal"))
+        self.assertFalse(md._is_terminal_window_title("Flipkart - Google Chrome"))
+
+
 if __name__ == "__main__":
     unittest.main()

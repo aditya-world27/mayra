@@ -48,12 +48,22 @@ import type {
 import {
   attachHauntedVoiceDsp,
   playHauntedActivationSting,
+  setHunterEffectsEnabled,
+  setHunterFxPausedForSpeech,
   setHunterVolumeLimit,
   spookifySpeechText,
   startHauntedAmbient,
   stopAllHunterEffects,
   stopHauntedAmbient,
 } from "./lib/hauntedAudio";
+import {
+  VoicePlaybackManager,
+  evaluateTtsFallbackPolicy,
+  resolveLockedVoiceConfig,
+  selectPinnedBrowserVoice,
+  splitSpeechChunks,
+  type LockedVoiceConfig,
+} from "./lib/voicePlaybackManager";
 import { Clipboard, Crown, Eye, GitBranch, Maximize2, Megaphone, Monitor, OctagonX, Send, ShieldAlert, X } from "lucide-react";
 import {
   ActivityLogItem,
@@ -1280,11 +1290,28 @@ export default function App() {
   const [hunterVolumeLimitState, setHunterVolumeLimitState] = useState<number>(() => {
     try {
       const v = Number(localStorage.getItem("mayra_hunter_volume_limit_v1"));
-      return Number.isFinite(v) && v >= 0.05 && v <= 1 ? v : 0.7;
+      return Number.isFinite(v) && v >= 0.05 && v <= 1 ? v : 0.5;
     } catch {
-      return 0.7;
+      return 0.5;
     }
   });
+  const [hunterEffectsEnabledState, setHunterEffectsEnabledState] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("mayra_hunter_effects_enabled_v1");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [allowHunterBrowserFallback, setAllowHunterBrowserFallback] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("mayra_hunter_browser_fallback_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const allowHunterBrowserFallbackRef = useRef(allowHunterBrowserFallback);
+  allowHunterBrowserFallbackRef.current = allowHunterBrowserFallback;
   const [hunterScareTrigger, setHunterScareTrigger] = useState(0);
   const [hunterScareImgIdx, setHunterScareImgIdx] = useState(0);
   const preHauntedThemeRef = useRef<ThemeId>(
@@ -1335,6 +1362,19 @@ export default function App() {
   const transcribeCancelledRef = useRef(false);
   const chatAbortRef = useRef<AbortController | null>(null);
   const liveClientRef = useRef<LiveVoiceClient | null>(null);
+  const playbackManagerRef = useRef<VoicePlaybackManager | null>(null);
+  if (!playbackManagerRef.current) {
+    playbackManagerRef.current = new VoicePlaybackManager({
+      onCancelExternalSpeech: () => {
+        try {
+          if (typeof window !== "undefined" && "speechSynthesis" in window) {
+            window.speechSynthesis.cancel();
+          }
+        } catch {}
+      },
+    });
+  }
+  const voiceSessionIdRef = useRef<string>(`vs-${Date.now()}`);
   const pendingPowerActionRef = useRef<"restart" | "poweroff" | null>(null);
   const liveInputAccRef = useRef("");
   const liveOutputAccRef = useRef("");
@@ -2598,6 +2638,7 @@ export default function App() {
 
   const stopSpeaking = useCallback(() => {
     speakReqIdRef.current += 1;
+    playbackManagerRef.current?.stopAll();
     if (speakAbortRef.current) {
       speakAbortRef.current.abort();
       speakAbortRef.current = null;
@@ -2609,12 +2650,17 @@ export default function App() {
     }
     stopNativeAndroidTts();
     if (audioRef.current) {
+      try {
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+      } catch {}
       audioRef.current.pause();
       audioRef.current = null;
     }
-    if ("speechSynthesis" in window) {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
+    setHunterFxPausedForSpeech(false);
     setIsSpeaking(false);
     updateLiveAudioLevelUi(0, true);
   }, [stopOutputMeter, updateLiveAudioLevelUi]);
@@ -2634,7 +2680,6 @@ export default function App() {
     ) => {
       const voiceSpec = getVoiceSpec(opts?.voiceModel || voiceModelRef.current);
       const isHaunted = hauntedModeRef.current || voiceSpec.id === "bhoot_hunter";
-      const isMaleVoice = voiceSpec.gender === "male";
       const bcp47 = voiceSpec.bcp47 || (langId === "Hindi" ? "hi-IN" : langId === "Japanese" ? "ja-JP" : "en-US");
       const rawClean = spookifySpeechText(text);
       const spokenText = rawClean;
@@ -2642,13 +2687,13 @@ export default function App() {
         typeof opts?.speed === "number"
           ? opts.speed
           : isHaunted
-            ? 0.88
+            ? 0.9
             : voiceSpec.defaultRate ?? voiceSpeed;
       const effPitch =
         typeof opts?.pitch === "number"
           ? opts.pitch
           : isHaunted
-            ? 0.65
+            ? 0.84
             : voiceSpec.defaultPitch ?? voicePitch;
       const rawVolume =
         voiceSpeakerMutedRef.current && !opts?.bypassMute
@@ -2719,84 +2764,88 @@ export default function App() {
         return;
       }
       const myReqId = speakReqIdRef.current;
+      const mgr = playbackManagerRef.current;
+      const lockedCfg: LockedVoiceConfig = resolveLockedVoiceConfig({
+        sessionId: voiceSessionIdRef.current,
+        turnId: mgr?.getTurnId() || myReqId,
+        voiceModel: voiceSpec.id,
+        language: langId,
+        hauntedMode: isHaunted,
+        speed: effSpeed,
+        pitch: effPitch,
+        volume: effVolume,
+        allowBrowserFallback: isHaunted ? allowHunterBrowserFallbackRef.current : true,
+        validVoiceIds: VALID_VOICE_MODEL_IDS,
+      });
       const voices = window.speechSynthesis.getVoices();
-      const langPrefix = bcp47.split("-")[0];
-      const deepVoice = isHaunted || isMaleVoice
-        ? voices.find(
-            (v) =>
-              v.lang.toLowerCase().startsWith(langPrefix) &&
-              /daniel|george|mark|david|alex|rishi|prabhat|madhur|keita|male|guy|fred|thomas|christopher|ryan/i.test(v.name)
-          ) ||
-          voices.find((v) =>
-            /daniel|george|mark|david|alex|rishi|prabhat|madhur|male|guy|fred|thomas/i.test(v.name)
-          )
-        : undefined;
-      const femaleRank = (v: SpeechSynthesisVoice): number => {
-        const n = v.name.toLowerCase();
-        const l = v.lang.toLowerCase();
-        if (!l.startsWith(langPrefix)) return 99;
-        if (/swara|neerja|aria|jenny|nanami|samantha|sonia/.test(n)) return 0;
-        if (/google हिन्दी|google uk english female|google us english|natural/.test(n)) return 1;
-        if (/heera|leda|aoede|kyoko|haruka|victoria|zira|karen|moira|tessa|female|woman/.test(n)) return 2;
-        if (/google/.test(n) && !/male/.test(n)) return 3;
-        if (!/daniel|george|mark|david|alex|rishi|male|guy|fred|thomas/.test(n)) return 4;
-        return 10;
-      };
-      const preferredFemale = [...voices]
-        .filter((v) => v.lang.toLowerCase().startsWith(langPrefix))
-        .sort((a, b) => femaleRank(a) - femaleRank(b))[0];
-      const chosenVoice = deepVoice || preferredFemale;
-
-      // Chunk text into short sentences so Chrome/Linux speechSynthesis never stutters or cuts out mid-sentence
-      const rawParts = spokenText
-        .replace(/\s+/g, " ")
-        .trim()
-        .split(/(?<=[.!?।])\s+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const chunks: string[] = [];
-      for (const part of rawParts) {
-        if (part.length <= 160) {
-          chunks.push(part);
-        } else {
-          const sub = part.split(/(?<=[,;:])\s+/);
-          let buf = "";
-          for (const piece of sub) {
-            if (!buf) buf = piece;
-            else if (buf.length + piece.length + 1 <= 150) buf = `${buf} ${piece}`;
-            else {
-              chunks.push(buf);
-              buf = piece;
-            }
-          }
-          if (buf) chunks.push(buf);
-        }
+      const prevPinned = mgr?.getPinnedBrowserVoice(voiceSessionIdRef.current);
+      const chosenVoice = selectPinnedBrowserVoice(voices, lockedCfg, prevPinned);
+      if (chosenVoice && mgr) {
+        mgr.pinBrowserVoice(voiceSessionIdRef.current, chosenVoice.voiceURI || chosenVoice.name);
       }
-      if (chunks.length === 0) chunks.push(spokenText);
+
+      // Chunk text into short sentences with the exact same pinned voice across all chunks
+      const rawParts = splitSpeechChunks(spokenText, 160);
+      const chunks = rawParts.length > 0 ? rawParts : [spokenText];
+      const browserTurnId = mgr?.getTurnId() || 0;
 
       let pulseTimer: number | null = null;
       let chunkWatchdog: number | null = null;
+      let nextChunkTimer: number | null = null;
+      let startDelayTimer: number | null = null;
       let lastBoundaryAt = 0;
       let fallbackCursor = 0;
       let idx = 0;
       let finished = false;
+      let cancelledByEngine = false;
 
-      const clearWatchdog = () => {
+      const clearTimers = () => {
         if (chunkWatchdog !== null) {
           window.clearTimeout(chunkWatchdog);
           chunkWatchdog = null;
         }
-      };
-
-      const finishAll = () => {
-        if (finished) return;
-        finished = true;
-        clearWatchdog();
-        activeUtteranceRef.current = null;
+        if (nextChunkTimer !== null) {
+          window.clearTimeout(nextChunkTimer);
+          nextChunkTimer = null;
+        }
+        if (startDelayTimer !== null) {
+          window.clearTimeout(startDelayTimer);
+          startDelayTimer = null;
+        }
         if (pulseTimer !== null) {
           window.clearInterval(pulseTimer);
           pulseTimer = null;
         }
+      };
+
+      const browserEngineHandle = {
+        kind: "browser_speech" as const,
+        stop: () => {
+          cancelledByEngine = true;
+          finished = true;
+          clearTimers();
+          activeUtteranceRef.current = null;
+          try {
+            window.speechSynthesis.cancel();
+          } catch {}
+        },
+      };
+
+      if (mgr && browserTurnId > 0) {
+        mgr.setActiveEngine(browserTurnId, browserEngineHandle);
+      }
+
+      const isStillCurrent = () => !finished && !cancelledByEngine && speakReqIdRef.current === myReqId;
+
+      const finishAll = () => {
+        if (finished) return;
+        finished = true;
+        clearTimers();
+        activeUtteranceRef.current = null;
+        if (mgr && browserTurnId > 0) {
+          mgr.clearActiveEngine(browserTurnId, browserEngineHandle);
+        }
+        setHunterFxPausedForSpeech(false);
         updateLiveAudioLevelUi(0, true);
         setIsSpeaking(false);
         if (!inVoiceCallRef.current && isCompanionWindowMode) setVoicePhase("idle");
@@ -2804,10 +2853,13 @@ export default function App() {
       };
 
       const speakNextChunk = () => {
-        clearWatchdog();
-        if (finished || speakReqIdRef.current !== myReqId) {
+        if (chunkWatchdog !== null) {
+          window.clearTimeout(chunkWatchdog);
+          chunkWatchdog = null;
+        }
+        if (!isStillCurrent()) {
           activeUtteranceRef.current = null;
-          if (pulseTimer !== null) window.clearInterval(pulseTimer);
+          clearTimers();
           return;
         }
         if (idx >= chunks.length) {
@@ -2818,24 +2870,27 @@ export default function App() {
         const utter = new SpeechSynthesisUtterance(chunkText);
         // Retain strong reference so Chromium GC never drops onend/onerror mid-sentence
         activeUtteranceRef.current = utter;
-        utter.lang = bcp47;
-        utter.rate = isHaunted ? effSpeed : Math.max(0.85, Math.min(1.12, effSpeed));
-        utter.pitch = effPitch;
-        utter.volume = effVolume;
+        utter.lang = lockedCfg.bcp47;
+        utter.rate = isHaunted ? lockedCfg.rate : Math.max(0.85, Math.min(1.12, lockedCfg.rate));
+        utter.pitch = lockedCfg.pitch;
+        utter.volume = lockedCfg.volume;
         if (chosenVoice) utter.voice = chosenVoice;
 
         let settled = false;
         const advanceChunk = () => {
           if (settled) return;
           settled = true;
-          clearWatchdog();
-          if (speakReqIdRef.current !== myReqId) {
+          if (chunkWatchdog !== null) {
+            window.clearTimeout(chunkWatchdog);
+            chunkWatchdog = null;
+          }
+          if (!isStillCurrent()) {
             activeUtteranceRef.current = null;
-            if (pulseTimer !== null) window.clearInterval(pulseTimer);
+            clearTimers();
             return;
           }
           if (idx < chunks.length) {
-            window.setTimeout(speakNextChunk, 45);
+            nextChunkTimer = window.setTimeout(speakNextChunk, 45);
           } else {
             finishAll();
           }
@@ -2846,16 +2901,20 @@ export default function App() {
         chunkWatchdog = window.setTimeout(advanceChunk, maxChunkMs);
 
         utter.onboundary = (ev) => {
+          if (!isStillCurrent()) return;
           lastBoundaryAt = performance.now();
           fallbackCursor = (ev.charIndex || 0) % Math.max(1, text.length);
           const vis = estimateVisemeFromTextWindow(text, fallbackCursor, effVolume);
           updateLiveAudioLevelUi(vis.level);
         };
         utter.onstart = () => {
+          if (!isStillCurrent()) return;
           if (pulseTimer === null) {
             setIsSpeaking(true);
+            setHunterFxPausedForSpeech(true);
             if (inVoiceCallRef.current || isCompanionWindowMode) setVoicePhase("speaking");
             pulseTimer = window.setInterval(() => {
+              if (!isStillCurrent()) return;
               if (performance.now() - lastBoundaryAt > 260) {
                 fallbackCursor = (fallbackCursor + 2) % Math.max(1, text.length);
                 const vis = estimateVisemeFromTextWindow(text, fallbackCursor, effVolume * 0.85);
@@ -2877,6 +2936,7 @@ export default function App() {
       };
 
       setIsSpeaking(true);
+      setHunterFxPausedForSpeech(true);
       if (inVoiceCallRef.current || isCompanionWindowMode) setVoicePhase("speaking");
       let needsCancelDelay = false;
       try {
@@ -2888,7 +2948,7 @@ export default function App() {
         // Ignore browser speechSynthesis state errors
       }
       if (needsCancelDelay) {
-        window.setTimeout(speakNextChunk, 45);
+        startDelayTimer = window.setTimeout(speakNextChunk, 45);
       } else {
         speakNextChunk();
       }
@@ -2930,50 +2990,138 @@ export default function App() {
 
       setIsSpeaking(true);
       if (inVoiceCallRef.current || isCompanionWindowMode) setVoicePhase("speaking");
+      const mgr = playbackManagerRef.current;
+      const lockedVoice = resolveLockedVoiceConfig({
+        sessionId: voiceSessionIdRef.current,
+        turnId: myReqId,
+        voiceModel: activeVoiceId,
+        language: effLang,
+        hauntedMode: hauntedModeRef.current,
+        speed: effSpeed,
+        pitch: opts?.pitch,
+        volume: effVolume,
+        allowBrowserFallback: (hauntedModeRef.current || activeVoiceId === "bhoot_hunter")
+          ? allowHunterBrowserFallbackRef.current
+          : true,
+        validVoiceIds: VALID_VOICE_MODEL_IDS,
+      });
+      const turnToken = mgr ? mgr.beginTurn({
+        sessionId: lockedVoice.sessionId,
+        voiceModel: lockedVoice.voiceModel,
+        providerVoiceId: lockedVoice.providerVoiceId,
+        language: lockedVoice.language,
+        bcp47: lockedVoice.bcp47,
+        hauntedMode: lockedVoice.hauntedMode,
+        rate: lockedVoice.rate,
+        pitch: lockedVoice.pitch,
+        volume: lockedVoice.volume,
+        allowBrowserFallback: lockedVoice.allowBrowserFallback,
+      }).turnId : myReqId;
+
+      const isStillCurrent = () =>
+        speakReqIdRef.current === myReqId && (!mgr || mgr.isTurnActive(turnToken));
+
+      const finishTurnSilent = (message?: string) => {
+        if (!isStillCurrent()) return;
+        if (message) setTtsFallbackNotice(message);
+        updateLiveAudioLevelUi(0, true);
+        setHunterFxPausedForSpeech(false);
+        setIsSpeaking(false);
+        if (!inVoiceCallRef.current && isCompanionWindowMode) setVoicePhase("idle");
+        onEnd?.();
+      };
+
+      const handleFallbackOrFail = (textToSpeak: string, reason: string) => {
+        if (!isStillCurrent()) return;
+        const decision = evaluateTtsFallbackPolicy({
+          hauntedMode: lockedVoice.hauntedMode,
+          userAllowBrowserFallback: lockedVoice.allowBrowserFallback,
+          reason,
+        });
+        if (!decision.allowFallback) {
+          finishTurnSilent(decision.userMessage);
+          return;
+        }
+        setTtsFallbackNotice(decision.userMessage);
+        speakWithBrowserFallback(textToSpeak, effLang, onEnd, {
+          ...opts,
+          voiceModel: lockedVoice.voiceModel,
+          speed: lockedVoice.rate,
+          pitch: lockedVoice.pitch,
+        });
+      };
 
       const playAudioBlobWithLipSync = async (blob: Blob): Promise<boolean> => {
-        const useHauntedDsp = hauntedModeRef.current || activeVoiceId === "bhoot_hunter";
+        const useHauntedDsp = lockedVoice.hauntedMode;
 
-        // 1) For Hunter Mode: try decoded BufferSource through clean dark DSP ONLY if shared AudioContext is genuinely running.
-        //    Never hijack <audio> with createMediaElementSource into a suspended AudioContext!
+        // Ensure raw browser speechSynthesis never speaks concurrently with audio playback
+        try {
+          if (typeof window !== "undefined" && "speechSynthesis" in window) {
+            window.speechSynthesis.cancel();
+          }
+        } catch {}
+
+        // 1) For Hunter Mode: decoded BufferSource through clean cinematic DSP if shared AudioContext is running.
         if (useHauntedDsp) {
           const sharedCtx = await ensureRunningAudioContext(350);
           if (sharedCtx && sharedCtx.state === "running") {
             try {
               const arrayBuf = await blob.arrayBuffer();
               const decoded = await sharedCtx.decodeAudioData(arrayBuf.slice(0));
-              if (speakReqIdRef.current !== myReqId) return true;
+              if (!isStillCurrent()) return true;
               const src = sharedCtx.createBufferSource();
               src.buffer = decoded;
-              src.playbackRate.value = Math.min(effSpeed, 0.89);
+              src.playbackRate.value = Math.max(0.88, Math.min(1.0, lockedVoice.rate));
               const gainNode = sharedCtx.createGain();
-              gainNode.gain.value = Math.min(1, effVolume * 1.1);
+              gainNode.gain.value = Math.min(1, effVolume * 1.05);
               attachHauntedVoiceDsp(sharedCtx, src, gainNode);
               gainNode.connect(sharedCtx.destination);
 
               let pulseCursor = 0;
+              let settled = false;
               const pulseFallback = window.setInterval(() => {
+                if (settled || !isStillCurrent()) {
+                  window.clearInterval(pulseFallback);
+                  return;
+                }
                 pulseCursor = (pulseCursor + 2) % Math.max(1, clean.length);
                 const vis = estimateVisemeFromTextWindow(clean, pulseCursor, effVolume * 0.9);
                 updateLiveAudioLevelUi(vis.level);
               }, 110);
 
+              const stopHandle = {
+                kind: "server_audio" as const,
+                stop: () => {
+                  settled = true;
+                  src.onended = null;
+                  window.clearInterval(pulseFallback);
+                  try {
+                    src.stop();
+                  } catch {}
+                },
+              };
+              if (mgr && !mgr.setActiveEngine(turnToken, stopHandle)) {
+                stopHandle.stop();
+                return true;
+              }
+
               const finishBuf = () => {
+                if (settled) return;
+                settled = true;
                 window.clearInterval(pulseFallback);
+                mgr?.clearActiveEngine(turnToken, stopHandle);
+                if (!isStillCurrent()) return;
                 updateLiveAudioLevelUi(0, true);
+                setHunterFxPausedForSpeech(false);
                 setIsSpeaking(false);
                 if (!inVoiceCallRef.current && isCompanionWindowMode) setVoicePhase("idle");
                 onEnd?.();
               };
               src.onended = finishBuf;
-              // Allow stopSpeaking() to stop this AudioBufferSource cleanly
-              (audioRef as unknown as { current: { pause: () => void } | null }).current = {
-                pause: () => {
-                  try {
-                    src.stop();
-                  } catch {}
-                  window.clearInterval(pulseFallback);
-                },
+              (audioRef as unknown as { current: { pause: () => void; onended: null; onerror: null } | null }).current = {
+                pause: stopHandle.stop,
+                onended: null,
+                onerror: null,
               };
               src.start(0);
               return true;
@@ -2991,9 +3139,9 @@ export default function App() {
           webkitPreservesPitch?: boolean;
         };
         if (useHauntedDsp) {
-          pitchAudio.preservesPitch = false;
-          pitchAudio.webkitPreservesPitch = false;
-          audio.playbackRate = Math.min(effSpeed, 0.89);
+          pitchAudio.preservesPitch = true;
+          pitchAudio.webkitPreservesPitch = true;
+          audio.playbackRate = Math.max(0.88, Math.min(1.0, lockedVoice.rate));
         } else {
           pitchAudio.preservesPitch = true;
           pitchAudio.webkitPreservesPitch = true;
@@ -3002,23 +3150,51 @@ export default function App() {
         audio.volume = effVolume;
         audioRef.current = audio;
 
+        let settledEl = false;
         let pulseCursor = 0;
         let pulseFallback: number | null = window.setInterval(() => {
-          if (audio.paused || audio.ended) return;
+          if (settledEl || audio.paused || audio.ended) return;
           pulseCursor = (pulseCursor + 2) % Math.max(1, clean.length);
           const vis = estimateVisemeFromTextWindow(clean, pulseCursor, effVolume * 0.9);
           updateLiveAudioLevelUi(vis.level);
         }, 110);
 
+        const elHandle = {
+          kind: "server_audio" as const,
+          stop: () => {
+            settledEl = true;
+            audio.onended = null;
+            audio.onerror = null;
+            if (pulseFallback !== null) {
+              window.clearInterval(pulseFallback);
+              pulseFallback = null;
+            }
+            try {
+              audio.pause();
+            } catch {}
+            URL.revokeObjectURL(url);
+            if (audioRef.current === audio) audioRef.current = null;
+          },
+        };
+        if (mgr && !mgr.setActiveEngine(turnToken, elHandle)) {
+          elHandle.stop();
+          return true;
+        }
+
         const finishPlayback = () => {
+          if (settledEl) return;
+          settledEl = true;
           if (pulseFallback !== null) {
             window.clearInterval(pulseFallback);
             pulseFallback = null;
           }
           stopOutputMeter();
+          mgr?.clearActiveEngine(turnToken, elHandle);
           URL.revokeObjectURL(url);
           if (audioRef.current === audio) audioRef.current = null;
+          if (!isStillCurrent()) return;
           updateLiveAudioLevelUi(0, true);
+          setHunterFxPausedForSpeech(false);
           setIsSpeaking(false);
           if (!inVoiceCallRef.current && isCompanionWindowMode) setVoicePhase("idle");
           onEnd?.();
@@ -3031,27 +3207,17 @@ export default function App() {
           await audio.play();
           return true;
         } catch {
-          if (pulseFallback !== null) {
-            window.clearInterval(pulseFallback);
-            pulseFallback = null;
-          }
+          elHandle.stop();
+          mgr?.clearActiveEngine(turnToken, elHandle);
           stopOutputMeter();
-          URL.revokeObjectURL(url);
-          if (audioRef.current === audio) audioRef.current = null;
           return false;
         }
       };
 
       const devSettings = getMobileDeviceSettings();
       const deviceGeminiKey = devSettings.geminiApiKey.trim();
-      const mappedVoiceModel: VoiceModelId = VALID_VOICE_MODEL_IDS.has(activeVoiceId)
-        ? activeVoiceId
-        : effLang === "Hindi"
-          ? "hindi_girl"
-          : effLang === "Japanese"
-            ? "japanese_girl"
-            : "english_girl";
-      const isHaunted = hauntedModeRef.current || mappedVoiceModel === "bhoot_hunter";
+      const mappedVoiceModel: VoiceModelId = lockedVoice.voiceModel;
+      const isHaunted = lockedVoice.hauntedMode;
       const cacheKey =
         clean.length <= 260
           ? `${isHaunted ? "haunted" : "normal"}|${mappedVoiceModel}|${effLang}|${clean}`
@@ -3096,22 +3262,23 @@ export default function App() {
             }
           }
         }
-        if (speakReqIdRef.current === myReqId) {
-          speakWithBrowserFallback(clean, effLang, onEnd, { ...opts, voiceModel: mappedVoiceModel });
+        if (isStillCurrent()) {
+          handleFallbackOrFail(clean, "Server TTS not configured");
         }
         return;
       }
 
-      // Fast-path: if server TTS recently timed out or hit quota, speak instantly via browser TTS (no silent pause)
+      // Fast-path: if server TTS recently hit quota/key error, obey explicit fallback policy immediately
       if (!isHaunted && Date.now() < ttsSkipServerUntilRef.current) {
-        if (speakReqIdRef.current === myReqId) {
-          speakWithBrowserFallback(clean, effLang, onEnd, { ...opts, voiceModel: mappedVoiceModel });
+        if (isStillCurrent()) {
+          handleFallbackOrFail(clean, "Server TTS cooldown active");
         }
         return;
       }
 
       const controller = new AbortController();
       speakAbortRef.current = controller;
+      mgr?.registerAbortController(turnToken, controller);
       const fetchTimeoutMs =
         typeof opts?.fastTimeoutMs === "number"
           ? opts.fastTimeoutMs
@@ -3122,7 +3289,7 @@ export default function App() {
 
       try {
         const authHeaders = await getAuthHeaders();
-        if (speakReqIdRef.current !== myReqId) {
+        if (!isStillCurrent()) {
           window.clearTimeout(timeoutTimer);
           return;
         }
@@ -3147,12 +3314,13 @@ export default function App() {
         if (speakAbortRef.current === controller) {
           speakAbortRef.current = null;
         }
-        if (speakReqIdRef.current !== myReqId) return;
+        mgr?.clearAbortController(controller);
+        if (!isStillCurrent()) return;
 
         const contentType = res.headers.get("Content-Type") || "";
         if (res.ok && contentType.includes("audio/")) {
           const blob = await res.blob();
-          if (speakReqIdRef.current !== myReqId) return;
+          if (!isStillCurrent()) return;
           ttsSkipServerUntilRef.current = 0;
           storeInClientCache(blob);
           setTtsFallbackNotice(null);
@@ -3162,25 +3330,23 @@ export default function App() {
         }
 
         const fallbackJson = await res.json().catch(() => null);
-        if (speakReqIdRef.current !== myReqId) return;
+        if (!isStillCurrent()) return;
+        const reasonText = String(fallbackJson?.reason || "Server voice unavailable");
         if (fallbackJson?.fallbackBrowserTTS && !isHaunted) {
-          const reasonText = String(fallbackJson?.reason || "Server voice unavailable");
           const isHardLimit = /key missing|quota|invalid|exhausted/i.test(reasonText);
           if (isHardLimit) {
             ttsSkipServerUntilRef.current = Date.now() + 6 * 1000;
           }
-          setTtsFallbackNotice(`Browser voice fallback active (${reasonText}).`);
         }
-        if (fallbackJson?.cleanText) {
-          speakWithBrowserFallback(fallbackJson.cleanText, effLang, onEnd, { ...opts, voiceModel: mappedVoiceModel });
-          return;
-        }
+        handleFallbackOrFail(String(fallbackJson?.cleanText || clean), reasonText);
+        return;
       } catch {
         window.clearTimeout(timeoutTimer);
         if (speakAbortRef.current === controller) {
           speakAbortRef.current = null;
         }
-        if (speakReqIdRef.current !== myReqId) return;
+        mgr?.clearAbortController(controller);
+        if (!isStillCurrent()) return;
         if (!controller.signal.aborted && deviceGeminiKey) {
           const directBlob = await synthesizeDirectGeminiSpeech({
             text: clean,
@@ -3190,9 +3356,10 @@ export default function App() {
             gfEnabled: gfMode.enabled,
             hauntedMode: isHaunted,
           });
-          if (speakReqIdRef.current !== myReqId) return;
+          if (!isStillCurrent()) return;
           if (directBlob) {
             storeInClientCache(directBlob);
+            setTtsFallbackNotice(null);
             if (await playAudioBlobWithLipSync(directBlob)) {
               return;
             }
@@ -3200,11 +3367,8 @@ export default function App() {
         }
       }
 
-      if (speakReqIdRef.current === myReqId) {
-        if (!isHaunted) {
-          setTtsFallbackNotice("Browser voice fallback active (server TTS timed out or offline).");
-        }
-        speakWithBrowserFallback(clean, effLang, onEnd, { ...opts, voiceModel: mappedVoiceModel });
+      if (isStillCurrent()) {
+        handleFallbackOrFail(clean, "Server TTS timed out or offline");
       }
     },
     [
@@ -3240,8 +3404,9 @@ export default function App() {
     (nextVoiceId: VoiceModelId) => {
       voiceModelRef.current = nextVoiceId;
       setVoiceModel(nextVoiceId);
-      // Reset server TTS cooldown so user immediately hears the authentic neural voice
+      // Reset server TTS cooldown & browser voice pin so user hears the newly selected voice cleanly
       ttsSkipServerUntilRef.current = 0;
+      playbackManagerRef.current?.clearSessionVoicePin(voiceSessionIdRef.current);
       try {
         localStorage.setItem("mayra_voice_model", JSON.stringify(nextVoiceId));
       } catch {}
@@ -7555,7 +7720,7 @@ export default function App() {
       }
       setHauntedMode(true);
       setHauntedFlashCount((n) => n + 1);
-      playHauntedActivationSting(0.88);
+      playHauntedActivationSting(0.35);
     } else {
       preHauntedThemeRef.current = theme;
       try {
@@ -7584,7 +7749,10 @@ export default function App() {
   };
 
   const exitHunterModeImmediately = useCallback(() => {
+    stopSpeaking();
     stopAllHunterEffects();
+    playbackManagerRef.current?.clearSessionVoicePin(voiceSessionIdRef.current);
+    setTtsFallbackNotice(null);
     setHunterScareTrigger(0);
     setHunterWarningOpen(false);
     hauntedModeRef.current = false;
@@ -7602,7 +7770,7 @@ export default function App() {
       coverImage: def.defaultCover,
     }));
     pushEvent(`Hunter Mode exited immediately — restored ${def.name}.`);
-  }, [pushEvent]);
+  }, [pushEvent, stopSpeaking]);
 
   const enterHunterModeConfirmed = useCallback(() => {
     setHunterWarningOpen(false);
@@ -7624,25 +7792,25 @@ export default function App() {
       coverImage: def.defaultCover,
     }));
     setHunterVolumeLimit(hunterVolumeLimitState);
-    if (!hunterReduceFlashing) {
-      setHauntedFlashCount((n) => n + 1);
+    setHunterEffectsEnabled(hunterEffectsEnabledState);
+    playbackManagerRef.current?.clearSessionVoicePin(voiceSessionIdRef.current);
+    if (!voiceSpeakerMuted && hunterEffectsEnabledState) {
+      playHauntedActivationSting(Math.min(0.42, 0.4 * hunterVolumeLimitState));
+      startHauntedAmbient(0.08 * hunterVolumeLimitState);
     }
-    if (!voiceSpeakerMuted) {
-      playHauntedActivationSting(Math.min(0.95, 0.9 * hunterVolumeLimitState));
-      startHauntedAmbient(0.14 * hunterVolumeLimitState);
-    }
-    pushEvent("Hunter Nightmare Mode activated (Esc exits immediately).");
+    pushEvent("Hunter Mode activated (Esc exits immediately).");
     void speakText(
-      "Hunter mode jaag chuka hai. Darwaza band hai. Peeche mud kar mat dekhna. Ab is andhere mein sirf meri awaaz hai.",
+      "Hunter mode active hai. Andhere mein sab shaant hai. Bolo kya sunna chahte ho.",
       undefined,
       {
         language: "Hindi",
-        volume: Math.min(0.96, hunterVolumeLimitState),
-        speed: 0.87,
-        pitch: 0.42,
+        voiceModel: "bhoot_hunter",
+        volume: Math.min(0.95, Math.max(0.4, hunterVolumeLimitState + 0.3)),
+        speed: 0.9,
+        pitch: 0.84,
       }
     );
-  }, [studio.theme, hunterVolumeLimitState, hunterReduceFlashing, voiceSpeakerMuted, speakText, pushEvent]);
+  }, [studio.theme, hunterVolumeLimitState, hunterEffectsEnabledState, voiceSpeakerMuted, speakText, pushEvent]);
 
   const handleToggleHauntedMode = useCallback(() => {
     if (!hauntedModeRef.current) {
@@ -8005,18 +8173,23 @@ export default function App() {
     };
   }, [desktopBridgeSnap.status]);
 
-  // Keep dark ambient horror drone synced with Hunter Mode (event scheduling is owned by HauntedAtmosphere)
+  // Keep dark ambient horror drone synced with Hunter Mode & duck/pause automatically during speech
   useEffect(() => {
     setHunterVolumeLimit(hunterVolumeLimitState);
-    if (hauntedMode && !voiceSpeakerMuted) {
-      startHauntedAmbient(0.12 * hunterVolumeLimitState);
+    setHunterEffectsEnabled(hauntedMode && hunterEffectsEnabledState);
+    if (hauntedMode && hunterEffectsEnabledState && !voiceSpeakerMuted) {
+      startHauntedAmbient(0.08 * hunterVolumeLimitState);
     } else {
       stopAllHunterEffects();
     }
     return () => {
       stopAllHunterEffects();
     };
-  }, [hauntedMode, voiceSpeakerMuted, hunterVolumeLimitState]);
+  }, [hauntedMode, hunterEffectsEnabledState, voiceSpeakerMuted, hunterVolumeLimitState]);
+
+  useEffect(() => {
+    setHunterFxPausedForSpeech(isSpeaking);
+  }, [isSpeaking]);
 
   // Global Esc key instantly exits Hunter Mode and stops ALL effects immediately
   useEffect(() => {
@@ -9119,6 +9292,16 @@ export default function App() {
         reduceFlashing={hunterReduceFlashing}
         volumeLimit={hunterVolumeLimitState}
         muted={voiceSpeakerMuted}
+        isSpeaking={isSpeaking}
+        effectsEnabled={hunterEffectsEnabledState}
+        onToggleEffectsEnabled={() => {
+          setHunterEffectsEnabledState((prev) => {
+            const next = !prev;
+            setHunterEffectsEnabled(next);
+            try { localStorage.setItem("mayra_hunter_effects_enabled_v1", next ? "1" : "0"); } catch {}
+            return next;
+          });
+        }}
         scareTrigger={hunterScareTrigger}
         scareImageIndex={hunterScareImgIdx}
         onToggleJumpscareOff={() => {
@@ -9167,7 +9350,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-rose-100/85 leading-relaxed">
-              Hunter Mode turns the interface pitch-dark with eerie sounds, original creepy laughter every 30–90 seconds, optional flickering lights, and occasional sudden scary image zoom-outs. Press <strong className="text-white">Esc</strong> or say <strong className="text-white">&quot;Hunter mode band karo&quot;</strong> anytime to stop all effects immediately.
+              Hunter Mode applies a dark cinematic obsidian atmosphere with subtle ambient audio that pauses automatically while MAYRA speaks, and switches to the deep cinematic Hunter voice. Browser robotic voice fallback stays off by default. Press <strong className="text-white">Esc</strong> or say <strong className="text-white">&quot;Hunter mode band karo&quot;</strong> anytime to exit and silence all effects immediately.
             </p>
             <div className="space-y-3 rounded-xl border border-white/10 bg-black/40 p-3 text-xs">
               <label className="flex items-center justify-between gap-2">
@@ -9722,6 +9905,11 @@ export default function App() {
               }}
               ttsFallbackNotice={ttsFallbackNotice}
               onDismissTtsFallback={() => setTtsFallbackNotice(null)}
+              allowHunterBrowserFallback={allowHunterBrowserFallback}
+              onToggleAllowHunterBrowserFallback={(enabled) => {
+                setAllowHunterBrowserFallback(enabled);
+                try { localStorage.setItem("mayra_hunter_browser_fallback_v1", enabled ? "1" : "0"); } catch {}
+              }}
             />
           )}
 
@@ -10399,6 +10587,11 @@ export default function App() {
               onOpenVoiceMode={handleStartVoiceOrb}
               autoSpeak={autoSpeak}
               onToggleAutoSpeak={() => setAutoSpeak((prev) => !prev)}
+              allowHunterBrowserFallback={allowHunterBrowserFallback}
+              onToggleAllowHunterBrowserFallback={(enabled) => {
+                setAllowHunterBrowserFallback(enabled);
+                try { localStorage.setItem("mayra_hunter_browser_fallback_v1", enabled ? "1" : "0"); } catch {}
+              }}
               wakeWordEnabled={wakeWordEnabled}
               onToggleWakeWord={setWakeWordEnabled}
               voicePersonality={voicePersonality}

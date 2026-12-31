@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { AppErrorBoundary } from './components/AppErrorBoundary.tsx';
 import { AuthProvider } from './lib/authContext.tsx';
 import './index.css';
 
@@ -17,9 +18,11 @@ console.error = (...args: unknown[]) => {
 };
 
 createRoot(document.getElementById('root')!).render(
-  <AuthProvider>
-    <App />
-  </AuthProvider>
+  <AppErrorBoundary>
+    <AuthProvider>
+      <App />
+    </AuthProvider>
+  </AppErrorBoundary>
 );
 
 if (

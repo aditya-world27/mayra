@@ -741,7 +741,7 @@ export class LiveVoiceClient {
 
     const source = this.outputCtx.createBufferSource();
     source.buffer = buffer;
-    const rate = this.outputHauntedActive ? 0.94 : 1.0;
+    const rate = this.outputHauntedActive ? 0.97 : 1.0;
     source.playbackRate.value = rate;
     if (this.outputInputNode) {
       source.connect(this.outputInputNode);
@@ -838,9 +838,15 @@ export class LiveVoiceClient {
     return Boolean(!this.closed && !this.manualDisconnect && this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
+  public isSpeaking(): boolean {
+    return this.activeSources.size > 0;
+  }
+
   public interruptPlayback(): void {
+    this.clearOutputIdleTimer();
     this.stopOutputPump();
     for (const src of this.activeSources) {
+      src.onended = null;
       try {
         src.stop();
       } catch {}

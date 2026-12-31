@@ -3,16 +3,67 @@
 let ambientCtx: AudioContext | null = null;
 let ambientMasterGain: GainNode | null = null;
 let ambientOscs: Array<{ stop: () => void }> = [];
-let hunterVolumeLimit = 0.7;
+let hunterVolumeLimit = 0.5;
+let hunterEffectsEnabled = true;
+let hunterFxPausedForSpeech = false;
 const activeHunterContexts = new Set<AudioContext>();
 let hunterScareTimer: number | null = null;
 let hunterSchedulerActive = false;
 
-export function setHunterVolumeLimit(limit: number): void {
-  hunterVolumeLimit = Math.max(0.05, Math.min(1.0, Number.isFinite(limit) ? limit : 0.7));
+export function setHunterEffectsEnabled(enabled: boolean): void {
+  hunterEffectsEnabled = Boolean(enabled);
+  if (!hunterEffectsEnabled) {
+    stopAllHunterEffects();
+  }
+}
+
+export function isHunterEffectsEnabled(): boolean {
+  return hunterEffectsEnabled;
+}
+
+export function setHunterFxPausedForSpeech(paused: boolean): void {
+  hunterFxPausedForSpeech = Boolean(paused);
   if (ambientCtx && ambientMasterGain && ambientCtx.state !== "closed") {
     try {
-      ambientMasterGain.gain.setTargetAtTime(Math.min(0.28, 0.14 * hunterVolumeLimit), ambientCtx.currentTime, 0.15);
+      // Gently duck ambient drone underneath active speech so words stay crystal clear
+      const target = hunterFxPausedForSpeech
+        ? Math.min(0.04, 0.03 * hunterVolumeLimit)
+        : Math.min(0.14, 0.08 * hunterVolumeLimit);
+      ambientMasterGain.gain.setTargetAtTime(target, ambientCtx.currentTime, 0.18);
+    } catch {}
+  }
+}
+
+export function isHunterFxPausedForSpeech(): boolean {
+  return hunterFxPausedForSpeech;
+}
+
+export function getHunterSchedulerState(): {
+  active: boolean;
+  effectsEnabled: boolean;
+  pausedForSpeech: boolean;
+  activeContextCount: number;
+  hasAmbientContext: boolean;
+  hasTimer: boolean;
+} {
+  return {
+    active: hunterSchedulerActive,
+    effectsEnabled: hunterEffectsEnabled,
+    pausedForSpeech: hunterFxPausedForSpeech,
+    activeContextCount: activeHunterContexts.size,
+    hasAmbientContext: Boolean(ambientCtx),
+    hasTimer: hunterScareTimer !== null,
+  };
+}
+
+export function setHunterVolumeLimit(limit: number): void {
+  hunterVolumeLimit = Math.max(0.05, Math.min(1.0, Number.isFinite(limit) ? limit : 0.5));
+  if (ambientCtx && ambientMasterGain && ambientCtx.state !== "closed") {
+    try {
+      const target = hunterFxPausedForSpeech
+        ? Math.min(0.04, 0.03 * hunterVolumeLimit)
+        : Math.min(0.14, 0.08 * hunterVolumeLimit);
+      ambientMasterGain.gain.setTargetAtTime(target, ambientCtx.currentTime, 0.18);
     } catch {}
   }
 }
@@ -86,134 +137,93 @@ function createNoiseBuffer(ctx: AudioContext, seconds = 4): AudioBuffer {
 }
 
 /**
- * Plays a chilling horror activation sting (deep sub drop + dissonant metallic chime + wind swell).
+ * Plays a restrained cinematic activation swell (warm sub drop + distant bell + soft air swell).
+ * Never screeches or blasts suddenly; respects hunterEffectsEnabled and hunterVolumeLimit.
  */
-export function playHauntedActivationSting(volume = 0.88): void {
-  if (typeof window === "undefined") return;
+export function playHauntedActivationSting(volume = 0.42): void {
+  if (typeof window === "undefined" || !hunterEffectsEnabled) return;
   try {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
+    activeHunterContexts.add(ctx);
     if (ctx.state === "suspended") {
       void ctx.resume().catch(() => {});
     }
     const now = ctx.currentTime;
     const master = ctx.createGain();
-    master.gain.setValueAtTime(Math.max(0.1, Math.min(1.0, volume)), now);
+    const safeVol = Math.max(0.04, Math.min(0.45, volume * hunterVolumeLimit));
+    master.gain.setValueAtTime(safeVol, now);
     master.connect(ctx.destination);
 
-    // Sub-bass terror drop (95Hz -> 31Hz)
+    // Smooth cinematic sub drop (82Hz -> 34Hz)
     const subOsc = ctx.createOscillator();
-    subOsc.type = "sawtooth";
-    subOsc.frequency.setValueAtTime(98, now);
-    subOsc.frequency.exponentialRampToValueAtTime(30, now + 1.55);
-    const subFilter = ctx.createBiquadFilter();
-    subFilter.type = "lowpass";
-    subFilter.frequency.setValueAtTime(260, now);
-    subFilter.frequency.exponentialRampToValueAtTime(65, now + 1.55);
+    subOsc.type = "sine";
+    subOsc.frequency.setValueAtTime(82, now);
+    subOsc.frequency.exponentialRampToValueAtTime(34, now + 1.8);
     const subGain = ctx.createGain();
     subGain.gain.setValueAtTime(0.001, now);
-    subGain.gain.linearRampToValueAtTime(0.5, now + 0.09);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + 2.1);
-    subOsc.connect(subFilter);
-    subFilter.connect(subGain);
+    subGain.gain.linearRampToValueAtTime(0.42, now + 0.18);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 2.4);
+    subOsc.connect(subGain);
     subGain.connect(master);
     subOsc.start(now);
-    subOsc.stop(now + 2.2);
+    subOsc.stop(now + 2.5);
 
-    // Eerie dissonant tritone bell/scrape (220Hz + 311Hz)
-    for (const freq of [220, 311.1, 466.2]) {
+    // Distant low minor harmonic chime
+    for (const [freq, level] of [[196, 0.08], [233.1, 0.05]] as const) {
       const osc = ctx.createOscillator();
       osc.type = "triangle";
-      osc.frequency.setValueAtTime(freq, now + 0.05);
-      osc.frequency.exponentialRampToValueAtTime(freq * 0.94, now + 2.3);
+      osc.frequency.setValueAtTime(freq, now + 0.08);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.97, now + 2.6);
       const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.001, now + 0.05);
-      gain.gain.linearRampToValueAtTime(freq === 220 ? 0.14 : 0.08, now + 0.25);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 2.6);
+      gain.gain.setValueAtTime(0.001, now + 0.08);
+      gain.gain.linearRampToValueAtTime(level, now + 0.35);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 2.7);
       osc.connect(gain);
       gain.connect(master);
-      osc.start(now + 0.05);
-      osc.stop(now + 2.7);
+      osc.start(now + 0.08);
+      osc.stop(now + 2.8);
     }
 
-    // Wind burst swept through bandpass filter
+    // Soft filtered air swell
     const noise = ctx.createBufferSource();
     noise.buffer = createNoiseBuffer(ctx, 2.5);
     const bp = ctx.createBiquadFilter();
     bp.type = "bandpass";
-    bp.Q.value = 3.2;
-    bp.frequency.setValueAtTime(240, now);
-    bp.frequency.exponentialRampToValueAtTime(1180, now + 0.8);
-    bp.frequency.exponentialRampToValueAtTime(180, now + 2.2);
+    bp.Q.value = 1.8;
+    bp.frequency.setValueAtTime(180, now);
+    bp.frequency.exponentialRampToValueAtTime(620, now + 0.9);
+    bp.frequency.exponentialRampToValueAtTime(160, now + 2.4);
     const nGain = ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime(0.32, now + 0.35);
-    nGain.gain.exponentialRampToValueAtTime(0.001, now + 2.3);
+    nGain.gain.linearRampToValueAtTime(0.18, now + 0.45);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 2.4);
     noise.connect(bp);
     bp.connect(nGain);
     nGain.connect(master);
     noise.start(now);
-    noise.stop(now + 2.4);
+    noise.stop(now + 2.5);
 
-    // Chilling dissonant horror screech / violin scrape (1240Hz -> 910Hz)
-    const screech = ctx.createOscillator();
-    screech.type = "sawtooth";
-    screech.frequency.setValueAtTime(1420, now + 0.08);
-    screech.frequency.exponentialRampToValueAtTime(860, now + 0.72);
-    screech.frequency.exponentialRampToValueAtTime(1180, now + 1.45);
-    const sBp = ctx.createBiquadFilter();
-    sBp.type = "bandpass";
-    sBp.Q.value = 8.5;
-    sBp.frequency.value = 1280;
-    const sGain = ctx.createGain();
-    sGain.gain.setValueAtTime(0.0008, now + 0.08);
-    sGain.gain.linearRampToValueAtTime(0.11, now + 0.24);
-    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 1.75);
-    screech.connect(sBp);
-    sBp.connect(sGain);
-    sGain.connect(master);
-    screech.start(now + 0.08);
-    screech.stop(now + 1.85);
-
-    // Heavy double heartbeat terror slam ("lub-DUB")
-    for (const [offset, peak] of [[0.02, 0.58], [0.28, 0.48], [0.98, 0.52], [1.24, 0.42]] as const) {
-      const hb = ctx.createOscillator();
-      hb.type = "sine";
-      hb.frequency.setValueAtTime(64, now + offset);
-      hb.frequency.exponentialRampToValueAtTime(28, now + offset + 0.19);
-      const hbG = ctx.createGain();
-      hbG.gain.setValueAtTime(0.001, now + offset);
-      hbG.gain.linearRampToValueAtTime(peak, now + offset + 0.02);
-      hbG.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.22);
-      hb.connect(hbG);
-      hbG.connect(master);
-      hb.start(now + offset);
-      hb.stop(now + offset + 0.24);
-    }
-
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 3100);
+    closeTrackedHunterContext(ctx, 3100);
   } catch {
     // Autoplay blocked or AudioContext unavailable
   }
 }
 
 /**
- * Starts a subtle, chilling low-frequency horror drone + dark wind bed while Ghost Mode is ON.
+ * Starts a subtle, chilling low-frequency horror drone + dark wind bed while Hunter Mode is ON.
  */
-export function startHauntedAmbient(volume = 0.14): void {
-  if (typeof window === "undefined") return;
+export function startHauntedAmbient(volume = 0.08): void {
+  if (typeof window === "undefined" || !hunterEffectsEnabled) return;
+  const targetVol = hunterFxPausedForSpeech
+    ? Math.max(0, Math.min(0.04, volume * 0.4))
+    : Math.max(0, Math.min(0.16, volume));
   if (ambientCtx && ambientCtx.state !== "closed") {
     if (ambientMasterGain) {
       try {
-        ambientMasterGain.gain.setTargetAtTime(
-          Math.max(0, Math.min(0.35, volume)),
-          ambientCtx.currentTime,
-          0.35
-        );
+        ambientMasterGain.gain.setTargetAtTime(targetVol, ambientCtx.currentTime, 0.35);
       } catch {}
     }
     if (ambientCtx.state === "suspended") {
@@ -230,7 +240,7 @@ export function startHauntedAmbient(volume = 0.14): void {
     const now = ctx.currentTime;
     const master = ctx.createGain();
     master.gain.setValueAtTime(0.001, now);
-    master.gain.linearRampToValueAtTime(Math.max(0, Math.min(0.35, volume)), now + 1.8);
+    master.gain.linearRampToValueAtTime(targetVol, now + 2.0);
     master.connect(ctx.destination);
 
     // Lightweight deep sub-bass dread sine (zero harsh sawtooth CPU overhead)
@@ -322,48 +332,48 @@ export function attachHauntedVoiceDsp(
   source: AudioNode,
   destination: AudioNode
 ): void {
-  // Clean deep chest resonance (95Hz +5.5dB — scary without muddying Hindi/English words)
+  // Clean warm chest resonance (105Hz +3.8dB — deep cinematic warmth without muddiness)
   const lowBoost = ctx.createBiquadFilter();
   lowBoost.type = "lowshelf";
-  lowBoost.frequency.value = 95;
-  lowBoost.gain.value = 5.5;
+  lowBoost.frequency.value = 105;
+  lowBoost.gain.value = 3.8;
 
-  // Gentle hollow scoop (400Hz -2.5dB) keeps vocals clear & natural
+  // Gentle hollow scoop (380Hz -1.8dB) keeps Hindi/English vocals natural
   const midScoop = ctx.createBiquadFilter();
   midScoop.type = "peaking";
-  midScoop.frequency.value = 400;
-  midScoop.Q.value = 1.1;
-  midScoop.gain.value = -2.5;
+  midScoop.frequency.value = 380;
+  midScoop.Q.value = 1.0;
+  midScoop.gain.value = -1.8;
 
-  // Crisp speech articulation boost (2650Hz +4.0dB) so every word cuts through cleanly
+  // Crisp speech articulation boost (2600Hz +2.8dB) so every word stays clear
   const eeriePresence = ctx.createBiquadFilter();
   eeriePresence.type = "peaking";
-  eeriePresence.frequency.value = 2650;
-  eeriePresence.Q.value = 0.95;
-  eeriePresence.gain.value = 4.0;
+  eeriePresence.frequency.value = 2600;
+  eeriePresence.Q.value = 0.9;
+  eeriePresence.gain.value = 2.8;
 
   const highCut = ctx.createBiquadFilter();
   highCut.type = "lowpass";
-  highCut.frequency.value = 8200;
+  highCut.frequency.value = 7800;
 
-  // Very subtle analog warmth (never distorts consonants)
+  // Ultra-light warmth only (zero clipping or robotic harshness)
   const shaper = ctx.createWaveShaper();
-  shaper.curve = createSoftSaturationCurve(3.2);
+  shaper.curve = createSoftSaturationCurve(1.4);
   shaper.oversample = "none";
 
-  // Balanced mix bus -> gentle glue compressor -> safe makeup -> brickwall limiter
+  // Balanced mix bus -> gentle glue compressor -> safe makeup -> soft limiter
   const mixBus = ctx.createGain();
-  mixBus.gain.value = 0.92;
+  mixBus.gain.value = 0.95;
 
   const compressor = ctx.createDynamicsCompressor();
   compressor.threshold.value = -18;
-  compressor.knee.value = 12;
-  compressor.ratio.value = 3.2;
-  compressor.attack.value = 0.01;
-  compressor.release.value = 0.16;
+  compressor.knee.value = 14;
+  compressor.ratio.value = 2.6;
+  compressor.attack.value = 0.012;
+  compressor.release.value = 0.18;
 
   const makeupGain = ctx.createGain();
-  makeupGain.gain.value = 1.16;
+  makeupGain.gain.value = 1.08;
 
   const limiter = ctx.createDynamicsCompressor();
   limiter.threshold.value = -2.0;
@@ -375,40 +385,40 @@ export function attachHauntedVoiceDsp(
   const dryGain = ctx.createGain();
   dryGain.gain.value = 1.0;
 
-  // Subtle whisper shadow #1 (keeps speech crisp while adding ghostly double)
+  // Very subtle atmospheric reflection (keeps voice single and natural, not robotic/doubled)
   const ghostDelay1 = ctx.createDelay(0.5);
-  ghostDelay1.delayTime.value = 0.036;
+  ghostDelay1.delayTime.value = 0.048;
   const ghostHp1 = ctx.createBiquadFilter();
   ghostHp1.type = "highpass";
-  ghostHp1.frequency.value = 500;
+  ghostHp1.frequency.value = 580;
   const ghostGain1 = ctx.createGain();
-  ghostGain1.gain.value = 0.13;
+  ghostGain1.gain.value = 0.06;
 
-  // Subtle dark shadow #2 underneath
+  // Faint low room body reflection
   const ghostDelay2 = ctx.createDelay(0.5);
-  ghostDelay2.delayTime.value = 0.14;
+  ghostDelay2.delayTime.value = 0.16;
   const ghostLp2 = ctx.createBiquadFilter();
   ghostLp2.type = "lowpass";
-  ghostLp2.frequency.value = 650;
+  ghostLp2.frequency.value = 540;
   const ghostGain2 = ctx.createGain();
-  ghostGain2.gain.value = 0.11;
+  ghostGain2.gain.value = 0.05;
 
-  // Controlled dark hall reverb (2.1s decay, audible mood without swallowing words)
+  // Subtle dark hall reverb (1.9s decay, cinematic space without washing out syllables)
   const reverb = ctx.createConvolver();
-  reverb.buffer = createDarkReverbImpulse(ctx, 2.1, 2.6);
+  reverb.buffer = createDarkReverbImpulse(ctx, 1.9, 2.8);
   const reverbGain = ctx.createGain();
-  reverbGain.gain.value = 0.22;
+  reverbGain.gain.value = 0.15;
 
-  // Light distant hallway echo
+  // Very gentle distant tail echo
   const echoDelay = ctx.createDelay(0.9);
-  echoDelay.delayTime.value = 0.34;
+  echoDelay.delayTime.value = 0.36;
   const echoFeedback = ctx.createGain();
-  echoFeedback.gain.value = 0.18;
+  echoFeedback.gain.value = 0.1;
   const echoLp = ctx.createBiquadFilter();
   echoLp.type = "lowpass";
-  echoLp.frequency.value = 2100;
+  echoLp.frequency.value = 1800;
   const echoOut = ctx.createGain();
-  echoOut.gain.value = 0.12;
+  echoOut.gain.value = 0.06;
 
   // Main voice shaping chain
   source.connect(lowBoost);
@@ -803,15 +813,20 @@ export function playEerieFootsteps(volume?: number): void {
 }
 
 /**
- * Plays a breathy eerie whisper cue paired with a low-pitch local Web Speech whisper line.
+ * Plays a subtle breathy ambient wind cue and returns an atmospheric caption line.
+ * IMPORTANT: Never invokes window.speechSynthesis directly — doing so previously injected
+ * an unintended robotic OS voice right on top of active Hunter Mode conversations.
  */
 export function playEerieWhisper(phrase?: string, volume?: number): string {
   const line =
     phrase || EERIE_WHISPER_PHRASES[Math.floor(Math.random() * EERIE_WHISPER_PHRASES.length)];
+  if (!hunterEffectsEnabled || hunterFxPausedForSpeech) {
+    return line;
+  }
   const ctx = createTrackedHunterContext();
   if (ctx) {
     try {
-      const vol = Math.max(0.04, Math.min(0.65, (volume ?? 0.36) * hunterVolumeLimit));
+      const vol = Math.max(0.02, Math.min(0.28, (volume ?? 0.22) * hunterVolumeLimit));
       const now = ctx.currentTime;
       const bufLen = Math.floor(ctx.sampleRate * 1.4);
       const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
@@ -823,12 +838,12 @@ export function playEerieWhisper(phrase?: string, volume?: number): string {
       noise.buffer = buf;
       const bp = ctx.createBiquadFilter();
       bp.type = "bandpass";
-      bp.frequency.setValueAtTime(1400, now);
-      bp.frequency.exponentialRampToValueAtTime(720, now + 1.35);
-      bp.Q.value = 3.6;
+      bp.frequency.setValueAtTime(1150, now);
+      bp.frequency.exponentialRampToValueAtTime(580, now + 1.35);
+      bp.Q.value = 2.6;
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(vol * 0.55, now + 0.28);
+      g.gain.linearRampToValueAtTime(vol * 0.45, now + 0.32);
       g.gain.exponentialRampToValueAtTime(0.001, now + 1.38);
       noise.connect(bp);
       bp.connect(g);
@@ -839,86 +854,70 @@ export function playEerieWhisper(phrase?: string, volume?: number): string {
       closeTrackedHunterContext(ctx, 100);
     }
   }
-  // Optional whisper voice via free local Web Speech API (respects volumeLimit)
-  try {
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      const utter = new SpeechSynthesisUtterance(line);
-      utter.rate = 0.72;
-      utter.pitch = 0.45;
-      utter.volume = Math.max(0.08, Math.min(0.75, hunterVolumeLimit * 0.7));
-      utter.lang = "hi-IN";
-      window.speechSynthesis.speak(utter);
-    }
-  } catch {}
   return line;
 }
 
 /**
- * Schedules automatic synchronized eerie Hunter events (whispers, footsteps, laughs, screams & jumpscares)
- * respecting intensity, frequency, volume limit, and jumpscareOff safety toggles.
+ * Schedules restrained, optional cinematic Hunter atmosphere cues (soft wind whispers & distant footsteps)
+ * respecting effectsEnabled, intensity, frequency, volume limit, and active speech pause so sound effects
+ * NEVER interrupt or talk over MAYRA's voice.
  */
 export function startHunterScareScheduler(opts: {
   volumeLimit: number;
   jumpscareOff: boolean;
   intensity?: HunterIntensity;
   frequency?: HunterFrequency;
+  effectsEnabled?: boolean;
   onJumpscare?: () => void;
   onEvent?: (kind: HunterEventKind, phrase?: string) => void;
 }): void {
   stopHunterScareSchedulerOnly();
+  if (opts.effectsEnabled === false || !hunterEffectsEnabled) {
+    return;
+  }
   setHunterVolumeLimit(opts.volumeLimit);
   hunterSchedulerActive = true;
 
-  const intensity: HunterIntensity = opts.intensity || "spooky";
-  const frequency: HunterFrequency = opts.frequency || "normal";
+  const intensity: HunterIntensity = opts.intensity || "mild";
+  const frequency: HunterFrequency = opts.frequency || "rare";
   const [minMs, maxMs] =
     frequency === "frequent"
-      ? [9000, 18000]
+      ? [24000, 40000]
       : frequency === "rare"
-        ? [34000, 62000]
-        : [17000, 34000];
+        ? [52000, 90000]
+        : [34000, 62000];
 
   const fireOne = () => {
+    // Never interrupt active speech or fire when effects are muted/disabled
+    if (!hunterEffectsEnabled || hunterFxPausedForSpeech) return;
     const r = Math.random();
     if (intensity === "mild") {
-      if (r < 0.55) {
-        const line = playEerieWhisper(undefined, 0.34);
+      if (r < 0.6) {
+        const line = playEerieWhisper(undefined, 0.22);
         opts.onEvent?.("whisper", line);
       } else {
-        playEerieFootsteps(0.45);
+        playEerieFootsteps(0.24);
         opts.onEvent?.("footsteps");
       }
       return;
     }
 
-    if (intensity === "intense" && !opts.jumpscareOff && r < 0.32) {
-      playJumpscareSound(0.86);
-      playHorrorScream(0.74);
-      opts.onEvent?.("scare");
-      opts.onJumpscare?.();
-      return;
-    }
-
-    if (r < 0.25) {
-      const line = playEerieWhisper(undefined, 0.42);
+    if (r < 0.42) {
+      const line = playEerieWhisper(undefined, 0.26);
       opts.onEvent?.("whisper", line);
-    } else if (r < 0.48) {
-      playEerieFootsteps(0.58);
+    } else if (r < 0.8) {
+      playEerieFootsteps(intensity === "intense" ? 0.34 : 0.26);
       opts.onEvent?.("footsteps");
-    } else if (r < 0.78) {
-      playCreepyLaughter(intensity === "intense" ? 0.85 : 0.68);
+    } else if (intensity === "intense" && !opts.jumpscareOff) {
+      // Restrained distant laugh texture (capped softly, never loud sudden scream over chat)
+      playCreepyLaughter(0.3);
       opts.onEvent?.("laugh");
-    } else if (!opts.jumpscareOff && intensity === "intense") {
-      playHorrorScream(0.8);
-      opts.onEvent?.("scream");
-      opts.onJumpscare?.();
     } else {
-      playRandomEerieSound(0.52);
-      opts.onEvent?.("whisper");
+      const line = playEerieWhisper(undefined, 0.22);
+      opts.onEvent?.("whisper", line);
     }
   };
 
-  // First subtle cue shortly after entering Hunter Mode so user feels it is alive immediately
   hunterScareTimer = window.setTimeout(() => {
     if (!hunterSchedulerActive) return;
     fireOne();
@@ -932,7 +931,7 @@ export function startHunterScareScheduler(opts: {
       }, waitMs);
     };
     scheduleNext();
-  }, frequency === "frequent" ? 3200 : 6000);
+  }, frequency === "frequent" ? 12000 : 20000);
 }
 
 function stopHunterScareSchedulerOnly(): void {
@@ -944,16 +943,12 @@ function stopHunterScareSchedulerOnly(): void {
 }
 
 /**
- * Immediate emergency kill switch: cancels all Hunter timers, stops whisper speech,
+ * Immediate emergency kill switch: cancels all Hunter timers, resets speech pause flag,
  * stops ambient drone, and closes every active horror AudioContext immediately.
  */
 export function stopAllHunterEffects(): void {
   stopHunterScareSchedulerOnly();
-  try {
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-  } catch {}
+  hunterFxPausedForSpeech = false;
   const ctx = ambientCtx;
   const oscs = ambientOscs;
   ambientCtx = null;

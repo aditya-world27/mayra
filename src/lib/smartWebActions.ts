@@ -159,7 +159,7 @@ export function matchSmartWebOrUiAction(
   const hasShopItem = SHOPPING_ITEM_RE.test(q);
   const wantsShowOrSearch =
     /\b(dikhao|dikha|show|photo|image|pic|search|khareed|buy|price|best|sasta|recommend|compare|scroll|find|dhundho|dhoondo)\b/i.test(q);
-  if (hasShopItem && wantsShowOrSearch && !/\b(flipkart|amazon)\b/i.test(q)) {
+  if (hasShopItem && wantsShowOrSearch && !/\b(flipkart|amazon|myntra|meesho|ajio)\b/i.test(q)) {
     const cleaned = q
       .replace(/\b(mujhe|please|dikhao|dikha|show|me|karo|bhai|yaar|photo|photos|image|images|pic|search|scroll|karke|open|aur|detail|details|batao|ek|achha|ache|acche|wala|wale)\b/gi, " ")
       .replace(/\s+/g, " ")
@@ -343,6 +343,55 @@ export function matchSmartWebOrUiAction(
       url: `https://www.google.com/search?q=${encodeURIComponent(gTerm)}`,
       spokenReply: `Google par "${gTerm}" search open kar diya hai.`,
     };
+  }
+
+  // Generic coordinate-free multi-site search across shopping, dev, and knowledge sites
+  const GENERIC_SEARCH_SITES: Array<{
+    keys: string[];
+    label: string;
+    shopping?: boolean;
+    buildUrl: (q: string) => string;
+  }> = [
+    { keys: ["myntra"], label: "Myntra", shopping: true, buildUrl: (q) => `https://www.myntra.com/${encodeURIComponent(q.replace(/\s+/g, "-"))}` },
+    { keys: ["meesho"], label: "Meesho", shopping: true, buildUrl: (q) => `https://www.meesho.com/search?q=${encodeURIComponent(q)}` },
+    { keys: ["ajio"], label: "AJIO", shopping: true, buildUrl: (q) => `https://www.ajio.com/search/?text=${encodeURIComponent(q)}` },
+    { keys: ["wikipedia", "wiki"], label: "Wikipedia", buildUrl: (q) => `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(q)}` },
+    { keys: ["github"], label: "GitHub", buildUrl: (q) => `https://github.com/search?q=${encodeURIComponent(q)}` },
+    { keys: ["stackoverflow", "stack overflow"], label: "Stack Overflow", buildUrl: (q) => `https://stackoverflow.com/search?q=${encodeURIComponent(q)}` },
+    { keys: ["reddit"], label: "Reddit", buildUrl: (q) => `https://www.reddit.com/search/?q=${encodeURIComponent(q)}` },
+  ];
+  for (const site of GENERIC_SEARCH_SITES) {
+    for (const key of site.keys) {
+      const re = new RegExp(
+        `(?:open\\s+|kholo\\s+)?${key.replace(/\s+/g, "\\s+")}\\s+(?:and\\s+|aur\\s+|par\\s+|on\\s+|pe\\s+|mein\\s+)(?:search(?:\\s+for)?\\s+)?(.+?)(?:\\s+(?:search|dikhao|kholo|dhundho|dhoondo)(?:\\s+(?:karo|kijiye|do|please|na))?)?$`,
+        "i"
+      );
+      const m = original.match(re);
+      if (m && m[1].trim().length >= 2) {
+        const cleanTerm = m[1]
+          .replace(/\b(search|karo|kijiye|dikhao|kholo|dhundho|dhoondo|please|for)\b/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (cleanTerm.length >= 2) {
+          if (site.shopping) {
+            return {
+              type: "open_showcase",
+              mode: "shopping",
+              text: cleanTerm,
+              label: `${site.label}: ${cleanTerm}`,
+              url: site.buildUrl(cleanTerm),
+              spokenReply: `${site.label} par "${cleanTerm}" search open kar rahi hoon. Cart mein add sirf tumhare haan bolne par karungi, buy ya pay kabhi nahi.`,
+            };
+          }
+          return {
+            type: "open_url",
+            label: `${site.label}: ${cleanTerm}`,
+            url: site.buildUrl(cleanTerm),
+            spokenReply: `${site.label} par "${cleanTerm}" search open kar diya hai.`,
+          };
+        }
+      }
+    }
   }
 
   // Open Web App commands ("youtube kholo", "open github", "whatsapp web open karo", "open example.com")

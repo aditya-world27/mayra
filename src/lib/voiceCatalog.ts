@@ -242,21 +242,21 @@ export const VOICE_CATALOG_15: VoiceModelInfo[] = [
       "Deep, authoritative, resonant heavy bass male voice with cinematic clarity and zero distortion.",
   },
 
-  // === DEDICATED HUNTER MODE VOICE (CLEAR, DEEP, SCARY — NO GARBLING) ===
+  // === DEDICATED HUNTER MODE VOICE (DEEP, EERIE, CINEMATIC, NATURAL) ===
   {
     id: "bhoot_hunter",
-    label: "☠ Bhoot Hunter (Clear Horror)",
+    label: "Hunter · Deep Cinematic",
     language: "Hindi",
     pythonEngine: "edge-tts (hi-IN-MadhurNeural + Clean Dark DSP)",
     geminiVoice: "Fenrir",
     bcp47: "hi-IN",
     gender: "horror",
-    desc: "Clear, deep, chilling horror voice tuned so every Hindi/English word is easy to understand.",
-    defaultPitch: 0.64,
-    defaultRate: 0.88,
+    desc: "Deep, calm, mysterious baritone tuned for natural, clear Hindi, Hinglish, and English delivery.",
+    defaultPitch: 0.84,
+    defaultRate: 0.9,
     sampleLine: "Peeche mud kar mat dekhna. Main andhere ke is paar se tumhari har baat sun raha hoon. Bolo kya dhoondh rahe ho.",
     style:
-      "Deep, calm, spine-chilling supernatural baritone voice speaking slowly and clearly in natural Hindi, Hinglish, or English. Keep every syllable crystal-clear, never mumble, never distort, never read punctuation or say dot dot.",
+      "Deep, calm, mysterious, natural baritone voice with subtle eerie stillness and cinematic warmth speaking slowly and clearly in natural Hindi, Hinglish, or English. Avoid robotic, metallic, or distorted delivery. Keep every syllable clear and never read punctuation.",
   },
 ];
 

@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ShieldAlert, Volume2, X } from "lucide-react";
+import { Moon, Volume2, VolumeX, X } from "lucide-react";
+import hunterCinemaBackdrop from "../assets/images/hunter_cinema_backdrop_1798726235421.jpg";
 import {
+  setHunterEffectsEnabled,
+  setHunterVolumeLimit,
   startHunterScareScheduler,
   stopAllHunterEffects,
-  type HunterEventKind,
   type HunterFrequency,
   type HunterIntensity,
 } from "../lib/hauntedAudio";
-import { HunterEntity3D } from "./HunterEntity3D";
 
 interface HauntedAtmosphereProps {
   active: boolean;
@@ -18,60 +19,70 @@ interface HauntedAtmosphereProps {
   scareTrigger?: number;
   scareImageIndex?: number;
   muted?: boolean;
+  isSpeaking?: boolean;
+  effectsEnabled?: boolean;
+  onToggleEffectsEnabled?: () => void;
   onToggleJumpscareOff?: () => void;
   onToggleReduceFlashing?: () => void;
   onChangeVolumeLimit?: (next: number) => void;
   onExitHunter?: () => void;
 }
 
-const SCARE_IMAGES = [
-  "/images/hunter_scare_entity.jpg",
-  "/images/hunter_scare_mask.jpg",
-];
-
 /**
- * Automatic, immersive Hunter Mode atmosphere.
- * Zero manual laugh/scream/scare buttons — all horror events (whispers, footsteps,
- * creepy laughter, screams & jumpscares) fire automatically, synchronized with the
- * animated 3D Three.js phantom entity that lunges toward the viewer.
- * Completely unmounts when active === false (zero leakage into normal mode).
+ * Refined cinematic Hunter Mode atmosphere.
+ * - No oversized central silhouette, no red perimeter overlays, no blood drips, no cartoon eyes, no glitch bars.
+ * - Smooth opacity ON/OFF transition that unmounts completely when disabled (zero impact on Normal Mode).
+ * - Optional, restrained ambient audio/visual effects with Master Effects toggle and Intensity control.
  */
 export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
   active,
-  jumpscareOff = false,
+  jumpscareOff = true,
   reduceFlashing = false,
-  volumeLimit = 0.7,
-  scareTrigger = 0,
-  scareImageIndex = 0,
+  volumeLimit = 0.5,
   muted = false,
-  onToggleJumpscareOff,
+  effectsEnabled = true,
+  onToggleEffectsEnabled,
   onToggleReduceFlashing,
   onChangeVolumeLimit,
   onExitHunter,
 }) => {
-  const [scareVisible, setScareVisible] = useState(false);
-  const [localScareNonce, setLocalScareNonce] = useState(0);
+  const [shouldRender, setShouldRender] = useState(active);
+  const [visible, setVisible] = useState(active);
   const [intensity, setIntensity] = useState<HunterIntensity>(() => {
     try {
       const saved = localStorage.getItem("mayra_hunter_intensity_v1");
       if (saved === "mild" || saved === "spooky" || saved === "intense") return saved;
     } catch {}
-    return "spooky";
+    return "mild";
   });
   const [frequency, setFrequency] = useState<HunterFrequency>(() => {
     try {
       const saved = localStorage.getItem("mayra_hunter_frequency_v1");
       if (saved === "rare" || saved === "normal" || saved === "frequent") return saved;
     } catch {}
-    return "normal";
+    return "rare";
   });
-  const [autoStopMins, setAutoStopMins] = useState<number>(0); // 0 = off
+  const [autoStopMins, setAutoStopMins] = useState<number>(0);
   const [remainingSec, setRemainingSec] = useState<number>(0);
-  const [eventKind, setEventKind] = useState<HunterEventKind | null>(null);
-  const [eventNonce, setEventNonce] = useState<number>(0);
   const [whisperCaption, setWhisperCaption] = useState<string>("");
+  const [backdropLoaded, setBackdropLoaded] = useState(true);
 
-  const effectiveScareTrigger = scareTrigger + localScareNonce;
+  // Smooth cinematic fade-in / fade-out transition on Hunter Mode ON/OFF
+  useEffect(() => {
+    if (active) {
+      setShouldRender(true);
+      const raf = window.requestAnimationFrame(() => {
+        setVisible(true);
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    setVisible(false);
+    setWhisperCaption("");
+    const timer = window.setTimeout(() => {
+      setShouldRender(false);
+    }, 420);
+    return () => window.clearTimeout(timer);
+  }, [active]);
 
   useEffect(() => {
     try { localStorage.setItem("mayra_hunter_intensity_v1", intensity); } catch {}
@@ -100,11 +111,13 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
     return () => window.clearInterval(tick);
   }, [active, autoStopMins, onExitHunter]);
 
-  // Single unified automatic Hunter event scheduler synchronized with 3D entity & whisper voice
+  // Unified restrained atmospheric scheduler (pauses automatically during active speech inside hauntedAudio.ts)
   useEffect(() => {
-    if (!active || muted) {
-      setEventKind(null);
+    setHunterEffectsEnabled(active && effectsEnabled);
+    setHunterVolumeLimit(volumeLimit);
+    if (!active || muted || !effectsEnabled) {
       setWhisperCaption("");
+      stopAllHunterEffects();
       return;
     }
     startHunterScareScheduler({
@@ -112,187 +125,186 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
       jumpscareOff,
       intensity,
       frequency,
-      onJumpscare: () => {
-        if (!jumpscareOff) setLocalScareNonce((n) => n + 1);
-      },
+      effectsEnabled,
       onEvent: (kind, phrase) => {
-        setEventKind(kind);
-        setEventNonce((n) => n + 1);
         if (kind === "whisper" && phrase) {
           setWhisperCaption(phrase);
-        } else {
-          setWhisperCaption("");
         }
       },
     });
     return () => {
       stopAllHunterEffects();
     };
-  }, [active, muted, volumeLimit, jumpscareOff, intensity, frequency]);
+  }, [active, muted, effectsEnabled, volumeLimit, jumpscareOff, intensity, frequency]);
 
   useEffect(() => {
     if (!whisperCaption) return;
-    const t = window.setTimeout(() => setWhisperCaption(""), 4200);
+    const t = window.setTimeout(() => setWhisperCaption(""), 4500);
     return () => window.clearTimeout(t);
   }, [whisperCaption]);
 
-  useEffect(() => {
-    if (!active || jumpscareOff || effectiveScareTrigger <= 0) {
-      setScareVisible(false);
-      return;
-    }
-    setScareVisible(true);
-    const id = window.setTimeout(() => setScareVisible(false), 540);
-    return () => window.clearTimeout(id);
-  }, [active, jumpscareOff, effectiveScareTrigger]);
-
-  const bloodDrips = useMemo(
+  // Ultra-subtle slow dust motes (max 6 — never cluttered or distracting)
+  const motes = useMemo(
     () =>
-      Array.from({ length: 8 }, (_, i) => ({
+      Array.from({ length: 6 }, (_, i) => ({
         id: i,
-        left: `${((i * 12.2 + 3.0) % 96).toFixed(1)}%`,
-        height: `${28 + (i % 4) * 20}px`,
-        width: `${2.2 + (i % 2) * 1.4}px`,
-        delay: `${-((i * 1.2) % 6).toFixed(1)}s`,
-        duration: `${(5.5 + (i % 3) * 1.4).toFixed(1)}s`,
+        left: `${14 + i * 14.5}%`,
+        size: `${1.5 + (i % 2) * 1}px`,
+        delay: `${-(i * 2.4).toFixed(1)}s`,
+        duration: `${16 + (i % 3) * 4}s`,
       })),
     []
   );
 
-  const ashEmbers = useMemo(
-    () =>
-      Array.from({ length: 10 }, (_, i) => ({
-        id: i,
-        left: `${((i * 21 + 5) % 95).toFixed(1)}%`,
-        size: `${2 + (i % 2) * 1.5}px`,
-        delay: `${-((i * 0.9) % 7).toFixed(1)}s`,
-        duration: `${(8.0 + (i % 4) * 1.6).toFixed(1)}s`,
-      })),
-    []
-  );
+  if (!shouldRender) return null;
 
-  if (!active) return null;
-
-  const scareSrc = SCARE_IMAGES[Math.abs(scareImageIndex + localScareNonce) % SCARE_IMAGES.length];
+  const backdropOpacity = !effectsEnabled
+    ? 0.08
+    : intensity === "mild"
+      ? 0.16
+      : intensity === "spooky"
+        ? 0.24
+        : 0.32;
 
   return (
     <>
-      {/* Background atmospheric layer (no backdrop-filter over WebGL) */}
+      {/* Subtle cinematic dark atmosphere layer — never intercepts pointer events or obscures text */}
       <div
-        className="fixed inset-0 pointer-events-none z-[1] overflow-hidden haunted-atmosphere"
-        style={{ contain: "strict" }}
+        className="fixed inset-0 pointer-events-none z-[1] overflow-hidden"
+        style={{
+          contain: "strict",
+          opacity: visible ? 1 : 0,
+          transition: "opacity 420ms cubic-bezier(0.16, 1, 0.3, 1)",
+        }}
         aria-hidden="true"
       >
         <div
-          className="fixed inset-0"
+          className="absolute inset-0"
           style={{
-            background:
-              "radial-gradient(circle at 50% 45%, rgba(8,2,4,0.08) 0%, rgba(12,0,6,0.42) 70%, rgba(0,0,0,0.78) 100%)",
+            background: "linear-gradient(180deg, #07080a 0%, #0b0d11 52%, #07080a 100%)",
           }}
         />
-        <img
-          src="/images/hunter_nightmare_abyss.jpg"
-          alt=""
-          className="hunter-backdrop-veil hunter-phantom-breathe"
-          style={{ opacity: intensity === "mild" ? 0.14 : intensity === "spooky" ? 0.22 : 0.3 }}
-        />
-        <div className="hunter-creeping-fog hunter-fog-a" style={{ opacity: 0.48 }} />
-        <div className="hunter-blood-rim" />
-        {bloodDrips.map((d) => (
-          <span
-            key={d.id}
-            className="hunter-blood-drip"
+        {backdropLoaded && (
+          <img
+            src={hunterCinemaBackdrop}
+            alt=""
+            onError={() => setBackdropLoaded(false)}
+            className={`absolute inset-0 w-full h-full object-cover ${
+              reduceFlashing || !effectsEnabled ? "" : "hunter-cinematic-drift"
+            }`}
             style={{
-              left: d.left,
-              width: d.width,
-              height: d.height,
-              animationDelay: d.delay,
-              animationDuration: d.duration,
+              opacity: backdropOpacity,
+              filter: "saturate(0.35) contrast(1.08) brightness(0.65)",
+              transition: "opacity 420ms ease",
             }}
           />
-        ))}
-        {ashEmbers.map((e) => (
-          <span
-            key={e.id}
-            className="hunter-soul-ember"
-            style={{
-              left: e.left,
-              width: e.size,
-              height: e.size,
-              animationDelay: e.delay,
-              animationDuration: e.duration,
-            }}
-          />
-        ))}
-        <div className="hunter-shadow-eyes hunter-eyes-left">
-          <span className="hunter-eye hunter-eye-pale" />
-          <span className="hunter-eye hunter-eye-red" />
-        </div>
-        <div className="hunter-shadow-eyes hunter-eyes-right">
-          <span className="hunter-eye hunter-eye-red" />
-          <span className="hunter-eye hunter-eye-red" />
-        </div>
-        {!reduceFlashing && (
-          <div className="hunter-glitch-bar" style={{ opacity: intensity === "intense" ? 0.38 : 0.2 }} />
         )}
+        {/* Soft neutral moonlight & deep slate vignette (zero harsh red border overlay) */}
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              "radial-gradient(ellipse at 50% 42%, rgba(12, 14, 18, 0.12) 0%, rgba(7, 8, 10, 0.56) 68%, rgba(4, 5, 7, 0.88) 100%)",
+          }}
+        />
+        {/* Delicate bottom mist warmth */}
+        {effectsEnabled && (
+          <div
+            className="absolute inset-x-0 bottom-0 h-[36vh]"
+            style={{
+              background:
+                intensity === "intense"
+                  ? "radial-gradient(ellipse at 50% 100%, rgba(92, 22, 34, 0.16), transparent 72%)"
+                  : "radial-gradient(ellipse at 50% 100%, rgba(51, 65, 85, 0.12), transparent 72%)",
+              transition: "background 400ms ease",
+            }}
+          />
+        )}
+        {/* Restrained slow floating dust motes (optional with effects) */}
+        {effectsEnabled &&
+          !reduceFlashing &&
+          motes.map((m) => (
+            <span
+              key={m.id}
+              className="hunter-dust-mote"
+              style={{
+                left: m.left,
+                width: m.size,
+                height: m.size,
+                animationDelay: m.delay,
+                animationDuration: m.duration,
+              }}
+            />
+          ))}
       </div>
 
-      {/* Real 3D animated horror phantom entity lunging forward on synchronized events */}
-      <HunterEntity3D
-        active={active}
-        intensity={intensity}
-        reduceFlashing={reduceFlashing}
-        eventKind={eventKind}
-        eventNonce={eventNonce}
-      />
-
-      {/* Subtle eerie whisper subtitle when Hunter Mode whispers automatically */}
-      {whisperCaption && (
+      {/* Quiet atmospheric caption only when an optional whisper cue triggers */}
+      {whisperCaption && effectsEnabled && visible && (
         <div
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[65] pointer-events-none px-4 py-1.5 rounded-lg bg-black/80 border border-rose-500/40 text-rose-200 text-xs italic tracking-wide shadow-2xl"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[65] pointer-events-none px-4 py-1.5 rounded-md bg-[#0b0d10]/85 border border-white/10 text-zinc-300 text-xs italic tracking-wide transition-opacity duration-300"
           aria-live="polite"
         >
           “{whisperCaption}”
         </div>
       )}
 
-      {/* Sudden crisp jumpscare flash (pointer-events-none, disabled when jumpscareOff) */}
-      {scareVisible && !jumpscareOff && (
-        <div
-          key={`scare-${effectiveScareTrigger}`}
-          className="fixed inset-0 pointer-events-none z-[75] flex items-center justify-center bg-black/45"
-          style={{
-            animation: reduceFlashing
-              ? "none"
-              : "hunterScareSnap 0.48s cubic-bezier(0.22, 1, 0.36, 1) forwards",
-          }}
-        >
-          <img
-            src={scareSrc}
-            alt=""
-            className="w-[min(78vw,620px)] h-[min(78vh,620px)] object-cover rounded-2xl border border-rose-500/60 shadow-[0_0_90px_rgba(220,20,40,0.9)]"
-          />
-        </div>
-      )}
-
-      <style>{`
-        @keyframes hunterScareSnap {
-          0% { opacity: 0; transform: scale(1.38) rotate(-2deg); filter: contrast(1.85) brightness(1.15); }
-          16% { opacity: 0.96; transform: scale(0.98) rotate(1deg); filter: contrast(1.9) brightness(1.05); }
-          52% { opacity: 0.92; transform: scale(1.04) rotate(-0.8deg); filter: contrast(1.65) brightness(0.9); }
-          100% { opacity: 0; transform: scale(0.88) rotate(0deg); filter: contrast(1.2) brightness(0.5); }
-        }
-      `}</style>
-
-      {/* Safety & Instant Exit Controls only (zero manual laugh/scream/scare buttons) */}
+      {/* Minimal, non-obstructive Hunter Mode controls bar */}
       <div
-        className="fixed bottom-4 left-4 z-[90] flex flex-wrap items-center gap-2 rounded-xl border border-rose-500/40 bg-black/92 px-3 py-2 text-[11px] text-rose-100 shadow-[0_8px_36px_rgba(0,0,0,0.9)]"
+        className="fixed bottom-4 left-4 z-[90] flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-[#0d0f13]/92 px-3 py-1.5 text-[11px] text-zinc-200 shadow-[0_8px_28px_rgba(0,0,0,0.65)]"
+        style={{
+          opacity: visible ? 1 : 0,
+          transform: visible ? "translateY(0)" : "translateY(8px)",
+          transition: "opacity 280ms cubic-bezier(0.16, 1, 0.3, 1), transform 280ms cubic-bezier(0.16, 1, 0.3, 1)",
+        }}
         role="region"
-        aria-label="Hunter Mode Safety Controls"
+        aria-label="Hunter Mode controls"
       >
-        <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-        <label className="flex items-center gap-1.5 text-rose-200/90">
-          <Volume2 className="w-3 h-3" />
+        <span className="flex items-center gap-1.5 text-zinc-300 font-medium pr-1 border-r border-white/10 whitespace-nowrap shrink-0">
+          <Moon className="w-3.5 h-3.5 text-rose-400/90" />
+          <span>Hunter Mode</span>
+        </span>
+
+        <button
+          type="button"
+          onClick={() => onToggleEffectsEnabled?.()}
+          className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            effectsEnabled
+              ? "bg-white/10 text-zinc-100 hover:bg-white/15"
+              : "bg-transparent text-zinc-400 hover:text-zinc-200 hover:bg-white/5"
+          }`}
+          aria-pressed={effectsEnabled}
+        >
+          {effectsEnabled ? "Effects On" : "Effects Off"}
+        </button>
+
+        <select
+          value={intensity}
+          onChange={(e) => setIntensity(e.target.value as HunterIntensity)}
+          className="px-2 py-1 rounded bg-[#14171d] border border-white/10 text-zinc-200 text-[11px] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-500/60"
+          aria-label="Atmosphere intensity"
+        >
+          <option value="mild">Subtle</option>
+          <option value="spooky">Atmospheric</option>
+          <option value="intense">Deep</option>
+        </select>
+
+        <select
+          value={frequency}
+          onChange={(e) => setFrequency(e.target.value as HunterFrequency)}
+          className="px-2 py-1 rounded bg-[#14171d] border border-white/10 text-zinc-200 text-[11px] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-500/60"
+          aria-label="Ambient cue frequency"
+        >
+          <option value="rare">Rare Cues</option>
+          <option value="normal">Balanced</option>
+          <option value="frequent">Frequent</option>
+        </select>
+
+        <label className="flex items-center gap-1.5 text-zinc-300 whitespace-nowrap shrink-0">
+          {muted || !effectsEnabled ? (
+            <VolumeX className="w-3.5 h-3.5 text-zinc-500" />
+          ) : (
+            <Volume2 className="w-3.5 h-3.5 text-zinc-400" />
+          )}
           <input
             type="range"
             min={0.05}
@@ -300,76 +312,50 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
             step={0.05}
             value={volumeLimit}
             onChange={(e) => onChangeVolumeLimit?.(Number(e.target.value))}
-            className="w-16 accent-rose-500 cursor-pointer"
-            aria-label="Hunter Mode volume limit"
+            className="w-14 accent-rose-500/80 cursor-pointer"
+            aria-label="Hunter ambient volume"
           />
-          <span className="tabular-nums w-8">{Math.round(volumeLimit * 100)}%</span>
+          <span className="tabular-nums text-zinc-400 w-7">{Math.round(volumeLimit * 100)}%</span>
         </label>
-        <select
-          value={intensity}
-          onChange={(e) => setIntensity(e.target.value as HunterIntensity)}
-          className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
-          aria-label="Hunter Mode intensity"
-        >
-          <option value="mild">Mild</option>
-          <option value="spooky">Spooky</option>
-          <option value="intense">Intense</option>
-        </select>
-        <select
-          value={frequency}
-          onChange={(e) => setFrequency(e.target.value as HunterFrequency)}
-          className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
-          aria-label="Hunter Mode event frequency"
-        >
-          <option value="rare">Rare</option>
-          <option value="normal">Normal</option>
-          <option value="frequent">Frequent</option>
-        </select>
+
         <select
           value={autoStopMins}
           onChange={(e) => setAutoStopMins(Number(e.target.value))}
-          className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
-          aria-label="Auto-stop timer"
+          className="px-2 py-1 rounded bg-[#14171d] border border-white/10 text-zinc-200 text-[11px] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-500/60"
+          aria-label="Auto-exit timer"
         >
-          <option value={0}>Timer: Off</option>
-          <option value={5}>Stop: 5m</option>
-          <option value={15}>Stop: 15m</option>
-          <option value={30}>Stop: 30m</option>
+          <option value={0}>Timer Off</option>
+          <option value={5}>Exit in 5m</option>
+          <option value={15}>Exit in 15m</option>
+          <option value={30}>Exit in 30m</option>
         </select>
+
         {remainingSec > 0 && (
-          <span className="text-[10px] font-mono-tabular text-amber-300">
+          <span className="tabular-nums text-[11px] text-zinc-300">
             {Math.floor(remainingSec / 60)}:{String(remainingSec % 60).padStart(2, "0")}
           </span>
         )}
-        <button
-          type="button"
-          onClick={() => onToggleJumpscareOff?.()}
-          className={`px-2 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
-            jumpscareOff
-              ? "bg-emerald-500/25 border-emerald-400/50 text-emerald-100"
-              : "bg-white/5 border-white/15 text-rose-200 hover:bg-white/10"
-          }`}
-        >
-          Jumpscare: {jumpscareOff ? "OFF" : "ON"}
-        </button>
+
         <button
           type="button"
           onClick={() => onToggleReduceFlashing?.()}
-          className={`px-2 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
+          className={`px-2 py-1 rounded text-[11px] cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
             reduceFlashing
-              ? "bg-emerald-500/25 border-emerald-400/50 text-emerald-100"
-              : "bg-white/5 border-white/15 text-rose-200 hover:bg-white/10"
+              ? "bg-white/10 text-zinc-100"
+              : "text-zinc-400 hover:text-zinc-200 hover:bg-white/5"
           }`}
+          aria-pressed={reduceFlashing}
         >
-          Reduce Flash: {reduceFlashing ? "ON" : "OFF"}
+          {reduceFlashing ? "Motion Off" : "Reduce Motion"}
         </button>
+
         <button
           type="button"
           onClick={() => onExitHunter?.()}
-          className="px-2.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+          className="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-800/80 border border-rose-500/30 text-zinc-100 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0"
         >
           <X className="w-3 h-3" />
-          <span>Exit (Esc)</span>
+          <span>Exit</span>
         </button>
       </div>
     </>

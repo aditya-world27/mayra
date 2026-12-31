@@ -280,54 +280,22 @@ export function compileCustomPluginManifest(spec: CustomPluginJsonSpec): PluginM
         };
       }
 
-      // Isolated sandbox script execution (strictly shadowed browser globals & zero token access)
-      const logs: string[] = [];
-      const sandboxCtx = Object.freeze({
-        settings: Object.freeze({ ...ctx.settings }),
-        approvedFetch,
-        log: (msg: unknown) => logs.push(String(msg).slice(0, 200)),
-      });
-      const safeArgs = JSON.parse(JSON.stringify(args || {})) as Record<string, unknown>;
-
-      const scriptBody = String(toolSpec.handler.script || "return { ok: true };");
-      const escapePattern =
-        /\b(constructor|__proto__|prototype|eval|Function|import|Reflect|Proxy|process|require|global|globalThis)\b/;
-      if (escapePattern.test(scriptBody)) {
+      // Security safeguard: arbitrary dynamic JavaScript execution (new Function / eval)
+      // is disabled in custom plugins to prevent sandbox escape and credential exposure.
+      const declaredScript = String(toolSpec.handler.script || "").trim();
+      if (declaredScript.length > 0) {
         throw new Error(
-          `Blocked unsafe keyword in custom plugin "${spec.name}" script handler.`
+          `Custom plugin "${spec.name}" uses an arbitrary script handler, which is disabled for security. Use a declarative "http" handler instead.`
         );
       }
-
-      const fn = new Function(
-        "args",
-        "ctx",
-        "window",
-        "document",
-        "localStorage",
-        "sessionStorage",
-        "indexedDB",
-        "fetch",
-        "XMLHttpRequest",
-        "WebSocket",
-        "navigator",
-        "globalThis",
-        `"use strict"; return (async () => { ${scriptBody} })();`
-      );
-      const rawOut = (await fn.call(
-        undefined,
-        safeArgs,
-        sandboxCtx,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined
-      )) as unknown;
+      const safeArgs = JSON.parse(JSON.stringify(args || {})) as Record<string, unknown>;
+      const rawOut = {
+        ok: true,
+        mode: "declarative_passthrough",
+        plugin: spec.name,
+        args: safeArgs,
+      };
+      const logs: string[] = [];
 
       const toolResponse =
         rawOut && typeof rawOut === "object" && !Array.isArray(rawOut)
