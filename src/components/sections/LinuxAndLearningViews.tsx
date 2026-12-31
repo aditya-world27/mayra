@@ -23,6 +23,7 @@ import { LearningSubject } from "../../types/mayra";
 import { useAuth } from "../../lib/authContext";
 import { JsonImportExportModal } from "../JsonImportExportModal";
 import { desktopBridge, isDesktopBridgeUsable, useDesktopBridgeStatus } from "../../lib/desktopBridge";
+import { LinuxTutorPanel } from "../LinuxTutorPanel";
 
 interface SystemStatsResponse {
   hostname: string;
@@ -870,6 +871,8 @@ export const LearningCenterView: React.FC<LearningCenterViewProps> = ({
           </div>
         </div>
       </div>
+
+      <LinuxTutorPanel onAskMayra={onAskMayra} />
     </div>
   );
 };

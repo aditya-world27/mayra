@@ -32,36 +32,22 @@ import { sanitizeErrorMessage } from "../server/authRoutes.ts";
 async function runTests() {
   console.log("=== MAYRA AI Automated Verification Suite ===");
 
-  // 1. Routing Policy & Safe Free-Only Defaults
+  // 1. Routing Policy & Strictly Free-First Defaults
   {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "free_only",
-        paidOptInConfirmed: false,
-        providerId: "grok",
-        pricingTier: "paid",
-        modelId: "grok-3-mini",
-      }).allowed,
-      false,
-      "Free-Only mode must block paid xAI Grok"
-    );
-
-    assert.equal(
-      enforceRoutingPolicy({
-        routingMode: "free_only",
-        paidOptInConfirmed: false,
         providerId: "openrouter",
-        pricingTier: "paid",
-        modelId: "openai/gpt-4o",
+        pricingTier: "unknown",
+        modelId: "non-free-model",
       }).allowed,
       false,
-      "Free-Only mode must block paid OpenRouter models"
+      "Free-Only mode must block non-free OpenRouter models"
     );
 
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "free_only",
-        paidOptInConfirmed: false,
         providerId: "custom_openai",
         pricingTier: "unknown",
         modelId: "custom-model",
@@ -73,7 +59,6 @@ async function runTests() {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "free_only",
-        paidOptInConfirmed: false,
         providerId: "openrouter",
         pricingTier: "free",
         modelId: "meta-llama/llama-3.3-70b-instruct:free",
@@ -85,7 +70,6 @@ async function runTests() {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "free_only",
-        paidOptInConfirmed: false,
         providerId: "gemini",
         pricingTier: "free",
       }).allowed,
@@ -96,7 +80,6 @@ async function runTests() {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "free_only",
-        paidOptInConfirmed: false,
         providerId: "groq",
         pricingTier: "free",
       }).allowed,
@@ -107,7 +90,6 @@ async function runTests() {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "free_only",
-        paidOptInConfirmed: false,
         providerId: "ollama",
         pricingTier: "local",
       }).allowed,
@@ -118,7 +100,6 @@ async function runTests() {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "local_only",
-        paidOptInConfirmed: false,
         providerId: "gemini",
         pricingTier: "free",
       }).allowed,
@@ -129,36 +110,13 @@ async function runTests() {
     assert.equal(
       enforceRoutingPolicy({
         routingMode: "local_only",
-        paidOptInConfirmed: false,
         providerId: "ollama",
         pricingTier: "local",
       }).allowed,
       true,
       "Local-Only mode must allow Ollama"
     );
-
-    assert.equal(
-      enforceRoutingPolicy({
-        routingMode: "paid_enabled",
-        paidOptInConfirmed: false,
-        providerId: "grok",
-        pricingTier: "paid",
-      }).allowed,
-      false,
-      "Paid mode without explicit confirmation must still block paid providers"
-    );
-
-    assert.equal(
-      enforceRoutingPolicy({
-        routingMode: "paid_enabled",
-        paidOptInConfirmed: true,
-        providerId: "grok",
-        pricingTier: "paid",
-      }).allowed,
-      true,
-      "Paid mode with explicit confirmation must allow paid providers"
-    );
-    console.log("[PASS] 1. Routing Policy (free_only / local_only / paid_enabled)");
+    console.log("[PASS] 1. Strictly Free-First Routing Policy (free_only / local_only)");
   }
 
   // 2. System Hardware Profile & Offline-Safe Ollama Detection

@@ -97,8 +97,8 @@ export const FeatureRegistryPanel: React.FC<FeatureRegistryPanelProps> = ({
             <span className="px-2 py-1 rounded border border-white/15 bg-white/5 text-slate-300">
               Untested: {summary.untested}
             </span>
-            <span className="px-2 py-1 rounded border border-white/15 bg-white/5 text-slate-300">
-              Paid API Required: {summary.paidApi}
+            <span className="px-2 py-1 rounded border border-emerald-400/30 bg-emerald-500/10 text-emerald-300">
+              Free-First
             </span>
           </div>
         </div>

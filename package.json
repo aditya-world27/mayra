@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "tsx scripts/test-audit-upgrades.ts && tsx scripts/verify-system.ts && tsx scripts/test-browser-automation.ts && python3 -m unittest discover -s desktop-helper/tests -v",
     "desktop:install": "bash install-desktop.sh",
     "desktop:start": "bash start-mayra.sh"
   },

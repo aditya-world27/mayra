@@ -30,6 +30,7 @@ export type PageId =
   | "brain"
   | "power_50"
   | "japan_dream"
+  | "social_mode"
   | "docs_hub"
   | "help"
   | "admin";

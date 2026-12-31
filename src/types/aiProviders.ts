@@ -1,14 +1,13 @@
 export type AiProviderId =
   | "gemini"
   | "groq"
-  | "grok"
   | "openrouter"
   | "ollama"
   | "custom_openai";
 
-export type PricingTier = "free" | "paid" | "local" | "unknown";
+export type PricingTier = "free" | "local" | "unknown";
 
-export type RoutingMode = "free_only" | "local_only" | "paid_enabled";
+export type RoutingMode = "free_only" | "local_only";
 
 export type SelectionMode = "manual" | "auto";
 
@@ -42,20 +41,18 @@ export interface CustomOpenAiProviderConfig {
 export interface ProviderPolicyState {
   routingMode: RoutingMode;
   selectionMode: SelectionMode;
-  paidOptInConfirmed: boolean;
   activeProviderId: AiProviderId;
   activeModelId: string;
   ollamaBaseUrl: string;
   ollamaModel: string;
   openrouterModel: string;
-  grokModel: string;
   customOpenAi: CustomOpenAiProviderConfig;
 }
 
 export interface ProviderConnectionStatus {
   id: AiProviderId;
   label: string;
-  kind: "cloud_free" | "cloud_paid" | "local" | "custom";
+  kind: "cloud_free" | "local" | "custom";
   defaultPricingTier: PricingTier;
   configured: boolean;
   reachable: boolean;

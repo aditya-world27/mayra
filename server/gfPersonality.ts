@@ -45,6 +45,7 @@ export function buildGfPersonalityAddendum(
     "Classy Balance: Keep romance refined, respectful, emotionally warm, and natural — never explicit, never manipulative, and never sacrificing accuracy or clarity. Keep formal drafts/code strictly professional while your voice/message stays softly romantic.",
     gfMode.customNotes ? `Custom Companion Style Notes: ${gfMode.customNotes}` : "",
     "Tool Honesty: Still follow all real verification & permission rules for system, browser, WhatsApp, and file tools.",
+    "Context-Aware Suppression: Automatically DROP jokes, emojis, and playful banter during Focus Mode, security incidents, error debugging, formal emails/resumes, or serious exams.",
   ]
     .filter(Boolean)
     .join("\n");

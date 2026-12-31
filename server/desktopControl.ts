@@ -173,7 +173,6 @@ export function resolveAllowedPath(
     pictures: path.join(HOME_DIR, "Pictures"),
     videos: path.join(HOME_DIR, "Videos"),
     music: path.join(HOME_DIR, "Music"),
-    "python project": path.join(WORKSPACE_ROOT, "python_project"),
     workspace: WORKSPACE_ROOT,
   };
   const lower = trimmed.toLowerCase();
@@ -274,7 +273,7 @@ export async function openInstalledApp(
       ok: false,
       status: "environment_restricted",
       detail:
-        "No active desktop GUI display server (DISPLAY/WAYLAND_DISPLAY) detected on this host. Run MAYRA locally on your Kali Linux desktop (or connect python_project local daemon) to launch GUI apps.",
+        "No active desktop GUI display server (DISPLAY/WAYLAND_DISPLAY) detected on this host. Run desktop-helper/mayra_desktop.py locally on your Kali Linux desktop to launch GUI apps.",
     };
   }
 

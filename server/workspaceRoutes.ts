@@ -1188,7 +1188,6 @@ export function registerWorkspaceRoutes(app: Express) {
           const providerId = String(t.providerId || "gemini") as
             | "gemini"
             | "groq"
-            | "grok"
             | "openrouter"
             | "ollama"
             | "custom_openai";
@@ -1196,7 +1195,6 @@ export function registerWorkspaceRoutes(app: Express) {
           const tier = resolveModelPricingTier(providerId, modelId, vault);
           const policy = enforceRoutingPolicy({
             routingMode: vault.routingMode,
-            paidOptInConfirmed: vault.paidOptInConfirmed,
             providerId,
             pricingTier: tier,
             modelId,

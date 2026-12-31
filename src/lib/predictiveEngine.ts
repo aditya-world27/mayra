@@ -39,7 +39,6 @@ export interface PredictiveInputContext {
   memUsedPct?: number;
   diskUsedPct?: number | null;
   diskFreeGb?: number | null;
-  paidCostUsdToday?: number;
 }
 
 export function generatePredictiveRecommendations(
@@ -136,17 +135,6 @@ export function generatePredictiveRecommendations(
       reason: "Host CPU load is elevated; pause heavy background jobs or webcam gesture tracking if lagging.",
       actionLabel: "Open System Health",
       targetPage: "mission_control",
-    });
-  }
-  if (typeof ctx.paidCostUsdToday === "number" && ctx.paidCostUsdToday >= 1.0) {
-    recs.push({
-      id: "rec-cost-alert",
-      priority: "high",
-      category: "workflow",
-      title: `Paid AI Spend Today: $${ctx.paidCostUsdToday.toFixed(2)}`,
-      reason: "Review token usage in AI Providers or switch back to Free-Only / Local Ollama routing.",
-      actionLabel: "Open Cost Tracker",
-      targetPage: "settings",
     });
   }
 

@@ -448,7 +448,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     gemini: "Gemini",
     groq: "Groq",
     openrouter: "OpenRouter",
-    grok: "xAI Grok",
     ollama: "Ollama",
     custom_openai: "Custom AI",
   };

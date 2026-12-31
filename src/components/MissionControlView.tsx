@@ -35,7 +35,7 @@ import { MayraIssuesPanel } from "./MayraIssuesPanel";
 import { MarkdownText } from "./MarkdownText";
 import { getMayraIssues, subscribeMayraIssues } from "../lib/mayraIssuesLog";
 import { useAuth } from "../lib/authContext";
-import { desktopBridge } from "../lib/desktopBridge";
+import { desktopBridge, getDesktopHelperSnapshot, postDesktopHelper } from "../lib/desktopBridge";
 import {
   attemptIncidentRecovery,
   clearResolvedIncidents,
@@ -738,6 +738,9 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
             )}
           </section>
 
+          {/* Safe Local Desktop-Helper Self-Repair (Allowlisted + Auto Backup/Rollback) */}
+          <SafeLocalRepairCard />
+
           {/* Runtime & Recovery Incident Log */}
           <section className="mayra-card p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1077,3 +1080,101 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
     </div>
   );
 };
+
+const SAFE_REPAIR_ACTIONS = [
+  { id: "verify_sqlite", label: "Verify SQLite" },
+  { id: "create_backup", label: "Backup DB" },
+  { id: "check_kali_tools", label: "Scan Kali Tools" },
+  { id: "clear_stale_tmp", label: "Clear Stale Tmp" },
+  { id: "vacuum_sqlite", label: "Vacuum SQLite" },
+] as const;
+
+const SafeLocalRepairCard: React.FC = () => {
+  const [running, setRunning] = useState<string | null>(null);
+  const [resultMsg, setResultMsg] = useState<string | null>(null);
+  const [helperOnline, setHelperOnline] = useState<boolean>(
+    () => getDesktopHelperSnapshot().status === "connected"
+  );
+
+  const runAction = async (action: string) => {
+    const snap = getDesktopHelperSnapshot();
+    const online = snap.status === "connected";
+    setHelperOnline(online);
+    if (!online) {
+      setResultMsg(
+        "Desktop Helper is offline — run it locally on Kali Linux (127.0.0.1:8765) to execute SQLite & Kali tool repairs."
+      );
+      return;
+    }
+    setRunning(action);
+    setResultMsg(null);
+    const res = await postDesktopHelper(
+      action === "scan" ? "/repair/scan" : "/repair/run",
+      action === "scan" ? {} : { action }
+    );
+    setRunning(null);
+    if (res.ok && res.data) {
+      if (action === "scan") {
+        const installed = Array.isArray((res.data.tools as { installed?: unknown[] } | undefined)?.installed)
+          ? (res.data.tools as { installed: unknown[] }).installed.length
+          : 0;
+        const missing = Array.isArray((res.data.tools as { missing?: unknown[] } | undefined)?.missing)
+          ? (res.data.tools as { missing: unknown[] }).missing.length
+          : 0;
+        setResultMsg(`Scan complete: ${installed} Kali tool(s) ready, ${missing} missing.`);
+      } else {
+        setResultMsg(
+          `Verified (${action}): ${String(res.data.detail || "OK")}${res.data.rolled_back ? " (rolled back)" : ""}`
+        );
+      }
+    } else {
+      setResultMsg(`Repair failed: ${res.error || "Unknown error"}${res.data?.rolled_back ? " — auto-rolled back to backup." : ""}`);
+    }
+  };
+
+  return (
+    <section className="mayra-card p-5 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold flex items-center gap-1.5" style={{ color: "var(--m-text)" }}>
+            <ShieldCheck className="w-4 h-4" style={{ color: "var(--m-accent)" }} />
+            <span>Safe Local Self-Repair (Allowlisted + Auto Backup/Rollback)</span>
+          </h3>
+          <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
+            {helperOnline
+              ? "Desktop Helper connected — every repair creates a timestamped DB backup and verifies integrity."
+              : "Offline — connect Desktop Helper on Kali Linux for live local SQLite and tool repairs."}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void runAction("scan")}
+          disabled={running !== null}
+          className="mayra-panel px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+        >
+          {running === "scan" ? "Scanning..." : "Scan Host"}
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {SAFE_REPAIR_ACTIONS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            disabled={running !== null}
+            onClick={() => void runAction(item.id)}
+            className="mayra-panel px-3 py-1.5 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Wrench className="w-3 h-3" style={{ color: "var(--m-accent)" }} />
+            <span>{running === item.id ? "Running..." : item.label}</span>
+          </button>
+        ))}
+      </div>
+      {resultMsg && (
+        <div className="mayra-panel px-3 py-2 text-xs" style={{ color: "var(--m-text)" }}>
+          {resultMsg}
+        </div>
+      )}
+    </section>
+  );
+};
+

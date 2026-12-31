@@ -8,8 +8,19 @@ import {
   Repeat,
   Trash2,
   Volume2,
+  Mail,
+  MessageCircle,
+  RefreshCw,
 } from "lucide-react";
 import { CustomNotificationAlert, NotificationSettings } from "../types/mayra";
+import {
+  loadBridgePrefs,
+  openWhatsAppWebSafely,
+  pollUnreadPriorityGmail,
+  saveBridgePrefs,
+  type NotificationBridgePrefs,
+  type PriorityEmailAlert,
+} from "../lib/notificationBridge";
 
 interface CustomNotificationsPanelProps {
   notificationsPrefs: NotificationSettings;
@@ -38,6 +49,37 @@ export const CustomNotificationsPanel: React.FC<CustomNotificationsPanelProps> =
   const [browserPerm, setBrowserPerm] = useState<string>(() =>
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported"
   );
+  const [bridgePrefs, setBridgePrefs] = useState<NotificationBridgePrefs>(() => loadBridgePrefs());
+  const [gmailAlerts, setGmailAlerts] = useState<PriorityEmailAlert[]>([]);
+  const [gmailStatus, setGmailStatus] = useState<string | null>(null);
+  const [pollingGmail, setPollingGmail] = useState(false);
+
+  const updateBridge = (patch: Partial<NotificationBridgePrefs>) => {
+    const next = { ...bridgePrefs, ...patch };
+    setBridgePrefs(next);
+    saveBridgePrefs(next);
+  };
+
+  const handleCheckGmailNow = async () => {
+    setPollingGmail(true);
+    setGmailStatus(null);
+    const res = await pollUnreadPriorityGmail({
+      voiceCallActive: false,
+      keywords: bridgePrefs.priorityKeywords,
+      maxResults: 5,
+    });
+    setPollingGmail(false);
+    if (!res.ok) {
+      setGmailStatus(res.error || "Gmail readonly not connected.");
+      return;
+    }
+    setGmailAlerts(res.alerts);
+    setGmailStatus(
+      res.alerts.length === 0
+        ? "No unread priority messages in the last 2 days."
+        : `Found ${res.alerts.length} unread message(s) (metadata only).`
+    );
+  };
 
   const requestBrowserPermission = async () => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
@@ -311,6 +353,80 @@ export const CustomNotificationsPanel: React.FC<CustomNotificationsPanelProps> =
           ))}
         </div>
       )}
+
+      {/* Official Gmail Readonly Metadata Alerts & WhatsApp Web Bridge (Free-First) */}
+      <div className={`${compact ? "mayra-card p-2.5" : "mayra-panel p-3.5"} space-y-2 text-xs`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-bold">
+            <Mail className="w-3.5 h-3.5" style={{ color: "var(--m-accent)" }} />
+            <span>Gmail &amp; WhatsApp Alert Bridge</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleCheckGmailNow()}
+              disabled={pollingGmail}
+              className="mayra-card px-2 py-1 text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-2.5 h-2.5 ${pollingGmail ? "animate-spin" : ""}`} />
+              <span>Check Gmail</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openWhatsAppWebSafely()}
+              className="mayra-card px-2 py-1 text-[10px] font-semibold flex items-center gap-1 cursor-pointer text-emerald-300"
+              title="Open official WhatsApp Web (no scraping or unofficial automation)"
+            >
+              <MessageCircle className="w-2.5 h-2.5" />
+              <span>WhatsApp Web</span>
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-[11px]" style={{ color: "var(--m-muted)" }}>
+          <label className="flex items-center gap-1 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={bridgePrefs.gmailPollingEnabled}
+              onChange={(e) => updateBridge({ gmailPollingEnabled: e.target.checked })}
+              style={{ accentColor: "var(--m-accent)" }}
+            />
+            <span>Gmail readonly polling (≥{Math.max(120, bridgePrefs.pollIntervalSec)}s, paused during calls)</span>
+          </label>
+          <label className="flex items-center gap-1 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={bridgePrefs.whatsappWebAlertsEnabled}
+              onChange={(e) => updateBridge({ whatsappWebAlertsEnabled: e.target.checked })}
+              style={{ accentColor: "var(--m-accent)" }}
+            />
+            <span>Browser alert reminders only</span>
+          </label>
+        </div>
+        {gmailStatus && <div className="text-[11px] opacity-85">{gmailStatus}</div>}
+        {gmailAlerts.length > 0 && (
+          <div className="space-y-1 max-h-32 overflow-y-auto">
+            {gmailAlerts.map((em) => (
+              <div key={em.id} className="mayra-card px-2 py-1.5 text-[11px] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold truncate">{em.subject}</div>
+                  <div className="text-[10px] truncate opacity-75">{em.from}</div>
+                </div>
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                    em.priority === "urgent"
+                      ? "bg-rose-500/20 text-rose-300"
+                      : em.priority === "important"
+                        ? "bg-amber-500/20 text-amber-300"
+                        : "bg-white/10 opacity-75"
+                  }`}
+                >
+                  {em.priority}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

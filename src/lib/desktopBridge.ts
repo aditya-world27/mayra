@@ -1114,6 +1114,37 @@ export async function lockScreenDesktop(): Promise<DesktopCallResult<{ message?:
   return callDesktopHelper("/lock_screen", {}, { skipConfirm: true, timeoutMs: 8000 });
 }
 
+const SAFE_DIRECT_HELPER_PATHS = new Set([
+  "/tutor/attempt",
+  "/tutor/progress",
+  "/db/backup",
+  "/db/restore",
+  "/db/memories/save",
+  "/db/memories/approve",
+  "/db/memories/delete",
+  "/db/memories/search",
+  "/focus/start",
+  "/focus/stop",
+  "/focus/emergency_exit",
+  "/focus/override",
+  "/repair/scan",
+  "/repair/run",
+  "/xfce/wallpaper",
+  "/xfce/setting",
+]);
+
+export async function postDesktopHelper<T = Record<string, unknown>>(
+  path: string,
+  body: Record<string, unknown> = {},
+  timeoutMs = 15000
+): Promise<DesktopCallResult<T>> {
+  const norm = path.startsWith("/") ? path : `/${path}`;
+  return callDesktopHelper<T>(norm, body, {
+    skipConfirm: SAFE_DIRECT_HELPER_PATHS.has(norm),
+    timeoutMs,
+  });
+}
+
 export const desktopBridge = {
   getConfig: getDesktopHelperConfig,
   saveConfig: saveDesktopHelperConfig,

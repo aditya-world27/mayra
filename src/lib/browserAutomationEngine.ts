@@ -1064,3 +1064,157 @@ export async function executeBrowserTaskPlan(options: {
   emit();
   return state;
 }
+
+// ---------------------------------------------------------------------------
+// Target Confidence Ranking, Disambiguation & YouTube Song-Match Verification
+// ---------------------------------------------------------------------------
+
+export interface RankedTargetCandidate {
+  candidate: BrowserElementHint;
+  score: number;
+  reasons: string[];
+}
+
+export interface TargetDisambiguationResult {
+  best: RankedTargetCandidate | null;
+  ranked: RankedTargetCandidate[];
+  ambiguous: boolean;
+  reason: string;
+}
+
+function normTokens(input: string): string[] {
+  return (input || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+/**
+ * Ranks clickable/interactive browser candidates against the user's intent.
+ * Refuses to blindly pick the first element when confidence is low or top 2 tie.
+ */
+export function rankBrowserTargets(
+  intent: string,
+  candidates: BrowserElementHint[]
+): TargetDisambiguationResult {
+  const intentClean = (intent || "").trim().toLowerCase();
+  const intentTokens = normTokens(intentClean);
+  if (!intentClean || candidates.length === 0) {
+    return { best: null, ranked: [], ambiguous: true, reason: "No intent or candidate elements provided." };
+  }
+
+  const ranked: RankedTargetCandidate[] = candidates
+    .map((candidate) => {
+      let score = 0;
+      const reasons: string[] = [];
+      const text = (candidate.text || "").trim().toLowerCase();
+      const aria = (candidate.ariaLabel || "").trim().toLowerCase();
+      const label = (candidate.label || "").trim().toLowerCase();
+      const placeholder = (candidate.placeholder || "").trim().toLowerCase();
+      const name = (candidate.name || "").trim().toLowerCase();
+      const id = (candidate.id || "").trim().toLowerCase();
+
+      if (text === intentClean || aria === intentClean || label === intentClean) {
+        score += 100;
+        reasons.push("exact_label_match");
+      } else if (aria.includes(intentClean) || label.includes(intentClean) || text.includes(intentClean)) {
+        score += 65;
+        reasons.push("substring_match");
+      }
+
+      const hay = `${text} ${aria} ${label} ${placeholder} ${name} ${id}`;
+      const hayTokens = new Set(normTokens(hay));
+      if (intentTokens.length > 0) {
+        const overlap = intentTokens.filter((t) => hayTokens.has(t)).length;
+        if (overlap > 0) {
+          score += Math.round((overlap / intentTokens.length) * 45);
+          reasons.push(`token_overlap_${overlap}/${intentTokens.length}`);
+        }
+      }
+
+      if (candidate.role === "button" || candidate.role === "link") {
+        score += 8;
+        reasons.push("interactive_role");
+      }
+
+      return { candidate, score, reasons };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (ranked.length === 0) {
+    return { best: null, ranked: [], ambiguous: true, reason: `No confident match found for "${intent}".` };
+  }
+
+  const top = ranked[0];
+  const second = ranked[1];
+  const lowConfidence = top.score < 35;
+  const closeTie = Boolean(second && second.score >= 35 && top.score - second.score <= 8);
+
+  if (lowConfidence) {
+    return {
+      best: null,
+      ranked: ranked.slice(0, 5),
+      ambiguous: true,
+      reason: `Top match confidence (${top.score}) is too low — ask user to clarify.`,
+    };
+  }
+  if (closeTie) {
+    return {
+      best: top,
+      ranked: ranked.slice(0, 5),
+      ambiguous: true,
+      reason: `Multiple similar matches (${top.score} vs ${second.score}) — disambiguate before clicking.`,
+    };
+  }
+  return {
+    best: top,
+    ranked: ranked.slice(0, 5),
+    ambiguous: false,
+    reason: `Confident match selected (score ${top.score}).`,
+  };
+}
+
+/**
+ * Verifies a YouTube video title matches the requested song before playing,
+ * avoiding random ads, shorts, or unrelated mixes.
+ */
+export function verifyYouTubeSongMatch(
+  requestedSong: string,
+  candidateTitle: string
+): { matched: boolean; score: number; reason: string } {
+  const reqClean = (requestedSong || "").toLowerCase().trim();
+  const titleClean = (candidateTitle || "").toLowerCase().trim();
+  if (!reqClean || !titleClean) {
+    return { matched: false, score: 0, reason: "Missing song query or video title." };
+  }
+  if (/\b(sponsored|advertisement|promo)\b/i.test(titleClean)) {
+    return { matched: false, score: 0, reason: "Skipped sponsored/ad result." };
+  }
+  const stopWords = new Set([
+    "play", "song", "songs", "music", "youtube", "video", "chalao", "bajao", "gana", "gaana",
+    "on", "in", "the", "of", "to", "for", "me", "my", "by", "from", "par", "pe", "ka", "ki", "ko",
+  ]);
+  const reqTokens = normTokens(reqClean).filter((t) => !stopWords.has(t));
+  if (reqTokens.length === 0) {
+    return { matched: false, score: 0, reason: "Song query had no searchable keywords." };
+  }
+  const titleTokens = new Set(normTokens(titleClean));
+  const matchedTokens = reqTokens.filter((t) => titleTokens.has(t));
+  const ratio = matchedTokens.length / reqTokens.length;
+  let score = Math.round(ratio * 100);
+  if (/\b(official|audio|video|lyrics)\b/i.test(titleClean)) score = Math.min(100, score + 10);
+  if (/\b(#shorts|shorts|reaction|review)\b/i.test(titleClean) && !reqClean.includes("reaction") && !reqClean.includes("short")) {
+    score = Math.max(0, score - 25);
+  }
+  const matched = ratio >= 0.6 && score >= 60;
+  return {
+    matched,
+    score,
+    reason: matched
+      ? `Title matched ${matchedTokens.length}/${reqTokens.length} song keywords (score ${score}).`
+      : `Low song match (${matchedTokens.length}/${reqTokens.length} keywords, score ${score}) — verify before playing.`,
+  };
+}
+

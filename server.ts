@@ -57,10 +57,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 import { TaskPlanner } from "./server/taskPlanner.ts";
-import {
-  getProviderCostSummary,
-  resetProviderCostLedger,
-} from "./server/providerCostTracker.ts";
 import type {
   AgentTraceStep,
   ExecutionPlan,
@@ -123,7 +119,6 @@ const __dirname = path.dirname(__filename);
 const envCandidates = [
   path.resolve(__dirname, ".env"),
   path.resolve(__dirname, ".env.local"),
-  path.resolve(__dirname, "python_project", ".env"),
 ];
 for (const envFile of envCandidates) {
   if (fs.existsSync(envFile)) {
@@ -1680,19 +1675,6 @@ async function startServer() {
     res.json(catalog);
   });
 
-  app.get("/api/providers/usage-costs", optionalAuth, (_req: AuthRequest, res: Response) => {
-    const limit = Math.max(1, Math.min(50, Number(_req.query?.limit) || 12));
-    res.json(getProviderCostSummary(limit));
-  });
-
-  app.post("/api/providers/usage-costs/reset", optionalAuth, (req: AuthRequest, res: Response) => {
-    if (!req.dbUserId && !isLocalSocketRequest(req)) {
-      return res.status(401).json({ error: "Sign in to reset provider cost history." });
-    }
-    resetProviderCostLedger();
-    res.json({ ok: true, summary: getProviderCostSummary(12) });
-  });
-
   app.put("/api/providers/config", optionalAuth, async (req: AuthRequest, res: Response) => {
     try {
       const loopback = isLocalSocketRequest(req);
@@ -1702,15 +1684,12 @@ async function startServer() {
       const body = (req.body || {}) as {
         routingMode?: RoutingMode;
         selectionMode?: SelectionMode;
-        paidOptInConfirmed?: boolean;
         activeProviderId?: AiProviderId;
         activeModelId?: string;
         ollamaBaseUrl?: string;
         ollamaModel?: string;
         openrouterModel?: string;
-        grokModel?: string;
         openrouterKey?: string | null;
-        grokKey?: string | null;
         customOpenAi?: {
           label?: string;
           baseUrl?: string;
@@ -1767,15 +1746,7 @@ async function startServer() {
           : current.customOpenAi;
 
         const routingMode: RoutingMode =
-          body.routingMode === "local_only" || body.routingMode === "paid_enabled" || body.routingMode === "free_only"
-            ? body.routingMode
-            : current.routingMode;
-        const paidOptInConfirmed =
-          routingMode !== "paid_enabled"
-            ? false
-            : body.paidOptInConfirmed !== undefined
-              ? Boolean(body.paidOptInConfirmed)
-              : current.paidOptInConfirmed;
+          body.routingMode === "local_only" ? "local_only" : "free_only";
 
         return {
           ...current,
@@ -1784,7 +1755,6 @@ async function startServer() {
             body.selectionMode === "auto" || body.selectionMode === "manual"
               ? body.selectionMode
               : current.selectionMode,
-          paidOptInConfirmed,
           activeProviderId: body.activeProviderId || current.activeProviderId,
           activeModelId: body.activeModelId !== undefined ? body.activeModelId : current.activeModelId,
           ollamaBaseUrl: body.ollamaBaseUrl
@@ -1793,19 +1763,12 @@ async function startServer() {
           ollamaModel: body.ollamaModel !== undefined ? body.ollamaModel : current.ollamaModel,
           openrouterModel:
             body.openrouterModel !== undefined ? body.openrouterModel : current.openrouterModel,
-          grokModel: body.grokModel !== undefined ? body.grokModel : current.grokModel,
           openrouterKey:
             body.openrouterKey === null
               ? undefined
               : typeof body.openrouterKey === "string" && body.openrouterKey.trim()
                 ? body.openrouterKey.trim()
                 : current.openrouterKey,
-          grokKey:
-            body.grokKey === null
-              ? undefined
-              : typeof body.grokKey === "string" && body.grokKey.trim()
-                ? body.grokKey.trim()
-                : current.grokKey,
           customOpenAi: nextCustom,
         };
       });
@@ -3077,7 +3040,7 @@ echo "============================================================"
       const vault = await loadProviderVault(req.dbUserId, isLocalSocketRequest(req));
       const provId = String(provider) as AiProviderId;
 
-      if (provId === "grok" || provId === "openrouter" || provId === "ollama" || provId === "custom_openai") {
+      if (provId === "openrouter" || provId === "ollama" || provId === "custom_openai") {
         const out = await completeWithProviderManager({
           providerId: provId,
           modelId: typeof model === "string" ? model : undefined,
@@ -3386,17 +3349,14 @@ echo "============================================================"
           ? geminiModel
           : primaryProvider === "groq"
             ? groqModel
-            : primaryProvider === "grok"
-              ? vault.grokModel
-              : primaryProvider === "openrouter"
-                ? vault.openrouterModel
-                : primaryProvider === "ollama"
-                  ? vault.ollamaModel
-                  : vault.customOpenAi.modelId;
+            : primaryProvider === "openrouter"
+              ? vault.openrouterModel
+              : primaryProvider === "ollama"
+                ? vault.ollamaModel
+                : vault.customOpenAi.modelId;
 
     const policyCheck = enforceRoutingPolicy({
       routingMode: vault.routingMode,
-      paidOptInConfirmed: vault.paidOptInConfirmed,
       providerId: primaryProvider,
       pricingTier: resolveModelPricingTier(primaryProvider, requestedModelId, vault),
       modelId: requestedModelId,
@@ -3408,7 +3368,6 @@ echo "============================================================"
     }
 
     if (
-      primaryProvider === "grok" ||
       primaryProvider === "openrouter" ||
       primaryProvider === "ollama" ||
       primaryProvider === "custom_openai"
@@ -5064,20 +5023,20 @@ echo "============================================================"
     }
   });
 
-  // Download complete fixed Python + Frontend project ZIP
+  // Download active local Python Desktop Helper bundle ZIP
   app.get("/api/download-zip", async (_req: Request, res: Response) => {
     try {
-      const pythonProjectDir = path.resolve(__dirname, "python_project");
-      if (!fs.existsSync(pythonProjectDir)) {
-        res.status(404).json({ error: "Project bundle folder not found." });
+      const helperDir = path.resolve(__dirname, "desktop-helper");
+      if (!fs.existsSync(helperDir)) {
+        res.status(404).json({ error: "Desktop helper bundle folder not found." });
         return;
       }
       const zip = new JSZip();
-      addDirectoryToZip(zip, pythonProjectDir, "mayra-ai-project");
+      addDirectoryToZip(zip, helperDir, "mayra-desktop-helper");
       const zipBuffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
 
       res.setHeader("Content-Type", "application/zip");
-      res.setHeader("Content-Disposition", 'attachment; filename="mayra-ai-project.zip"');
+      res.setHeader("Content-Disposition", 'attachment; filename="mayra-desktop-helper.zip"');
       res.send(zipBuffer);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -5818,7 +5777,9 @@ export class ErrorOverlay extends HTMLElement {}
         };
         httpServer.once("error", onError);
         httpServer.once("listening", onListening);
-        httpServer.listen(port, "0.0.0.0");
+        const bindHost =
+          process.env.HOST?.trim() || (process.env.MAYRA_LOCAL_MODE === "1" ? "127.0.0.1" : "0.0.0.0");
+        httpServer.listen(port, bindHost);
       };
       tryPort(startPort, 0);
     });

@@ -1,0 +1,41 @@
+name: MAYRA AI CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Production build
+        run: npm run build
+
+      - name: Run TypeScript verification suites
+        run: |
+          npx tsx scripts/test-audit-upgrades.ts
+          npx tsx scripts/verify-system.ts
+          npx tsx scripts/test-browser-automation.ts
+
+      - name: Compile & unit-test Python desktop helper
+        run: |
+          python3 -m py_compile desktop-helper/mayra_desktop.py desktop-helper/modules/*.py desktop-helper/modules/monitoring/gpu_monitor.py
+          python3 -m unittest discover -s desktop-helper/tests -v

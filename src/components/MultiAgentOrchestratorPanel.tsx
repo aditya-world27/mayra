@@ -457,7 +457,6 @@ export const MultiAgentOrchestratorPanel: React.FC<MultiAgentOrchestratorPanelPr
                   <option value="groq">Groq Cloud</option>
                   <option value="openrouter">OpenRouter</option>
                   <option value="ollama">Ollama (Local)</option>
-                  <option value="grok">xAI Grok (Paid Opt-In)</option>
                   <option value="custom_openai">Custom OpenAI-Compatible</option>
                 </select>
               </div>

@@ -15,10 +15,12 @@ import {
   isSafeBrowserUrl,
   mapFormValues,
   previewFormSubmission,
+  rankBrowserTargets,
   recordWorkflowStep,
   redactBrowserRecord,
   sanitizeWebContent,
   updateWorkflowStep,
+  verifyYouTubeSongMatch,
 } from "../src/lib/browserAutomationEngine";
 
 async function run() {
@@ -248,7 +250,43 @@ async function run() {
     assert.equal(res.steps[2].status, "stopped");
   });
 
-  console.log(`\nALL ${passed}/10 BROWSER AUTOMATION TESTS PASSED.`);
+  // 11. Target confidence ranking & ambiguity detection
+  await check("11. Target ranking picks exact match and flags close ties / low confidence", () => {
+    const exact = rankBrowserTargets("Add to Cart", [
+      { role: "button", text: "Save for Later" },
+      { role: "button", text: "Add to Cart" },
+    ]);
+    assert.equal(exact.ambiguous, false);
+    assert.equal(exact.best?.candidate.text, "Add to Cart");
+
+    const tied = rankBrowserTargets("Download", [
+      { role: "button", text: "Download PDF" },
+      { role: "button", text: "Download ZIP" },
+    ]);
+    assert.equal(tied.ambiguous, true);
+
+    const miss = rankBrowserTargets("Nonexistent Quantum Button", [
+      { role: "link", text: "Home" },
+    ]);
+    assert.equal(miss.ambiguous, true);
+    assert.equal(miss.best, null);
+  });
+
+  // 12. YouTube song-match verification
+  await check("12. YouTube song matcher accepts official tracks and rejects ads/unrelated videos", () => {
+    const good = verifyYouTubeSongMatch("Play Kesariya song on YouTube", "Kesariya - Official Video | Arijit Singh");
+    assert.equal(good.matched, true);
+    assert.ok(good.score >= 80);
+
+    const ad = verifyYouTubeSongMatch("Kesariya", "Sponsored: Best Headphones Review");
+    assert.equal(ad.matched, false);
+    assert.equal(ad.score, 0);
+
+    const shortClip = verifyYouTubeSongMatch("Kesariya Brahmastra", "Kesariya #shorts reaction");
+    assert.equal(shortClip.matched, false);
+  });
+
+  console.log(`\nALL ${passed}/12 BROWSER AUTOMATION TESTS PASSED.`);
 }
 
 run().catch((err) => {

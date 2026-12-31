@@ -150,6 +150,7 @@ import { MobileBottomNav } from "./components/MobileBottomNav";
 import { VoiceModeView } from "./components/VoiceModeView";
 import { PowerDeck50View } from "./components/PowerDeck50View";
 import { JapanDreamView } from "./components/JapanDreamView";
+import { SocialMediaModeView } from "./components/SocialMediaModeView";
 import { SubPages } from "./components/SubPages";
 import { AvatarPreviewModal } from "./components/AvatarPreviewModal";
 import { MapsView } from "./components/MapsView";
@@ -1765,7 +1766,6 @@ export default function App() {
           if (
             s.provider === "gemini" ||
             s.provider === "groq" ||
-            s.provider === "grok" ||
             s.provider === "openrouter" ||
             s.provider === "ollama" ||
             s.provider === "custom_openai"
@@ -9681,6 +9681,12 @@ export default function App() {
                 void sendMessage(p);
               }}
             />
+          )}
+
+          {activePage === "social_mode" && (
+            <div className="overflow-y-auto h-full pr-1">
+              <SocialMediaModeView />
+            </div>
           )}
 
           {activePage === "myday" && (

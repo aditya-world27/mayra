@@ -5,10 +5,8 @@ import {
   Cpu,
   HardDrive,
   KeyRound,
-  Lock,
   RefreshCw,
   Server,
-  ShieldAlert,
   Sparkles,
   Wrench,
 } from "lucide-react";
@@ -45,7 +43,6 @@ interface ProviderManagerPanelProps {
 const PRICING_BADGE_STYLES: Record<PricingTier, string> = {
   free: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
   local: "bg-sky-500/15 text-sky-300 border-sky-500/30",
-  paid: "bg-amber-500/15 text-amber-300 border-amber-500/30",
   unknown: "bg-rose-500/15 text-rose-300 border-rose-500/30",
 };
 
@@ -71,13 +68,10 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [paidConfirmModalOpen, setPaidConfirmModalOpen] = useState(false);
 
   // Provider credential / config form drafts
   const [openrouterKeyInput, setOpenrouterKeyInput] = useState("");
   const [openrouterModelDraft, setOpenrouterModelDraft] = useState("");
-  const [grokKeyInput, setGrokKeyInput] = useState("");
-  const [grokModelDraft, setGrokModelDraft] = useState("");
   const [ollamaUrlDraft, setOllamaUrlDraft] = useState("http://127.0.0.1:11434");
   const [ollamaModelDraft, setOllamaModelDraft] = useState("");
 
@@ -97,59 +91,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
   const [catalogProviderFilter, setCatalogProviderFilter] = useState<string>("all");
   const [catalogTierFilter, setCatalogTierFilter] = useState<string>("all");
 
-  // AI Task Cost Tracker state
-  const [costSummary, setCostSummary] = useState<{
-    totalCalls: number;
-    freeCalls: number;
-    paidCalls: number;
-    fallbackCount: number;
-    todayCostUsd: number;
-    monthCostUsd: number;
-    allTimeCostUsd: number;
-    byProvider: Array<{
-      providerId: string;
-      calls: number;
-      tokens: number;
-      estimatedUsd: number;
-      pricingTier: PricingTier;
-    }>;
-    note: string;
-  } | null>(null);
-
-  const fetchCostSummary = useCallback(async () => {
-    try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(resolveApiUrl("/api/providers/usage-costs"), {
-        credentials: "include",
-        headers,
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setCostSummary(data);
-      }
-    } catch {
-      // Non-fatal
-    }
-  }, [getAuthHeaders]);
-
-  const handleResetCosts = async () => {
-    try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(resolveApiUrl("/api/providers/usage-costs/reset"), {
-        method: "POST",
-        credentials: "include",
-        headers,
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.summary) setCostSummary(data.summary);
-        setStatusMsg("Estimated cost ledger cleared.");
-      }
-    } catch {
-      setStatusMsg("Failed to reset cost ledger.");
-    }
-  };
-
   const fetchCatalog = useCallback(async () => {
     setLoading(true);
     try {
@@ -161,9 +102,7 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as ProviderCatalogResponse;
       setCatalog(data);
-      void fetchCostSummary();
       setOpenrouterModelDraft(data.policy.openrouterModel || "");
-      setGrokModelDraft(data.policy.grokModel || "grok-3-mini");
       setOllamaUrlDraft(data.policy.ollamaBaseUrl || "http://127.0.0.1:11434");
       setOllamaModelDraft(data.policy.ollamaModel || "");
       setCustomLabel(data.policy.customOpenAi.label || "Custom OpenAI-Compatible");
@@ -241,12 +180,8 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
   };
 
   const handleSelectRoutingMode = (mode: RoutingMode) => {
-    if (mode === "paid_enabled" && !catalog?.policy.paidOptInConfirmed) {
-      setPaidConfirmModalOpen(true);
-      return;
-    }
     void updateProviderConfig(
-      { routingMode: mode, paidOptInConfirmed: mode === "paid_enabled" },
+      { routingMode: mode },
       `Routing policy switched to ${mode.replace("_", " ").toUpperCase()}.`
     );
   };
@@ -324,10 +259,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
     () => (catalog?.models || []).filter((m) => m.providerId === "openrouter"),
     [catalog]
   );
-  const grokModels = useMemo(
-    () => (catalog?.models || []).filter((m) => m.providerId === "grok"),
-    [catalog]
-  );
   const ollamaModels = useMemo(
     () => (catalog?.models || []).filter((m) => m.providerId === "ollama"),
     [catalog]
@@ -344,10 +275,10 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
           <div>
             <h3 className="text-sm font-bold flex items-center gap-2" style={{ color: "var(--m-accent)" }}>
               <Sparkles className="w-4 h-4" />
-              <span>Modular AI Provider Manager (Free Core + Local + Optional Paid BYOK)</span>
+              <span>Free-First AI Provider Manager (Free Cloud + Local Ollama)</span>
             </h3>
             <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
-              Free-Only mode is active by default so MAYRA never silently invokes paid or unpriced endpoints.
+              Strictly free-first routing: only free tiers and local offline models are allowed.
             </p>
           </div>
           <button
@@ -364,9 +295,9 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
           <div className="mayra-panel p-3 space-y-2 lg:col-span-2">
             <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--m-muted)" }}>
-              Cost &amp; Routing Policy
+              Routing Policy
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {(
                 [
                   {
@@ -378,11 +309,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
                     id: "local_only",
                     title: "Local-Only (Offline)",
                     desc: "Strict local Ollama daemon only",
-                  },
-                  {
-                    id: "paid_enabled",
-                    title: "Paid Enabled (Opt-In)",
-                    desc: "Allows xAI Grok & paid OpenRouter/Custom",
                   },
                 ] as const
               ).map((opt) => {
@@ -400,7 +326,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
                   >
                     <div className="text-xs font-bold flex items-center justify-between gap-1">
                       <span>{opt.title}</span>
-                      {opt.id === "paid_enabled" && !active && <Lock className="w-3 h-3 opacity-70" />}
                     </div>
                     <div className="text-[10px] opacity-80 mt-0.5">{opt.desc}</div>
                   </button>
@@ -443,45 +368,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
             </label>
           </div>
         </div>
-
-        {/* Paid Opt-In Confirmation Modal/Banner */}
-        {paidConfirmModalOpen && (
-          <div className="mayra-panel p-4 border border-amber-500/40 bg-amber-500/10 space-y-3">
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="text-xs font-bold text-amber-300">
-                  Explicit Paid Provider Opt-In Required
-                </div>
-                <p className="text-[11px] leading-relaxed">
-                  Enabling Paid mode allows requests to billed models (such as xAI Grok or paid OpenRouter / Custom models) using your own API keys. MAYRA will never bill you directly, but your provider account may incur usage charges.
-                </p>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPaidConfirmModalOpen(false)}
-                className="mayra-card px-3 py-1.5 text-xs cursor-pointer"
-              >
-                Keep Free-Only
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPaidConfirmModalOpen(false);
-                  void updateProviderConfig(
-                    { routingMode: "paid_enabled", paidOptInConfirmed: true },
-                    "Paid BYOK mode explicitly enabled by user."
-                  );
-                }}
-                className="mayra-accent-btn px-3.5 py-1.5 text-xs font-bold cursor-pointer"
-              >
-                I Understand, Enable Paid BYOK
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* Built-in Free Cloud Providers: Gemini & Groq */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -660,86 +546,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
               <button
                 type="button"
                 onClick={() => void runServerProviderTest("openrouter", openrouterModelDraft)}
-                className="mayra-card px-3 py-1.5 text-xs cursor-pointer"
-              >
-                Test
-              </button>
-            </div>
-          </div>
-
-          {/* xAI Grok (Strictly Paid / Opt-In) */}
-          <div className="mayra-panel p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-                <span>xAI Grok (Paid BYOK)</span>
-              </span>
-              <span
-                className={`px-2 py-0.5 text-[10px] font-bold rounded border ${PRICING_BADGE_STYLES.paid}`}
-              >
-                {routingMode === "paid_enabled" && catalog?.policy.paidOptInConfirmed
-                  ? "OPTED IN"
-                  : "BLOCKED (FREE-ONLY)"}
-              </span>
-            </div>
-            <select
-              value={grokModelDraft}
-              onChange={(e) => {
-                setGrokModelDraft(e.target.value);
-                void updateProviderConfig({ grokModel: e.target.value });
-              }}
-              className="mayra-input w-full px-3 py-2 text-xs"
-            >
-              {grokModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label} (Paid)
-                </option>
-              ))}
-            </select>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={grokKeyInput}
-                onChange={(e) => setGrokKeyInput(e.target.value)}
-                placeholder="Paste xai-... Grok key"
-                className="mayra-input flex-1 px-2.5 py-1.5 text-xs font-mono-tabular"
-              />
-              <button
-                type="button"
-                disabled={!grokKeyInput.trim() || savingConfig}
-                onClick={() => {
-                  const key = grokKeyInput.trim();
-                  setGrokKeyInput("");
-                  void updateProviderConfig({ grokKey: key }, "xAI Grok key encrypted & saved.");
-                }}
-                className="mayra-card px-2.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
-              >
-                Save Key
-              </button>
-              {statusMap.get("grok")?.configured && (
-                <button
-                  type="button"
-                  onClick={() => void updateProviderConfig({ grokKey: null }, "Removed xAI Grok key.")}
-                  className="mayra-card px-2 py-1.5 text-[11px] text-rose-400 cursor-pointer"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={routingMode !== "paid_enabled" || !catalog?.policy.paidOptInConfirmed}
-                onClick={() => void handleActivateProvider("grok", grokModelDraft)}
-                className={`flex-1 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50 ${
-                  provider === "grok" ? "mayra-accent-btn" : "mayra-card"
-                }`}
-              >
-                {provider === "grok" ? "Primary Active" : "Set Primary"}
-              </button>
-              <button
-                type="button"
-                onClick={() => void runServerProviderTest("grok", grokModelDraft)}
                 className="mayra-card px-3 py-1.5 text-xs cursor-pointer"
               >
                 Test
@@ -940,7 +746,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
               >
                 <option value="free">Free</option>
                 <option value="local">Local</option>
-                <option value="paid">Paid</option>
                 <option value="unknown">Unknown (Blocked in Free-Only)</option>
               </select>
             </div>
@@ -992,69 +797,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
         )}
       </div>
 
-      {/* AI Task Cost Tracker (Free vs Paid Transparency) */}
-      {costSummary && (
-        <div className="mayra-card p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h4 className="text-sm font-bold" style={{ color: "var(--m-accent)" }}>
-                AI Usage &amp; Estimated Cost Tracker
-              </h4>
-              <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
-                {costSummary.note}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void fetchCostSummary()}
-                className="mayra-panel px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
-              >
-                Refresh
-              </button>
-              {costSummary.totalCalls > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void handleResetCosts()}
-                  className="mayra-panel px-2.5 py-1 text-[11px] text-rose-300 font-semibold cursor-pointer"
-                >
-                  Reset Ledger
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-            <div className="mayra-panel p-2.5">
-              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>Today (Est.)</div>
-              <div className="font-mono-tabular font-bold text-sm">${costSummary.todayCostUsd.toFixed(4)}</div>
-            </div>
-            <div className="mayra-panel p-2.5">
-              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>This Month (Est.)</div>
-              <div className="font-mono-tabular font-bold text-sm">${costSummary.monthCostUsd.toFixed(4)}</div>
-            </div>
-            <div className="mayra-panel p-2.5">
-              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>Calls (Free / Paid)</div>
-              <div className="font-mono-tabular font-bold text-sm">{costSummary.freeCalls} / {costSummary.paidCalls}</div>
-            </div>
-            <div className="mayra-panel p-2.5">
-              <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>Free Fallbacks</div>
-              <div className="font-mono-tabular font-bold text-sm">{costSummary.fallbackCount}</div>
-            </div>
-          </div>
-
-          {costSummary.byProvider.length > 0 && (
-            <div className="flex flex-wrap gap-2 text-[11px]">
-              {costSummary.byProvider.map((p) => (
-                <span key={p.providerId} className="mayra-panel px-2.5 py-1 font-mono-tabular">
-                  {p.providerId}: {p.calls} call(s) · {Math.round(p.tokens / 1000 * 10) / 10}k tok · ${p.estimatedUsd.toFixed(4)}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Filterable Model Catalog Table */}
       <div className="mayra-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1083,7 +825,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
               <option value="gemini">Gemini</option>
               <option value="groq">Groq</option>
               <option value="openrouter">OpenRouter</option>
-              <option value="grok">xAI Grok</option>
               <option value="ollama">Ollama</option>
               <option value="custom_openai">Custom</option>
             </select>
@@ -1095,7 +836,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
               <option value="all">All Tiers</option>
               <option value="free">Free</option>
               <option value="local">Local</option>
-              <option value="paid">Paid</option>
               <option value="unknown">Unknown</option>
             </select>
           </div>
@@ -1145,7 +885,6 @@ export const ProviderManagerPanel: React.FC<ProviderManagerPanelProps> = ({
                         if (entry.providerId === "gemini") onSelectGeminiModel(entry.id);
                         if (entry.providerId === "groq") onSelectGroqModel(entry.id);
                         if (entry.providerId === "openrouter") setOpenrouterModelDraft(entry.id);
-                        if (entry.providerId === "grok") setGrokModelDraft(entry.id);
                         if (entry.providerId === "ollama") setOllamaModelDraft(entry.id);
                         void handleActivateProvider(entry.providerId, entry.id);
                       }}

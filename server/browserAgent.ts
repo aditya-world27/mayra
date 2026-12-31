@@ -93,51 +93,22 @@ export async function runPlaywrightBrowseAction(params: {
   if (!check.valid || !check.url) {
     return { ok: false, status: "invalid_url", error: check.error };
   }
-
-  try {
-    const modName = "playwright";
-    const pw = (await import(/* @vite-ignore */ modName).catch(() => null)) as {
-      chromium?: {
-        launch: (opts: { headless: boolean }) => Promise<{
-          newPage: () => Promise<{
-            goto: (u: string, o?: Record<string, unknown>) => Promise<void>;
-            click: (s: string, o?: Record<string, unknown>) => Promise<void>;
-            title: () => Promise<string>;
-            innerText: (s: string) => Promise<string>;
-          }>;
-          close: () => Promise<void>;
-        }>;
-      };
-    } | null;
-
-    if (!pw?.chromium) {
-      return {
-        ok: false,
-        status: "environment_restricted",
-        error: "Playwright Chromium binary is not installed on this host (using HTTP Webpage Reader instead).",
-      };
-    }
-
-    const browser = await pw.chromium.launch({ headless: true });
-    try {
-      const page = await browser.newPage();
-      await page.goto(check.url.toString(), { timeout: 12000, waitUntil: "domcontentloaded" });
-      if (params.clickSelector) {
-        await page.click(params.clickSelector, { timeout: 4000 });
-      }
-      const title = await page.title();
-      const excerpt = (await page.innerText("body")).slice(0, 6000);
-      return { ok: true, status: "verified", title, excerpt };
-    } finally {
-      await browser.close();
-    }
-  } catch (err: unknown) {
+  if (params.clickSelector) {
     return {
       ok: false,
       status: "environment_restricted",
-      error: err instanceof Error ? err.message : String(err),
+      error:
+        "Interactive browser clicks are consolidated in desktop-helper (/browser_task). Use the local desktop helper for Playwright actions.",
     };
   }
+  const readRes = await fetchAndReadWebpage(params.url, params.permChecker);
+  return {
+    ok: readRes.ok,
+    status: readRes.status,
+    title: readRes.title,
+    excerpt: readRes.excerpt,
+    error: readRes.error,
+  };
 }
 
 export async function fetchAndReadWebpage(

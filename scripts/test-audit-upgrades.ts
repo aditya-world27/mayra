@@ -3,12 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import {
-  estimateCompletionCostUsd,
-  getProviderCostSummary,
-  recordProviderCost,
-  resetProviderCostLedger,
-} from "../server/providerCostTracker.ts";
+import { enforceRoutingPolicy } from "../server/providerManager.ts";
 import {
   diffFileSnapshots,
   searchLocalKnowledge,
@@ -23,62 +18,13 @@ import { getFeatureRegistry, getFeatureRegistrySummary } from "../src/lib/featur
 
 console.log("=== MAYRA AI Audit & A–J Upgrades Verification Suite ===");
 
-// 1. Provider Cost Tracker (Feature H)
-resetProviderCostLedger();
-assert.equal(
-  estimateCompletionCostUsd({
-    providerId: "gemini",
-    modelId: "gemini-3.5-flash-lite",
-    pricingTier: "free",
-    promptTokens: 10000,
-    completionTokens: 2000,
-  }),
-  0
-);
-assert.equal(
-  estimateCompletionCostUsd({
-    providerId: "ollama",
-    modelId: "llama3.2:3b",
-    pricingTier: "local",
-    promptTokens: 10000,
-    completionTokens: 2000,
-  }),
-  0
-);
-const grokCost = estimateCompletionCostUsd({
-  providerId: "grok",
-  modelId: "grok-3",
-  pricingTier: "paid",
-  promptTokens: 1000,
-  completionTokens: 1000,
-});
-assert.ok(grokCost > 0, "Expected positive USD estimate for paid grok-3");
-
-recordProviderCost({
-  providerId: "gemini",
-  modelId: "gemini-3.5-flash-lite",
-  pricingTier: "free",
-  promptTokens: 400,
-  completionTokens: 200,
-  fallbackFrom: "grok",
-});
-recordProviderCost({
-  providerId: "grok",
-  modelId: "grok-3",
-  pricingTier: "paid",
-  promptTokens: 1000,
-  completionTokens: 1000,
-});
-const summary = getProviderCostSummary(10);
-assert.equal(summary.totalCalls, 2);
-assert.equal(summary.freeCalls, 1);
-assert.equal(summary.paidCalls, 1);
-assert.equal(summary.fallbackCount, 1);
-assert.ok(summary.allTimeCostUsd > 0);
-assert.ok(!JSON.stringify(summary).includes("AIza"), "No keys should ever exist in cost ledger");
-resetProviderCostLedger();
-assert.equal(getProviderCostSummary(5).totalCalls, 0);
-console.log("[PASS] 1. Provider Cost Tracker (free=$0, paid USD, fallback count, reset)");
+// 1. Free-First Routing Enforcement (no paid providers or cost tracking)
+assert.equal(enforceRoutingPolicy({ routingMode: "free_only", providerId: "gemini", pricingTier: "free" }).allowed, true);
+assert.equal(enforceRoutingPolicy({ routingMode: "free_only", providerId: "ollama", pricingTier: "local" }).allowed, true);
+assert.equal(enforceRoutingPolicy({ routingMode: "free_only", providerId: "custom_openai", pricingTier: "unknown" }).allowed, false);
+assert.equal(enforceRoutingPolicy({ routingMode: "local_only", providerId: "gemini", pricingTier: "free" }).allowed, false);
+assert.equal(enforceRoutingPolicy({ routingMode: "local_only", providerId: "ollama", pricingTier: "local" }).allowed, true);
+console.log("[PASS] 1. Strictly Free-First Routing Policy (free_only & local_only)");
 
 // 2. Local Knowledge Search — Offline TF-IDF (Feature D)
 const docs = [
@@ -165,13 +111,11 @@ const recs = generatePredictiveRecommendations({
   diskFreeGb: 4.1,
   memUsedPct: 91,
   cpuLoadPct: 94,
-  paidCostUsdToday: 1.5,
 });
 assert.ok(recs.some((r) => r.id === "rec-disk-pressure"));
 assert.ok(recs.some((r) => r.id === "rec-ram-pressure"));
 assert.ok(recs.some((r) => r.id === "rec-cpu-pressure"));
-assert.ok(recs.some((r) => r.id === "rec-cost-alert"));
-console.log("[PASS] 7. System Health Recommendations (disk, RAM, CPU, cost alerts)");
+console.log("[PASS] 7. System Health Recommendations (disk, RAM, CPU alerts)");
 
 // 8. Feature Registry Integrity
 const entries = getFeatureRegistry({ helperConnected: true, geminiConfigured: true });
@@ -182,7 +126,7 @@ for (const e of entries) {
 }
 const regSummary = getFeatureRegistrySummary(entries);
 assert.ok(regSummary.total >= 100, `Expected >= 100 entries, got ${regSummary.total}`);
-assert.ok(ids.has("adv_a_rollback") && ids.has("adv_h_cost_tracker") && ids.has("adv_j_task_report"));
+assert.ok(ids.has("adv_a_rollback") && ids.has("adv_j_task_report") && !ids.has("adv_h_cost_tracker"));
 console.log(`[PASS] 8. Feature Registry Integrity (${regSummary.total} unique features, ${regSummary.verified} verified, ${regSummary.helperRequired} helper_required, ${regSummary.untested} untested)`);
 
 console.log("\nALL 8 AUDIT & A–J UPGRADE VERIFICATION TESTS PASSED.");

@@ -36,8 +36,48 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
 }) => {
   const [scareVisible, setScareVisible] = useState(false);
   const [localScareNonce, setLocalScareNonce] = useState(0);
+  const [intensity, setIntensity] = useState<"mild" | "spooky" | "intense">("spooky");
+  const [autoStopMins, setAutoStopMins] = useState<number>(0); // 0 = off
+  const [remainingSec, setRemainingSec] = useState<number>(0);
 
   const effectiveScareTrigger = scareTrigger + localScareNonce;
+
+  useEffect(() => {
+    if (!active || autoStopMins <= 0) {
+      setRemainingSec(0);
+      return;
+    }
+    setRemainingSec(autoStopMins * 60);
+    const tick = window.setInterval(() => {
+      setRemainingSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(tick);
+          onExitHunter?.();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [active, autoStopMins, onExitHunter]);
+
+  // Safe random ambient events (disabled on mild; respects jumpscareOff & volumeLimit)
+  useEffect(() => {
+    if (!active || intensity === "mild") return;
+    const intervalMs = intensity === "intense" ? 28000 : 52000;
+    const timer = window.setInterval(() => {
+      if (Math.random() < 0.45) {
+        if (intensity === "intense" && !jumpscareOff && Math.random() < 0.4) {
+          playJumpscareSound(Math.min(0.95, volumeLimit));
+          playHorrorScream(Math.min(0.8, volumeLimit * 0.9));
+          setLocalScareNonce((n) => n + 1);
+        } else {
+          playCreepyLaughter(Math.min(0.85, volumeLimit * 0.85));
+        }
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [active, intensity, jumpscareOff, volumeLimit]);
 
   useEffect(() => {
     if (!active || jumpscareOff || effectiveScareTrigger <= 0) {
@@ -147,9 +187,31 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           <span className="hunter-eye hunter-eye-red" />
         </div>
 
+        {/* Subtle animated local SVG ghost/shadow silhouette (edge-only, zero lag) */}
+        <svg
+          className="fixed bottom-12 right-6 w-28 h-40 pointer-events-none"
+          style={{
+            opacity: intensity === "mild" ? 0.12 : intensity === "spooky" ? 0.22 : 0.34,
+            animation: "hunterGhostFloat 5.5s ease-in-out infinite",
+          }}
+          viewBox="0 0 120 180"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M60 12C31 12 18 35 18 68v86c10-12 18-12 24 0 8-14 14-14 18 0 6-12 12-12 20 0 8-12 14-12 22 0V68c0-33-13-56-42-56Z"
+            fill="rgba(18,4,10,0.85)"
+            stroke="rgba(244,63,94,0.38)"
+            strokeWidth="1.5"
+          />
+          <ellipse cx="44" cy="64" rx="5.5" ry="7.5" fill="#fb7185" />
+          <ellipse cx="76" cy="64" rx="5.5" ry="7.5" fill="#fb7185" />
+          <ellipse cx="60" cy="88" rx="8" ry="11" fill="rgba(0,0,0,0.72)" />
+        </svg>
+
         {/* Gentle subtle glitch line only when reduceFlashing is OFF (never hides buttons) */}
         {!reduceFlashing && (
-          <div className="hunter-glitch-bar" style={{ opacity: 0.25 }} />
+          <div className="hunter-glitch-bar" style={{ opacity: intensity === "intense" ? 0.38 : 0.2 }} />
         )}
       </div>
 
@@ -180,6 +242,10 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           52% { opacity: 0.92; transform: scale(1.04) rotate(-0.8deg); filter: contrast(1.65) brightness(0.9); }
           100% { opacity: 0; transform: scale(0.88) rotate(0deg); filter: contrast(1.2) brightness(0.5); }
         }
+        @keyframes hunterGhostFloat {
+          0%, 100% { transform: translateY(0px) rotate(-1.5deg); }
+          50% { transform: translateY(-10px) rotate(1.5deg); }
+        }
       `}</style>
 
       {/* Compact Floating Hunter Safety & Instant Exit Controls */}
@@ -203,6 +269,32 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           />
           <span className="tabular-nums w-8">{Math.round(volumeLimit * 100)}%</span>
         </label>
+        <select
+          value={intensity}
+          onChange={(e) => setIntensity(e.target.value as "mild" | "spooky" | "intense")}
+          className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
+          aria-label="Hunter Mode intensity"
+        >
+          <option value="mild">Mild</option>
+          <option value="spooky">Spooky</option>
+          <option value="intense">Intense</option>
+        </select>
+        <select
+          value={autoStopMins}
+          onChange={(e) => setAutoStopMins(Number(e.target.value))}
+          className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
+          aria-label="Auto-stop timer"
+        >
+          <option value={0}>Timer: Off</option>
+          <option value={5}>Stop: 5m</option>
+          <option value={15}>Stop: 15m</option>
+          <option value={30}>Stop: 30m</option>
+        </select>
+        {remainingSec > 0 && (
+          <span className="text-[10px] font-mono-tabular text-amber-300">
+            {Math.floor(remainingSec / 60)}:{String(remainingSec % 60).padStart(2, "0")}
+          </span>
+        )}
         <button
           type="button"
           onClick={() => onToggleJumpscareOff?.()}

@@ -7,7 +7,6 @@ import { GoogleGenAI } from "@google/genai";
 import { db } from "../src/db/index.ts";
 import { userSettings } from "../src/db/schema.ts";
 import { decryptSecret, encryptSecret, maskApiKey } from "./security.ts";
-import { estimateTokens, recordProviderCost } from "./providerCostTracker.ts";
 import type {
   AiProviderId,
   CustomOpenAiProviderConfig,
@@ -24,14 +23,11 @@ import type {
 export interface StoredProviderVault {
   routingMode: RoutingMode;
   selectionMode: SelectionMode;
-  paidOptInConfirmed: boolean;
   activeProviderId: AiProviderId;
   activeModelId: string;
   ollamaBaseUrl: string;
   ollamaModel: string;
   openrouterModel: string;
-  grokModel: string;
-  grokKey?: string;
   openrouterKey?: string;
   customOpenAi: CustomOpenAiProviderConfig & { apiKey?: string };
 }
@@ -51,14 +47,11 @@ export function createDefaultProviderVault(): StoredProviderVault {
   return {
     routingMode: "free_only",
     selectionMode: "manual",
-    paidOptInConfirmed: false,
     activeProviderId: "gemini",
     activeModelId: "gemini-3.5-flash-lite",
     ollamaBaseUrl: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434",
     ollamaModel: "llama3.2:3b",
     openrouterModel: "meta-llama/llama-3.3-70b-instruct:free",
-    grokModel: "grok-3-mini",
-    grokKey: process.env.GROK_API_KEY?.trim() || undefined,
     openrouterKey: process.env.OPENROUTER_API_KEY?.trim() || undefined,
     customOpenAi: { ...DEFAULT_CUSTOM_OPENAI_CONFIG },
   };
@@ -103,14 +96,10 @@ function mergeVault(raw?: Partial<StoredProviderVault> | null): StoredProviderVa
   return {
     ...base,
     ...raw,
-    routingMode:
-      raw.routingMode === "local_only" || raw.routingMode === "paid_enabled"
-        ? raw.routingMode
-        : "free_only",
+    routingMode: raw.routingMode === "local_only" ? "local_only" : "free_only",
     selectionMode: raw.selectionMode === "auto" ? "auto" : "manual",
-    paidOptInConfirmed: Boolean(raw.paidOptInConfirmed),
     activeProviderId: (
-      ["gemini", "groq", "grok", "openrouter", "ollama", "custom_openai"].includes(
+      ["gemini", "groq", "openrouter", "ollama", "custom_openai"].includes(
         String(raw.activeProviderId)
       )
         ? raw.activeProviderId
@@ -212,13 +201,11 @@ export function sanitizeVaultToPolicyState(vault: StoredProviderVault): Provider
   return {
     routingMode: vault.routingMode,
     selectionMode: vault.selectionMode,
-    paidOptInConfirmed: vault.paidOptInConfirmed,
     activeProviderId: vault.activeProviderId,
     activeModelId: vault.activeModelId,
     ollamaBaseUrl: vault.ollamaBaseUrl,
     ollamaModel: vault.ollamaModel,
     openrouterModel: vault.openrouterModel,
-    grokModel: vault.grokModel,
     customOpenAi: {
       label: vault.customOpenAi.label || "Custom OpenAI-Compatible",
       baseUrl: vault.customOpenAi.baseUrl || "",
@@ -307,12 +294,11 @@ export function validateCustomProviderUrl(rawUrl: string): {
 
 export function enforceRoutingPolicy(params: {
   routingMode: RoutingMode;
-  paidOptInConfirmed: boolean;
   providerId: AiProviderId;
   pricingTier: PricingTier;
   modelId?: string;
 }): { allowed: boolean; reason?: string } {
-  const { routingMode, paidOptInConfirmed, providerId, pricingTier, modelId } = params;
+  const { routingMode, providerId, pricingTier, modelId } = params;
   const label = modelId ? `${providerId}/${modelId}` : providerId;
 
   if (routingMode === "local_only") {
@@ -325,33 +311,13 @@ export function enforceRoutingPolicy(params: {
     };
   }
 
-  if (routingMode === "free_only") {
-    if (pricingTier === "free" || pricingTier === "local") {
-      return { allowed: true };
-    }
-    if (pricingTier === "paid") {
-      return {
-        allowed: false,
-        reason: `Blocked paid model "${label}" while Free-Only Safe Mode is active. Enable Paid Mode explicitly in Settings -> AI Providers if you choose to pay for API usage.`,
-      };
-    }
-    return {
-      allowed: false,
-      reason: `Blocked "${label}" because its pricing tier is unknown under Free-Only Safe Mode. Mark it Free/Local or explicitly enable Paid Mode.`,
-    };
-  }
-
-  if (routingMode === "paid_enabled") {
-    if ((pricingTier === "paid" || pricingTier === "unknown") && !paidOptInConfirmed) {
-      return {
-        allowed: false,
-        reason: `Paid provider "${label}" requires explicit opt-in confirmation in Settings -> AI Providers before sending requests.`,
-      };
-    }
+  if (pricingTier === "free" || pricingTier === "local") {
     return { allowed: true };
   }
-
-  return { allowed: true };
+  return {
+    allowed: false,
+    reason: `Blocked "${label}": MAYRA runs in strictly free-first mode and permits only free or local models.`,
+  };
 }
 
 export function getSystemResourceProfile(): SystemResourceProfile {
@@ -412,33 +378,6 @@ export function getSystemResourceProfile(): SystemResourceProfile {
   };
 }
 
-const STATIC_GROK_MODELS: Omit<ModelCatalogEntry, "available">[] = [
-  {
-    id: "grok-3-mini",
-    label: "Grok 3 Mini (xAI Paid)",
-    providerId: "grok",
-    providerLabel: "xAI Grok",
-    pricingTier: "paid",
-    contextWindow: 131072,
-    supportsTools: true,
-    supportsVision: false,
-    rateLimitNote: "xAI API credits required (paid)",
-    recommendedFor: "Fast paid reasoning (explicit opt-in only)",
-  },
-  {
-    id: "grok-3",
-    label: "Grok 3 (xAI Paid)",
-    providerId: "grok",
-    providerLabel: "xAI Grok",
-    pricingTier: "paid",
-    contextWindow: 131072,
-    supportsTools: true,
-    supportsVision: false,
-    rateLimitNote: "xAI API credits required (paid)",
-    recommendedFor: "Deep coding & analysis (explicit opt-in only)",
-  },
-];
-
 const CURATED_OPENROUTER_MODELS: Omit<ModelCatalogEntry, "available">[] = [
   {
     id: "meta-llama/llama-3.3-70b-instruct:free",
@@ -475,18 +414,6 @@ const CURATED_OPENROUTER_MODELS: Omit<ModelCatalogEntry, "available">[] = [
     supportsVision: true,
     rateLimitNote: "OpenRouter Free Tier",
     recommendedFor: "Free research & multimodal",
-  },
-  {
-    id: "anthropic/claude-3.5-sonnet",
-    label: "Claude 3.5 Sonnet (Paid)",
-    providerId: "openrouter",
-    providerLabel: "OpenRouter",
-    pricingTier: "paid",
-    contextWindow: 200000,
-    supportsTools: true,
-    supportsVision: true,
-    rateLimitNote: "OpenRouter pay-per-token",
-    recommendedFor: "Paid complex engineering (opt-in only)",
   },
 ];
 
@@ -569,7 +496,6 @@ async function fetchLiveOpenRouterCatalog(openrouterKey?: string): Promise<Omit<
     if (rawList.length === 0) return CURATED_OPENROUTER_MODELS;
 
     const freeOnes: Omit<ModelCatalogEntry, "available">[] = [];
-    const paidSample: Omit<ModelCatalogEntry, "available">[] = [];
 
     for (const item of rawList) {
       if (!item.id) continue;
@@ -578,39 +504,25 @@ async function fetchLiveOpenRouterCatalog(openrouterKey?: string): Promise<Omit<
       const isExplicitFree =
         item.id.endsWith(":free") ||
         (Number.isFinite(pPrompt) && Number.isFinite(pComp) && pPrompt === 0 && pComp === 0);
-      const pricingTier: PricingTier = isExplicitFree
-        ? "free"
-        : Number.isFinite(pPrompt) && pPrompt > 0
-          ? "paid"
-          : "unknown";
+      if (!isExplicitFree) continue;
       const entry: Omit<ModelCatalogEntry, "available"> = {
         id: item.id,
         label: item.name || item.id,
         providerId: "openrouter",
         providerLabel: "OpenRouter",
-        pricingTier,
+        pricingTier: "free",
         contextWindow: Number(item.context_length || 32768),
         supportsTools: Array.isArray(item.supported_parameters)
           ? item.supported_parameters.includes("tools")
-          : item.id.includes("llama") || item.id.includes("qwen") || item.id.includes("claude"),
+          : item.id.includes("llama") || item.id.includes("qwen"),
         supportsVision: Array.isArray(item.architecture?.input_modalities)
           ? item.architecture.input_modalities.includes("image")
           : false,
-        rateLimitNote: pricingTier === "free" ? "OpenRouter Free Tier" : "OpenRouter Paid API",
+        rateLimitNote: "OpenRouter Free Tier",
       };
-      if (pricingTier === "free") {
-        if (freeOnes.length < 18) freeOnes.push(entry);
-      } else if (pricingTier === "paid") {
-        if (
-          /claude-3\.5|gpt-4o|deepseek-r1|gemini-2\.5-pro|mistral-large/i.test(item.id) &&
-          paidSample.length < 6
-        ) {
-          paidSample.push(entry);
-        }
-      }
+      if (freeOnes.length < 24) freeOnes.push(entry);
     }
-    const merged = [...freeOnes, ...paidSample];
-    return merged.length > 0 ? merged : CURATED_OPENROUTER_MODELS;
+    return freeOnes.length > 0 ? freeOnes : CURATED_OPENROUTER_MODELS;
   } catch {
     return CURATED_OPENROUTER_MODELS;
   }
@@ -627,7 +539,6 @@ export async function buildProviderCatalog(params: {
 }): Promise<ProviderCatalogResponse> {
   const { vault, geminiModels, groqModels, geminiConfigured, geminiSource, groqConfigured, groqSource } = params;
   const effectiveOpenRouterKey = vault.openrouterKey || process.env.OPENROUTER_API_KEY?.trim() || "";
-  const effectiveGrokKey = vault.grokKey || process.env.GROK_API_KEY?.trim() || "";
 
   const [ollamaStatus, openRouterModels] = await Promise.all([
     detectOllamaDaemon(vault.ollamaBaseUrl),
@@ -672,13 +583,6 @@ export async function buildProviderCatalog(params: {
     models.push({
       ...m,
       available: Boolean(effectiveOpenRouterKey),
-    });
-  }
-
-  for (const m of STATIC_GROK_MODELS) {
-    models.push({
-      ...m,
-      available: Boolean(effectiveGrokKey),
     });
   }
 
@@ -732,7 +636,6 @@ export async function buildProviderCatalog(params: {
   const checkProvPolicy = (providerId: AiProviderId, defaultTier: PricingTier) =>
     enforceRoutingPolicy({
       routingMode: vault.routingMode,
-      paidOptInConfirmed: vault.paidOptInConfirmed,
       providerId,
       pricingTier: defaultTier,
     });
@@ -740,7 +643,6 @@ export async function buildProviderCatalog(params: {
   const geminiPol = checkProvPolicy("gemini", "free");
   const groqPol = checkProvPolicy("groq", "free");
   const orPol = checkProvPolicy("openrouter", "free");
-  const grokPol = checkProvPolicy("grok", "paid");
   const ollamaPol = checkProvPolicy("ollama", "local");
   const customPol = checkProvPolicy("custom_openai", vault.customOpenAi.pricingTier || "unknown");
 
@@ -781,19 +683,6 @@ export async function buildProviderCatalog(params: {
       maskedKey: effectiveOpenRouterKey ? maskApiKey(effectiveOpenRouterKey) : null,
       source: vault.openrouterKey ? "user_byok" : process.env.OPENROUTER_API_KEY ? "platform_env" : "none",
       modelCount: openRouterModels.length,
-    },
-    {
-      id: "grok",
-      label: "xAI Grok (Paid)",
-      kind: "cloud_paid",
-      defaultPricingTier: "paid",
-      configured: Boolean(effectiveGrokKey),
-      reachable: Boolean(effectiveGrokKey),
-      allowedByPolicy: grokPol.allowed,
-      policyReason: grokPol.reason,
-      maskedKey: effectiveGrokKey ? maskApiKey(effectiveGrokKey) : null,
-      source: vault.grokKey ? "user_byok" : process.env.GROK_API_KEY ? "platform_env" : "none",
-      modelCount: STATIC_GROK_MODELS.length,
     },
     {
       id: "ollama",
@@ -856,7 +745,6 @@ export interface ProviderCompletionOutput {
   modelUsed: string;
   latencyMs: number;
   pricingTier: PricingTier;
-  estimatedUsd?: number;
   fallbackFrom?: AiProviderId;
   fallbackReason?: string;
 }
@@ -868,9 +756,8 @@ export function resolveModelPricingTier(
 ): PricingTier {
   if (providerId === "ollama") return "local";
   if (providerId === "gemini" || providerId === "groq") return "free";
-  if (providerId === "grok") return "paid";
   if (providerId === "openrouter") {
-    return modelId.trim().endsWith(":free") ? "free" : "paid";
+    return modelId.trim().endsWith(":free") ? "free" : "unknown";
   }
   if (providerId === "custom_openai") {
     return vault.customOpenAi.pricingTier || "unknown";
@@ -965,106 +852,27 @@ export async function completeWithProviderManager(
       ? "gemini-3.5-flash-lite"
       : providerId === "groq"
         ? "llama-3.3-70b-versatile"
-        : providerId === "grok"
-          ? vault.grokModel || "grok-3-mini"
-          : providerId === "openrouter"
-            ? vault.openrouterModel || "meta-llama/llama-3.3-70b-instruct:free"
-            : providerId === "ollama"
-              ? vault.ollamaModel || "llama3.2:3b"
-              : vault.customOpenAi.modelId || "");
+        : providerId === "openrouter"
+          ? vault.openrouterModel || "meta-llama/llama-3.3-70b-instruct:free"
+          : providerId === "ollama"
+            ? vault.ollamaModel || "llama3.2:3b"
+            : vault.customOpenAi.modelId || "");
 
   const pricingTier = resolveModelPricingTier(providerId, chosenModel, vault);
   const policyCheck = enforceRoutingPolicy({
     routingMode: vault.routingMode,
-    paidOptInConfirmed: vault.paidOptInConfirmed,
     providerId,
     pricingTier,
     modelId: chosenModel,
   });
 
   if (!policyCheck.allowed) {
-    throw Object.assign(new Error(policyCheck.reason || "Blocked by routing policy."), {
+    throw Object.assign(new Error(policyCheck.reason || "Blocked by free-first routing policy."), {
       statusCode: 403,
     });
   }
 
-  const recordAndReturn = (
-    out: Omit<ProviderCompletionOutput, "estimatedUsd">,
-    endpoint = "/api/ai/complete"
-  ): ProviderCompletionOutput => {
-    const promptTokens = estimateTokens(`${input.systemInstruction || ""}\n${input.prompt}`);
-    const completionTokens = estimateTokens(out.text);
-    const ledger = recordProviderCost({
-      providerId: out.providerUsed,
-      modelId: out.modelUsed,
-      pricingTier: out.pricingTier,
-      endpoint,
-      promptTokens,
-      completionTokens,
-      fallbackFrom: out.fallbackFrom,
-    });
-    return { ...out, estimatedUsd: ledger.estimatedUsd };
-  };
-
-  const tryPaidFallback = async (reason: string): Promise<ProviderCompletionOutput | null> => {
-    if (pricingTier !== "paid") return null;
-    const gemKey = input.geminiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
-    const grqKey = input.groqKey?.trim() || process.env.GROQ_API_KEY?.trim();
-    const cleanReason = reason.slice(0, 180);
-    if (gemKey) {
-      const fbModel = "gemini-3.5-flash-lite";
-      const ai = new GoogleGenAI({ apiKey: gemKey, apiVersion: "v1beta" });
-      const resp = await ai.models.generateContent({
-        model: fbModel,
-        contents: [
-          ...(input.history || []).slice(-8).map((h) => ({
-            role: h.role === "user" ? "user" : "model",
-            parts: [{ text: h.content }],
-          })),
-          { role: "user", parts: [{ text: input.prompt }] },
-        ],
-        config: input.systemInstruction ? { systemInstruction: input.systemInstruction } : undefined,
-      });
-      const text = (resp.text || "").trim();
-      if (text) {
-        return recordAndReturn({
-          text,
-          providerUsed: "gemini",
-          modelUsed: fbModel,
-          latencyMs: Date.now() - started,
-          pricingTier: "free",
-          fallbackFrom: providerId,
-          fallbackReason: cleanReason,
-        });
-      }
-    }
-    if (grqKey) {
-      const fbModel = "llama-3.3-70b-versatile";
-      const text = await callOpenAiCompatibleEndpoint({
-        url: "https://api.groq.com/openai/v1/chat/completions",
-        apiKey: grqKey,
-        model: fbModel,
-        systemInstruction: input.systemInstruction,
-        prompt: input.prompt,
-        history: input.history,
-        temperature: input.temperature,
-        maxTokens: input.maxTokens,
-        providerName: "Groq",
-      });
-      if (text) {
-        return recordAndReturn({
-          text,
-          providerUsed: "groq",
-          modelUsed: fbModel,
-          latencyMs: Date.now() - started,
-          pricingTier: "free",
-          fallbackFrom: providerId,
-          fallbackReason: cleanReason,
-        });
-      }
-    }
-    return null;
-  };
+  const recordAndReturn = (out: ProviderCompletionOutput): ProviderCompletionOutput => out;
 
   try {
     if (providerId === "gemini") {
@@ -1145,31 +953,6 @@ export async function completeWithProviderManager(
       });
     }
 
-    if (providerId === "grok") {
-      const key = vault.grokKey?.trim() || process.env.GROK_API_KEY?.trim();
-      if (!key) {
-        throw new Error("xAI Grok API key missing. Add your Grok key in Settings -> AI Providers.");
-      }
-      const text = await callOpenAiCompatibleEndpoint({
-        url: "https://api.x.ai/v1/chat/completions",
-        apiKey: key,
-        model: chosenModel,
-        systemInstruction: input.systemInstruction,
-        prompt: input.prompt,
-        history: input.history,
-        temperature: input.temperature,
-        maxTokens: input.maxTokens,
-        providerName: "xAI Grok",
-      });
-      return recordAndReturn({
-        text,
-        providerUsed: "grok",
-        modelUsed: chosenModel,
-        latencyMs: Date.now() - started,
-        pricingTier: "paid",
-      });
-    }
-
     if (providerId === "ollama") {
       const status = await detectOllamaDaemon(vault.ollamaBaseUrl);
       if (!status.online) {
@@ -1229,15 +1012,6 @@ export async function completeWithProviderManager(
 
     throw new Error(`Unsupported provider: ${providerId}`);
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (pricingTier === "paid") {
-      try {
-        const fb = await tryPaidFallback(errMsg);
-        if (fb) return fb;
-      } catch {
-        // Re-throw original paid provider error if free fallback also fails
-      }
-    }
     throw err;
   }
 }

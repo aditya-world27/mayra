@@ -2062,6 +2062,7 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     if click_proc.returncode != 0:
         return {"ok": False, "error": click_proc.stderr.strip() or "xdotool click failed"}
 
+    _notify_visual_cursor(px, py, button=button, scroll_y=scroll_y)
     return {
         "ok": True,
         "x": px,
@@ -2072,6 +2073,224 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
         "clicks": clicks,
         "scroll_y": scroll_y,
     }
+
+
+def _notify_visual_cursor(px: int, py: int, button: str = "left", scroll_y: int = 0) -> None:
+    """Best-effort hook to existing visual_cursor/overlay modules; silent on headless hosts."""
+    if not os.environ.get("DISPLAY") and not IS_WINDOWS:
+        return
+    try:
+        from modules.cursor.cursor_controller import CursorController  # type: ignore
+        ctrl = getattr(_notify_visual_cursor, "_ctrl", None)
+        if ctrl is None:
+            ctrl = CursorController()
+            _notify_visual_cursor._ctrl = ctrl  # type: ignore[attr-defined]
+        if hasattr(ctrl, "move_to"):
+            ctrl.move_to(px, py)
+    except Exception:
+        pass
+
+
+def action_atspi_find(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Optional AT-SPI2 semantic accessibility tree lookup fallback (requires python3-pyatspi on Kali)."""
+    query = str(body.get("query") or body.get("label") or "").strip().lower()
+    role_filter = str(body.get("role") or "").strip().lower()
+    if not query:
+        return {"ok": False, "error": "query/label is required."}
+    try:
+        import pyatspi  # type: ignore
+    except Exception:
+        return {
+            "ok": False,
+            "helper_required": True,
+            "error": "pyatspi not installed (optional on Kali: sudo apt install python3-pyatspi gir1.2-atspi-2.0).",
+        }
+    matches: List[Dict[str, Any]] = []
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        for app in desktop:
+            if not app:
+                continue
+            stack = [app]
+            visited = 0
+            while stack and visited < 600 and len(matches) < 12:
+                node = stack.pop()
+                visited += 1
+                try:
+                    name = (node.name or "").strip()
+                    role = (node.getRoleName() or "").strip().lower()
+                    if name and query in name.lower() and (not role_filter or role_filter in role):
+                        comp = node.queryComponent()
+                        ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                        matches.append({
+                            "name": name,
+                            "role": role,
+                            "x": int(ext.x + ext.width // 2),
+                            "y": int(ext.y + ext.height // 2),
+                            "width": int(ext.width),
+                            "height": int(ext.height),
+                        })
+                    for i in range(min(node.childCount, 40)):
+                        child = node.getChildAtIndex(i)
+                        if child:
+                            stack.append(child)
+                except Exception:
+                    continue
+        return {"ok": True, "count": len(matches), "matches": matches}
+    except Exception as exc:
+        return {"ok": False, "error": f"AT-SPI lookup failed: {exc}"}
+
+
+def _helper_module_path() -> None:
+    helper_root = str(Path(__file__).resolve().parent)
+    if helper_root not in sys.path:
+        sys.path.insert(0, helper_root)
+
+
+def action_db_memories_save(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.storage_sqlite import get_store
+    try:
+        mem = get_store().upsert_memory(body)
+        return {"ok": True, "memory": mem}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def action_db_memories_delete(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.storage_sqlite import get_store
+    mid = str(body.get("id") or "").strip()
+    if not mid:
+        return {"ok": False, "error": "Memory id is required."}
+    return {"ok": get_store().delete_memory(mid), "id": mid}
+
+
+def action_db_memories_approve(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.storage_sqlite import get_store
+    mid = str(body.get("id") or "").strip()
+    if not mid:
+        return {"ok": False, "error": "Memory id is required."}
+    mem = get_store().approve_memory(mid, bool(body.get("approved", True)))
+    return {"ok": mem is not None, "memory": mem}
+
+
+def action_db_memories_search(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.storage_sqlite import get_store
+    q = str(body.get("query") or "").strip()
+    limit = int(body.get("limit") or 8)
+    hits = get_store().search_memories(q, limit=limit)
+    return {"ok": True, "count": len(hits), "results": hits}
+
+
+def action_db_routines_save(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.storage_sqlite import get_store
+    try:
+        return {"ok": True, "routine": get_store().upsert_routine(body)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def action_db_restore(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.storage_sqlite import get_store
+    payload = body.get("backup") if isinstance(body.get("backup"), dict) else body
+    merge = bool(body.get("merge", True))
+    try:
+        return get_store().import_backup(payload, merge=merge)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def action_xfce_wallpaper(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.xfce_settings import set_wallpaper
+    return set_wallpaper(str(body.get("path") or body.get("image_path") or ""))
+
+
+def action_xfce_setting_get(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.xfce_settings import get_xfce_setting
+    return get_xfce_setting(str(body.get("key") or ""))
+
+
+def action_xfce_setting_set(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.xfce_settings import set_xfce_setting
+    return set_xfce_setting(str(body.get("key") or ""), body.get("value"))
+
+
+def action_tutor_attempt(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.linux_tutor import analyze_attempt
+    return analyze_attempt(
+        user_command=str(body.get("user_command") or ""),
+        expected_command=str(body.get("expected_command") or ""),
+        command_id=str(body.get("command_id") or ""),
+        safety_tier=str(body.get("safety_tier") or "safe"),
+        session_id=str(body.get("session_id") or ""),
+        run_safe_check=bool(body.get("run_safe_check", False)),
+    )
+
+
+def action_focus_start(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.focus_mode import get_focus_controller
+    return get_focus_controller().start(
+        mode_name=str(body.get("mode_name") or "Deep Study"),
+        allowlist=list(body.get("allowlist") or []),
+        poll_seconds=float(body.get("poll_seconds") or 3.0),
+        launch_apps=list(body.get("launch_apps") or []),
+    )
+
+
+def action_focus_stop(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.focus_mode import get_focus_controller
+    return get_focus_controller().stop(
+        exit_reason=str(body.get("reason") or "user_stopped"),
+        emergency=bool(body.get("emergency", False)),
+    )
+
+
+def action_focus_override(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.focus_mode import get_focus_controller
+    return get_focus_controller().add_override(
+        app_keyword=str(body.get("app_keyword") or ""),
+        minutes=int(body.get("minutes") or 10),
+        reason=str(body.get("reason") or "Temporary user override"),
+    )
+
+
+def action_focus_emergency_exit(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.focus_mode import get_focus_controller
+    return get_focus_controller().stop(
+        exit_reason=str(body.get("reason") or "emergency_exit"),
+        emergency=True,
+    )
+
+
+def action_repair_scan(_body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.self_repair import ALLOWED_REPAIRS, scan_kali_tools
+    from modules.storage_sqlite import get_store
+    return {
+        "ok": True,
+        "tools": scan_kali_tools(),
+        "sqlite": get_store().integrity_check(),
+        "allowed_repairs": ALLOWED_REPAIRS,
+    }
+
+
+def action_repair_run(body: Dict[str, Any]) -> Dict[str, Any]:
+    _helper_module_path()
+    from modules.self_repair import run_safe_repair
+    return run_safe_repair(str(body.get("action") or ""))
 
 
 def _parse_int_safe(val: Any, default: int) -> int:
@@ -4017,6 +4236,23 @@ ENDPOINT_TIERS: Dict[str, int] = {
     "/run_shell": 2,
     "/system_power": 2,
     "/lock_screen": 1,
+    "/atspi/find": 0,
+    "/db/memories/save": 1,
+    "/db/memories/delete": 1,
+    "/db/memories/approve": 1,
+    "/db/memories/search": 0,
+    "/db/routines/save": 1,
+    "/db/restore": 2,
+    "/xfce/wallpaper": 1,
+    "/xfce/setting/get": 0,
+    "/xfce/setting/set": 1,
+    "/tutor/attempt": 0,
+    "/focus/start": 1,
+    "/focus/stop": 0,
+    "/focus/override": 1,
+    "/focus/emergency_exit": 0,
+    "/repair/scan": 0,
+    "/repair/run": 1,
 }
 
 FILE_TYPE_CATEGORIES: Dict[str, List[str]] = {
@@ -5637,6 +5873,23 @@ ACTION_HANDLERS = {
     "/run_shell": action_run_shell,
     "/system_power": action_system_power,
     "/lock_screen": action_lock_screen,
+    "/atspi/find": action_atspi_find,
+    "/db/memories/save": action_db_memories_save,
+    "/db/memories/delete": action_db_memories_delete,
+    "/db/memories/approve": action_db_memories_approve,
+    "/db/memories/search": action_db_memories_search,
+    "/db/routines/save": action_db_routines_save,
+    "/db/restore": action_db_restore,
+    "/xfce/wallpaper": action_xfce_wallpaper,
+    "/xfce/setting/get": action_xfce_setting_get,
+    "/xfce/setting/set": action_xfce_setting_set,
+    "/tutor/attempt": action_tutor_attempt,
+    "/focus/start": action_focus_start,
+    "/focus/stop": action_focus_stop,
+    "/focus/override": action_focus_override,
+    "/focus/emergency_exit": action_focus_emergency_exit,
+    "/repair/scan": action_repair_scan,
+    "/repair/run": action_repair_run,
 }
 
 
@@ -5826,6 +6079,35 @@ def make_handler(
                 try:
                     res = action_list_windows({})
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            if path in ("/db/health", "/db/memories", "/db/routines", "/db/backup", "/tutor/progress", "/focus/status", "/repair/scan"):
+                if self._check_token() is not True:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"})
+                    return
+                try:
+                    _helper_module_path()
+                    from modules.storage_sqlite import get_store
+                    if path == "/db/health":
+                        self._send_json(HTTPStatus.OK, get_store().integrity_check())
+                    elif path == "/db/memories":
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                        cat = (qs.get("category") or [None])[0]
+                        self._send_json(HTTPStatus.OK, {"ok": True, "memories": get_store().list_memories(category=cat)})
+                    elif path == "/db/routines":
+                        self._send_json(HTTPStatus.OK, {"ok": True, "routines": get_store().list_routines()})
+                    elif path == "/db/backup":
+                        self._send_json(HTTPStatus.OK, {"ok": True, "backup": get_store().export_backup()})
+                    elif path == "/tutor/progress":
+                        from modules.linux_tutor import get_tutor_progress
+                        self._send_json(HTTPStatus.OK, get_tutor_progress())
+                    elif path == "/focus/status":
+                        from modules.focus_mode import get_focus_controller
+                        self._send_json(HTTPStatus.OK, get_focus_controller().status())
+                    elif path == "/repair/scan":
+                        self._send_json(HTTPStatus.OK, action_repair_scan({}))
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                 return

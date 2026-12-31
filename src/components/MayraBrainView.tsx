@@ -26,6 +26,7 @@ import {
   type NoiseSensitivity,
 } from "../lib/mayraBrain";
 import { HumanVoiceActivityDetector, type VadFrameResult } from "../lib/voiceActivityDetector";
+import { LongTermMemoryPanel } from "./LongTermMemoryPanel";
 
 interface MayraBrainViewProps {
   aiName: string;
@@ -552,6 +553,8 @@ export const MayraBrainView: React.FC<MayraBrainViewProps> = ({
           </button>
         </div>
       </div>
+
+      <LongTermMemoryPanel />
     </div>
   );
 };

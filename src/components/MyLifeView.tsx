@@ -15,6 +15,7 @@ import {
   Check,
   X,
   FileJson,
+  Focus,
 } from "lucide-react";
 import {
   DailyRoutineTask,
@@ -23,6 +24,7 @@ import {
   RoadmapMilestone,
 } from "../types/mayra";
 import { JsonImportExportModal } from "./JsonImportExportModal";
+import { FocusModePanel } from "./FocusModePanel";
 
 interface MyLifeViewProps {
   sectionMode?: "myday" | "goals" | "all";
@@ -31,7 +33,7 @@ interface MyLifeViewProps {
   onAskMayraReport: (period: "daily" | "weekly" | "monthly", summaryPrompt: string) => void;
 }
 
-type MyLifeTab = "routine" | "goals" | "roadmap" | "reports";
+type MyLifeTab = "routine" | "focus" | "goals" | "roadmap" | "reports";
 
 function todayIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
@@ -60,7 +62,7 @@ export const MyLifeView: React.FC<MyLifeViewProps> = ({
 
   useEffect(() => {
     if (sectionMode === "myday") {
-      setTab((prev) => (prev === "routine" || prev === "reports" ? prev : "routine"));
+      setTab((prev) => (prev === "routine" || prev === "focus" || prev === "reports" ? prev : "routine"));
     } else if (sectionMode === "goals") {
       setTab((prev) => (prev === "goals" || prev === "roadmap" ? prev : "goals"));
     }
@@ -304,6 +306,7 @@ export const MyLifeView: React.FC<MyLifeViewProps> = ({
         {(
           [
             { id: "routine", label: "Daily Routine & Reminders", icon: CalendarCheck, modes: ["myday", "all"] },
+            { id: "focus", label: "Focus Mode (XFCE)", icon: Focus, modes: ["myday", "all"] },
             { id: "reports", label: "Daily / Weekly Reports", icon: BarChart3, modes: ["myday", "all"] },
             { id: "goals", label: "Personal & Career Goals", icon: Target, modes: ["goals", "all"] },
             { id: "roadmap", label: "Career Roadmap & Milestones", icon: MapIcon, modes: ["goals", "all"] },
@@ -526,6 +529,9 @@ export const MyLifeView: React.FC<MyLifeViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* TAB 1B: KALI XFCE FOCUS MODE */}
+      {tab === "focus" && <FocusModePanel />}
 
       {/* TAB 2: MY GOALS */}
       {tab === "goals" && (
