@@ -15,8 +15,10 @@ PyQt6>=6.6.0
 opencv-python-headless>=4.8.0
 pytesseract>=0.3.10
 
+# Browser Control (installed by default via desktop-helper/install.sh)
+playwright>=1.40.0
+
 # Strictly Optional Extras (install only if needed)
 # pyautogui>=0.9.54
 # pynvml>=11.5.0
 # openwakeword>=0.6.0
-# playwright>=1.40.0

@@ -22,7 +22,9 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import re
+from concurrent.futures import Future
 import secrets
 import shlex
 import shutil
@@ -48,6 +50,7 @@ CONFIG_DIR = Path.home() / ".config" / "mayra"
 DATA_DIR = Path.home() / ".local" / "share" / "mayra"
 MODELS_DIR = DATA_DIR / "models"
 ORB_PROFILE_DIR = DATA_DIR / "orb-profile"
+BROWSER_PROFILE_DIR = DATA_DIR / "browser-profile"
 TRASH_DIR = DATA_DIR / "trash"
 TOKEN_FILE = CONFIG_DIR / "token"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -1091,66 +1094,73 @@ def resolve_youtube_watch_url(query: str) -> Optional[str]:
     return None
 
 
-def _play_youtube_in_playwright_tab(target_url: str, timeout_ms: int = 12000) -> Optional[Dict[str, Any]]:
-    """Navigates the active Playwright browser tab to target_url and verifies video playback started."""
+def _play_youtube_in_playwright_tab(target_url: str, timeout_ms: int = 12000) -> Dict[str, Any]:
+    """Navigates the active Playwright browser tab to target_url on the dedicated worker thread and verifies video playback started."""
     if not BROWSER_SESSION.is_available():
-        return None
-    try:
-        with BROWSER_SESSION._lock:
-            page, pages = BROWSER_SESSION._ensure_open(headless=False)
-            page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            try:
-                page.wait_for_selector("video", timeout=6000)
-            except Exception:
-                pass
-            play_state = page.evaluate("""async () => {
-              const v = document.querySelector('video');
-              if (!v) return { hasVideo: false, playing: false, paused: true, title: document.title, url: location.href };
-              try {
-                if (v.paused) {
-                  await v.play().catch(() => {});
-                }
-              } catch (e) {}
-              const t0 = v.currentTime || 0;
-              await new Promise((r) => setTimeout(r, 700));
-              const t1 = v.currentTime || 0;
-              const playing = !v.paused && (t1 > t0 || v.readyState >= 2);
-              return {
-                hasVideo: true,
-                playing,
-                paused: Boolean(v.paused),
-                currentTime: Number(t1.toFixed(2)),
-                title: document.title,
-                url: location.href,
-              };
-            }""")
-            verified_playing = bool(play_state.get("playing"))
-            return {
-                "ok": True,
-                "engine": "playwright",
-                "reused_active_tab": len(pages) >= 1,
-                "tab_count": len(pages),
-                "url": play_state.get("url") or target_url,
-                "title": play_state.get("title") or "",
-                "direct_play": bool(play_state.get("hasVideo")),
-                "verified_playback": verified_playing,
-                "paused": bool(play_state.get("paused", True)),
-                "currentTime": play_state.get("currentTime", 0),
-                **(
-                    {}
-                    if verified_playing
-                    else {
-                        "note": (
-                            "Video element found but playback did not advance (may be paused, blocked by autoplay policy, or showing an ad/consent dialog)."
-                            if play_state.get("hasVideo")
-                            else "Page opened, but no <video> element was detected on the page."
-                        )
-                    }
-                ),
+        return {
+            "ok": False,
+            "engine": "playwright",
+            "error": "Playwright is not installed in the helper venv. Run desktop-helper/install.sh or install playwright + chromium.",
+        }
+
+    def _op(session: _PlaywrightBrowserSession) -> Dict[str, Any]:
+        page, pages = session._ensure_open(headless=False)
+        page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        try:
+            page.wait_for_selector("video", timeout=6000)
+        except Exception:
+            pass
+        play_state = page.evaluate("""async () => {
+          const v = document.querySelector('video');
+          if (!v) return { hasVideo: false, playing: false, paused: true, title: document.title, url: location.href };
+          try {
+            if (v.paused) {
+              await v.play().catch(() => {});
             }
+          } catch (e) {}
+          const t0 = v.currentTime || 0;
+          await new Promise((r) => setTimeout(r, 700));
+          const t1 = v.currentTime || 0;
+          const playing = !v.paused && (t1 > t0 || v.readyState >= 2);
+          return {
+            hasVideo: true,
+            playing,
+            paused: Boolean(v.paused),
+            currentTime: Number(t1.toFixed(2)),
+            title: document.title,
+            url: location.href,
+          };
+        }""")
+        verified_playing = bool(play_state.get("playing"))
+        return {
+            "ok": True,
+            "engine": "playwright",
+            "reused_active_tab": len(pages) >= 1,
+            "tab_count": len(pages),
+            "url": play_state.get("url") or target_url,
+            "title": play_state.get("title") or "",
+            "direct_play": bool(play_state.get("hasVideo")),
+            "verified_playback": verified_playing,
+            "paused": bool(play_state.get("paused", True)),
+            "currentTime": play_state.get("currentTime", 0),
+            **(
+                {}
+                if verified_playing
+                else {
+                    "note": (
+                        "Video element found but playback did not advance (may be paused, blocked by autoplay policy, or showing an ad/consent dialog)."
+                        if play_state.get("hasVideo")
+                        else "Page opened, but no <video> element was detected on the page."
+                    )
+                }
+            ),
+        }
+
+    try:
+        return BROWSER_SESSION.run(_op, timeout=max(10.0, (timeout_ms / 1000.0) + 12.0))
     except Exception as exc:
-        LOGGER.debug("Playwright YouTube active-tab playback unavailable: %s", exc)
-        return None
+        LOGGER.debug("Playwright YouTube active-tab playback failed: %s", exc)
+        return {"ok": False, "engine": "playwright", "error": f"Playwright YouTube playback failed: {exc}"}
 
 
 def action_web_search(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1172,8 +1182,7 @@ def action_web_search(body: Dict[str, Any]) -> Dict[str, Any]:
         # Prefer playing directly in the active Playwright browser tab with verified <video> playback
         if autoplay_requested and resolved_direct:
             pw_res = _play_youtube_in_playwright_tab(url)
-            if pw_res and pw_res.get("ok"):
-                return {**pw_res, "query": query}
+            return {**pw_res, "query": query, "url": pw_res.get("url") or url}
     else:
         url = f"https://www.google.com/search?q={encoded}"
 
@@ -2996,34 +3005,183 @@ def _fetch_html_read_only(url: str, timeout_sec: float = 12.0) -> Tuple[Optional
         return None, None
 
 
+_PLAYWRIGHT_MISSING_ERROR = (
+    "Playwright is not installed in the helper venv. "
+    "Run desktop-helper/install.sh or: ~/.local/share/mayra/venv/bin/pip install playwright "
+    "&& ~/.local/share/mayra/venv/bin/python -m playwright install chromium"
+)
+
+_SENSITIVE_ACTION_ELEMENT_RE = re.compile(
+    r"\b("
+    r"add\s+to\s+cart|add-to-cart|buy\s+now|checkout|place\s+order|proceed\s+to\s+pay|"
+    r"purchase|pay\s+now|make\s+payment|confirm\s+payment|payment|upi|net\s+banking|"
+    r"send\b|submit\s+order|delete|remove\s+account|deactivate|cancel\s+order|"
+    r"log\s*in|sign\s*in|sign\s*up|verify\s+otp|submit\s+otp|send\s+money|transfer\s+money"
+    r")\b",
+    re.I,
+)
+
+_CAPTCHA_PAGE_RE = re.compile(
+    r"\b(recaptcha|hcaptcha|cf-turnstile|turnstile|verify\s+you\s+are\s+human|"
+    r"i['’]?m\s+not\s+a\s+robot|enter\s+the\s+characters|security\s+check|captcha)\b",
+    re.I,
+)
+
+_OTP_PAGE_RE = re.compile(
+    r"\b(enter\s+otp|one[- ]time\s+password|verification\s+code|enter\s+the\s+code\s+sent|"
+    r"2-step\s+verification|two[- ]factor\s+authentication|verify\s+with\s+otp)\b",
+    re.I,
+)
+
+_MAX_CONSECUTIVE_BROWSER_FAILURES = 3
+
+
 class _PlaywrightBrowserSession:
-    """Thread-locked Playwright session supporting multi-tab workflows and clean timeouts."""
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    """Single-worker-thread Playwright session using launch_persistent_context.
+
+    Playwright's sync API binds greenlets to the exact OS thread that calls
+    sync_playwright().start(). Because ThreadingHTTPServer handles requests on
+    arbitrary threads, every Playwright call is marshaled onto one dedicated
+    daemon worker thread through a FIFO queue.
+    """
+
+    def __init__(self, profile_dir: Optional[Path] = None, playwright_factory: Optional[Any] = None) -> None:
+        self._profile_dir: Path = Path(profile_dir) if profile_dir is not None else BROWSER_PROFILE_DIR
+        self._playwright_factory: Optional[Any] = playwright_factory
+        self._start_lock = threading.Lock()
+        self._queue: "queue.Queue[Optional[Tuple[Any, Future[Any]]]]" = queue.Queue()
+        self._worker_thread: Optional[threading.Thread] = None
+        self._worker_thread_id: Optional[int] = None
         self._pw: Any = None
-        self._browser: Any = None
         self._context: Any = None
+        self._current_headless: Optional[bool] = None
         self._active_index: int = 0
         self._last_fingerprint: str = ""
+        # Observe / Act loop state (accessed on the dedicated worker thread)
+        self._observe_seq: int = 0
+        self._observed_elements: Dict[int, Dict[str, Any]] = {}
+        self._last_observe_url: str = ""
+        self._last_observe_fingerprint: str = ""
+        self._last_action_sig: Optional[Tuple[Any, ...]] = None
+        self._last_action_observe_id: int = -1
+        self._consecutive_failures: int = 0
+        self._last_failure_reason: str = ""
 
     def is_available(self) -> bool:
+        if self._playwright_factory is not None:
+            return True
         try:
-            import playwright  # type: ignore  # noqa: F401
+            import importlib.util
+            return importlib.util.find_spec("playwright") is not None
+        except Exception:
+            return False
+
+    def _ensure_worker_started(self) -> None:
+        with self._start_lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            ready = threading.Event()
+
+            def _worker_loop() -> None:
+                self._worker_thread_id = threading.get_ident()
+                ready.set()
+                while True:
+                    item = self._queue.get()
+                    if item is None:
+                        try:
+                            self._close_on_worker()
+                        finally:
+                            self._queue.task_done()
+                        break
+                    fn, fut = item
+                    if fut.cancelled():
+                        self._queue.task_done()
+                        continue
+                    try:
+                        result = fn(self)
+                        fut.set_result(result)
+                    except BaseException as exc:
+                        fut.set_exception(exc)
+                    finally:
+                        self._queue.task_done()
+                self._worker_thread_id = None
+
+            self._worker_thread = threading.Thread(
+                target=_worker_loop,
+                name="mayra-playwright-worker",
+                daemon=True,
+            )
+            self._worker_thread.start()
+            ready.wait(timeout=5.0)
+
+    def run(self, fn: Any, timeout: float = 35.0) -> Any:
+        """Executes fn(session) strictly on the single dedicated Playwright worker thread."""
+        if self._worker_thread_id is not None and threading.get_ident() == self._worker_thread_id:
+            return fn(self)
+        self._ensure_worker_started()
+        fut: Future[Any] = Future()
+        self._queue.put((fn, fut))
+        return fut.result(timeout=timeout)
+
+    def _context_is_alive(self) -> bool:
+        if self._context is None:
+            return False
+        try:
+            # Accessing .pages throws once a persistent context is closed
+            _ = self._context.pages
             return True
         except Exception:
             return False
 
     def _ensure_open(self, headless: bool = False) -> Tuple[Any, List[Any]]:
-        from playwright.sync_api import sync_playwright  # type: ignore
+        """Must ONLY be called on the dedicated Playwright worker thread."""
+        if self._worker_thread_id is not None and threading.get_ident() != self._worker_thread_id:
+            raise RuntimeError("Playwright cannot switch to a different thread")
+
         if self._pw is None:
-            self._pw = sync_playwright().start()
-        if self._browser is None or not self._browser.is_connected():
-            cfg = ensure_config()
-            use_headless = headless or (not IS_WINDOWS and not os.environ.get("DISPLAY") and not cfg.get("display"))
-            self._browser = self._pw.chromium.launch(headless=use_headless)
-            self._context = self._browser.new_context(viewport={"width": 1366, "height": 860})
-        if self._context is None:
-            self._context = self._browser.new_context(viewport={"width": 1366, "height": 860})
+            if self._playwright_factory is not None:
+                self._pw = self._playwright_factory().start()
+            else:
+                from playwright.sync_api import sync_playwright  # type: ignore
+                self._pw = sync_playwright().start()
+
+        cfg = ensure_config()
+        # Keep browser VISIBLE by default for user tasks. Only run headless if explicitly requested.
+        use_headless = bool(headless)
+        if not IS_WINDOWS and not use_headless:
+            env = gui_env(cfg)
+            if env.get("DISPLAY") and not os.environ.get("DISPLAY"):
+                os.environ["DISPLAY"] = env["DISPLAY"]
+            if env.get("XAUTHORITY") and not os.environ.get("XAUTHORITY"):
+                os.environ["XAUTHORITY"] = env["XAUTHORITY"]
+
+        if not self._context_is_alive() or (
+            self._current_headless is not None and self._current_headless != use_headless
+        ):
+            if self._context is not None:
+                try:
+                    self._context.close()
+                except Exception:
+                    pass
+                self._context = None
+            self._profile_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self._profile_dir, 0o700)
+            except OSError:
+                pass
+            launch_kwargs: Dict[str, Any] = {
+                "user_data_dir": str(self._profile_dir),
+                "headless": use_headless,
+                "viewport": {"width": 1366, "height": 860},
+            }
+            if not IS_WINDOWS:
+                launch_kwargs["env"] = gui_env(cfg)
+            self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
+            self._current_headless = use_headless
+            self._active_index = 0
+            # Invalidate old DOM snapshot ids because context restarted
+            self._observed_elements = {}
+
         pages = list(self._context.pages)
         if not pages:
             pages = [self._context.new_page()]
@@ -3032,8 +3190,493 @@ class _PlaywrightBrowserSession:
             self._active_index = len(pages) - 1
         return pages[self._active_index], pages
 
+    def _close_on_worker(self) -> None:
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+        self._current_headless = None
+        self._observed_elements = {}
+
+    def close(self, timeout: float = 10.0) -> None:
+        """Cleanly closes the persistent context (flushing logins) and stops the worker thread."""
+        with self._start_lock:
+            worker = self._worker_thread
+            if worker is None or not worker.is_alive():
+                self._worker_thread = None
+                return
+        if self._worker_thread_id is not None and threading.get_ident() == self._worker_thread_id:
+            self._close_on_worker()
+            return
+        self._queue.put(None)
+        worker.join(timeout=timeout)
+        with self._start_lock:
+            if not worker.is_alive():
+                self._worker_thread = None
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "available": self.is_available(),
+            "worker_alive": bool(self._worker_thread is not None and self._worker_thread.is_alive()),
+            "worker_thread_name": self._worker_thread.name if self._worker_thread else "",
+            "worker_thread_id": self._worker_thread_id,
+            "context_open": self._context_is_alive(),
+            "headless": self._current_headless,
+            "profile_dir": str(self._profile_dir),
+            "observe_id": self._observe_seq,
+            "observed_count": len(self._observed_elements),
+            "consecutive_failures": self._consecutive_failures,
+            "last_failure_reason": self._last_failure_reason,
+        }
+
 
 BROWSER_SESSION = _PlaywrightBrowserSession()
+
+
+def _detect_challenge_flags(title: str, text_sample: str) -> Tuple[bool, bool]:
+    blob = f"{title}\n{text_sample[:8000]}"
+    return bool(_CAPTCHA_PAGE_RE.search(blob)), bool(_OTP_PAGE_RE.search(blob))
+
+
+def _element_confirmation_reason(role: str, name: str, el_type: str = "", href: str = "") -> Optional[str]:
+    blob = f"{role} {name} {el_type} {href}".strip()
+    m = _SENSITIVE_ACTION_ELEMENT_RE.search(blob)
+    if m:
+        return f"Action involves '{m.group(1).strip()}' — explicit user confirmation required."
+    return None
+
+
+def _playwright_observe_on_worker(
+    session: _PlaywrightBrowserSession,
+    url: str = "",
+    headless: bool = False,
+    timeout_ms: int = 15000,
+    max_elements: int = 150,
+) -> Dict[str, Any]:
+    page, pages = session._ensure_open(headless=headless)
+    if url:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+    title = page.title() or ""
+    cur_url = page.url or ""
+    try:
+        body_text = (page.inner_text("body") or "")[:12000]
+    except Exception:
+        body_text = ""
+
+    session._observe_seq += 1
+    obs_id = session._observe_seq
+    raw_items = page.evaluate(
+        """(args) => {
+          const obsId = args.obsId;
+          const limit = args.limit;
+          const sensRe = /(password|passwd|pwd|otp|2fa|mfa|cvv|cvc|card[_ -]?num|credit[_ -]?card|debit[_ -]?card|ssn|pin|secret|token|cookie)/i;
+          const roleOf = (el) => {
+            const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+            if (explicit) return explicit;
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'a') return 'link';
+            if (tag === 'button') return 'button';
+            if (tag === 'select') return 'combobox';
+            if (tag === 'textarea') return 'textbox';
+            if (tag === 'input') {
+              const t = (el.getAttribute('type') || 'text').toLowerCase();
+              if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+              if (t === 'checkbox') return 'checkbox';
+              if (t === 'radio') return 'radio';
+              if (t === 'search') return 'searchbox';
+              return 'textbox';
+            }
+            if (el.isContentEditable) return 'textbox';
+            return tag;
+          };
+          const labelOf = (el) => {
+            const aria = (el.getAttribute('aria-label') || '').trim();
+            if (aria) return aria;
+            if (el.id) {
+              const lbl = document.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
+              if (lbl && lbl.innerText) return lbl.innerText.trim();
+            }
+            const wrap = el.closest('label');
+            if (wrap && wrap.innerText) return wrap.innerText.trim();
+            const ph = (el.getAttribute('placeholder') || '').trim();
+            if (ph) return ph;
+            const title = (el.getAttribute('title') || '').trim();
+            if (title) return title;
+            const txt = (el.innerText || el.textContent || el.value || '').replace(/\\s+/g, ' ').trim();
+            return txt;
+          };
+          const isVisible = (el) => {
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+          const nodes = Array.from(document.querySelectorAll(
+            'button, a[href], input:not([type="hidden"]), textarea, select, ' +
+            '[role="button"], [role="link"], [role="textbox"], [role="searchbox"], ' +
+            '[role="combobox"], [role="checkbox"], [role="radio"], [role="option"], ' +
+            '[role="tab"], [role="menuitem"], [contenteditable="true"]'
+          ));
+          const out = [];
+          let scrollY = 0;
+          let scrollHeight = 0;
+          try {
+            scrollY = Math.round(window.scrollY || 0);
+            scrollHeight = Math.round((document.body && document.body.scrollHeight) || 0);
+          } catch (e) {}
+          for (const el of nodes) {
+            if (out.length >= limit) break;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+            if (!isVisible(el)) continue;
+            const tag = el.tagName.toLowerCase();
+            const elType = (el.getAttribute('type') || tag).toLowerCase();
+            const role = roleOf(el);
+            const name = labelOf(el).slice(0, 140);
+            const href = tag === 'a' ? (el.href || el.getAttribute('href') || '').slice(0, 300) : '';
+            if (!name && !href && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
+            const idx = out.length + 1;
+            const marker = obsId + ':' + idx;
+            el.setAttribute('data-mayra-id', marker);
+            const metaText = [el.name || '', el.id || '', name, el.getAttribute('placeholder') || '', el.getAttribute('autocomplete') || ''].join(' ');
+            const isSensitive = elType === 'password' || sensRe.test(metaText);
+            out.push({
+              index: idx,
+              role,
+              name: name || el.getAttribute('name') || el.id || role,
+              tag,
+              type: elType,
+              href,
+              selector: '[data-mayra-id="' + marker + '"]',
+              is_sensitive: isSensitive,
+              value_preview: isSensitive ? '[REDACTED]' : (typeof el.value === 'string' ? el.value.slice(0, 80) : ''),
+            });
+          }
+          return { items: out, scrollY, scrollHeight };
+        }""",
+        {"obsId": obs_id, "limit": max(10, min(250, int(max_elements)))},
+    )
+
+    items_raw = raw_items.get("items") if isinstance(raw_items, dict) else []
+    scroll_y = int((raw_items or {}).get("scrollY") or 0) if isinstance(raw_items, dict) else 0
+    scroll_height = int((raw_items or {}).get("scrollHeight") or 0) if isinstance(raw_items, dict) else 0
+
+    elements: List[Dict[str, Any]] = []
+    obs_map: Dict[int, Dict[str, Any]] = {}
+    for raw in items_raw:
+        if not isinstance(raw, dict):
+            continue
+        idx = int(raw.get("index") or 0)
+        if idx <= 0:
+            continue
+        role = str(raw.get("role") or "")
+        name = str(raw.get("name") or "")
+        el_type = str(raw.get("type") or "")
+        href = str(raw.get("href") or "")
+        conf_reason = _element_confirmation_reason(role, name, el_type, href)
+        el_entry: Dict[str, Any] = {
+            "index": idx,
+            "role": role,
+            "name": name,
+            "tag": str(raw.get("tag") or ""),
+            "type": el_type,
+            "selector": str(raw.get("selector") or f'[data-mayra-id="{obs_id}:{idx}"]'),
+            "is_sensitive": bool(raw.get("is_sensitive", False)),
+            "requires_confirmation": conf_reason is not None,
+        }
+        if href:
+            el_entry["href"] = href
+        if raw.get("value_preview"):
+            el_entry["value_preview"] = raw["value_preview"]
+        if conf_reason:
+            el_entry["confirmation_reason"] = conf_reason
+        elements.append(el_entry)
+        obs_map[idx] = el_entry
+
+    fp = _compute_page_fingerprint(title, body_text, cur_url)
+    changed = fp != session._last_fingerprint
+    session._last_fingerprint = fp
+    session._observed_elements = obs_map
+    session._last_observe_url = cur_url
+    session._last_observe_fingerprint = fp
+    captcha_detected, otp_detected = _detect_challenge_flags(title, body_text)
+
+    return _wrap_untrusted_web_data(
+        {
+            "ok": True,
+            "action": "observe",
+            "engine": "playwright",
+            "observe_id": obs_id,
+            "url": cur_url,
+            "title": title,
+            "tab_count": len(pages),
+            "scroll_y": scroll_y,
+            "scroll_height": scroll_height,
+            "page_fingerprint": fp,
+            "page_changed": changed,
+            "count": len(elements),
+            "elements": elements,
+            "text_excerpt": body_text[:4000],
+            "captcha_detected": captcha_detected,
+            "otp_detected": otp_detected,
+            "profile_dir": str(session._profile_dir),
+            "headless": bool(session._current_headless),
+            "failed_tries": session._consecutive_failures,
+        },
+        body_text,
+    )
+
+
+def _playwright_act_on_worker(
+    session: _PlaywrightBrowserSession,
+    body: Dict[str, Any],
+    timeout_ms: int = 15000,
+) -> Dict[str, Any]:
+    op = str(body.get("op") or body.get("sub_action") or body.get("operation") or "").strip().lower()
+    if op == "fill":
+        op = "type"
+    elif op in ("enter", "return"):
+        op = "press_enter"
+    if op not in ("click", "type", "select", "scroll", "press_enter"):
+        return {
+            "ok": False,
+            "action": "act",
+            "error": "act 'op' must be one of: click, type, select, scroll, press_enter",
+        }
+
+    if body.get("reset_failures"):
+        session._consecutive_failures = 0
+        session._last_failure_reason = ""
+
+    if session._consecutive_failures >= _MAX_CONSECUTIVE_BROWSER_FAILURES:
+        return {
+            "ok": False,
+            "action": "act",
+            "stopped": True,
+            "failed_tries": session._consecutive_failures,
+            "error": (
+                f"Stopped after {_MAX_CONSECUTIVE_BROWSER_FAILURES} failed tries. "
+                f"Last reason: {session._last_failure_reason or 'Unknown error'}"
+            ),
+        }
+
+    raw_index = body.get("index")
+    if raw_index is None:
+        raw_index = body.get("element_id")
+    if raw_index is None:
+        raw_index = body.get("number")
+    target_index: Optional[int] = None
+    if raw_index is not None and str(raw_index).strip() != "":
+        try:
+            target_index = int(raw_index)
+        except (ValueError, TypeError):
+            return {"ok": False, "action": "act", "error": f"Invalid element index '{raw_index}'."}
+
+    input_text = str(body.get("text") if body.get("text") is not None else (body.get("input_text") or body.get("value") or ""))
+    direction = str(body.get("direction") or "down").strip().lower()
+    delta_y = int(body.get("delta_y") or (600 if direction == "down" else -600 if direction == "up" else 0))
+
+    # Require observe before targeting any element by number
+    if op in ("click", "type", "select") and target_index is None:
+        return {"ok": False, "action": "act", "error": f"'{op}' requires an element 'index' from the latest 'observe'."}
+
+    if session._observe_seq == 0:
+        return {"ok": False, "action": "act", "error": "Call 'observe' before 'act' so visible elements are numbered."}
+
+    req_obs_id = body.get("observe_id")
+    if req_obs_id is not None:
+        try:
+            if int(req_obs_id) != session._observe_seq:
+                return {
+                    "ok": False,
+                    "action": "act",
+                    "stale_observe": True,
+                    "error": f"Stale observe_id {req_obs_id} (current is {session._observe_seq}). Run 'observe' again.",
+                }
+        except (ValueError, TypeError):
+            return {"ok": False, "action": "act", "error": f"Invalid observe_id '{req_obs_id}'."}
+
+    element_meta: Optional[Dict[str, Any]] = None
+    if target_index is not None:
+        element_meta = session._observed_elements.get(target_index)
+        if element_meta is None:
+            session._consecutive_failures += 1
+            session._last_failure_reason = f"Element #{target_index} not found in observe snapshot #{session._observe_seq}."
+            return {
+                "ok": False,
+                "action": "act",
+                "failed_tries": session._consecutive_failures,
+                "stopped": session._consecutive_failures >= _MAX_CONSECUTIVE_BROWSER_FAILURES,
+                "error": session._last_failure_reason,
+            }
+
+    # Prevent repeating the exact same action twice without a fresh observe
+    sig = (session._observe_seq, op, target_index, input_text if op in ("type", "select") else "", direction if op == "scroll" else "", delta_y if op == "scroll" else 0)
+    if session._last_action_sig == sig and session._last_action_observe_id == session._observe_seq:
+        return {
+            "ok": False,
+            "action": "act",
+            "duplicate_blocked": True,
+            "error": "Duplicate action blocked: run a new 'observe' before repeating the same action.",
+        }
+
+    # Security checks: sensitive fields & explicit confirmation before risky actions
+    confirmed = bool(body.get("confirmed", False))
+    if element_meta is not None:
+        if op == "type" and element_meta.get("is_sensitive"):
+            return {
+                "ok": False,
+                "action": "act",
+                "security_blocked": True,
+                "element": element_meta,
+                "error": "Blocked typing into sensitive field (password/OTP/card/token). Please enter credentials directly in the browser window.",
+            }
+        if element_meta.get("requires_confirmation") and not confirmed:
+            return {
+                "ok": False,
+                "action": "act",
+                "needs_confirmation": True,
+                "element": element_meta,
+                "error": element_meta.get("confirmation_reason") or "Explicit confirmation required before this browser action.",
+            }
+
+    if op in ("type", "select") and _SENSITIVE_ACTION_ELEMENT_RE.search(input_text) and op == "type":
+        # Typing a query like "buy now" is harmless; only block bypass commands
+        pass
+
+    page, _ = session._ensure_open(headless=bool(body.get("headless", False)))
+    before_url = page.url or ""
+    before_title = page.title() or ""
+    try:
+        before_scroll = int(page.evaluate("() => window.scrollY || 0") or 0)
+    except Exception:
+        before_scroll = 0
+
+    try:
+        body_text_before = (page.inner_text("body") or "")[:4000]
+    except Exception:
+        body_text_before = ""
+    captcha_now, otp_now = _detect_challenge_flags(before_title, body_text_before)
+    if op in ("click", "press_enter") and (captcha_now or otp_now):
+        # Never attempt to bypass CAPTCHA or OTP challenges
+        target_name = (element_meta or {}).get("name", "").lower()
+        if re.search(r"\b(captcha|recaptcha|hcaptcha|verify|otp|submit\s+code|i['’]?m\s+not\s+a\s+robot)\b", target_name) or (
+            op == "press_enter" and otp_now
+        ):
+            return {
+                "ok": False,
+                "action": "act",
+                "security_blocked": True,
+                "captcha_detected": captcha_now,
+                "otp_detected": otp_now,
+                "error": "Blocked by safety policy: CAPTCHA / OTP verification must be completed manually by the user in the browser window.",
+            }
+
+    # Record attempted action signature so it cannot repeat blindly without a new observe
+    session._last_action_sig = sig
+    session._last_action_observe_id = session._observe_seq
+
+    try:
+        if op == "scroll":
+            if direction == "top":
+                page.evaluate("window.scrollTo(0, 0)")
+            elif direction == "bottom":
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            else:
+                page.mouse.wheel(0, delta_y)
+            page.wait_for_timeout(150)
+        elif op == "press_enter":
+            if element_meta is not None:
+                loc = page.locator(element_meta["selector"]).first
+                loc.focus(timeout=min(timeout_ms, 8000))
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(200)
+        elif op == "click" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=4000)
+            except Exception:
+                pass
+            loc.click(timeout=min(timeout_ms, 8000))
+            page.wait_for_timeout(150)
+        elif op == "type" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=4000)
+            except Exception:
+                pass
+            loc.fill(input_text, timeout=min(timeout_ms, 8000))
+        elif op == "select" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=4000)
+            except Exception:
+                pass
+            loc.select_option(input_text, timeout=min(timeout_ms, 8000))
+    except Exception as exc:
+        session._consecutive_failures += 1
+        session._last_failure_reason = str(exc)
+        stopped = session._consecutive_failures >= _MAX_CONSECUTIVE_BROWSER_FAILURES
+        return {
+            "ok": False,
+            "action": "act",
+            "op": op,
+            "engine": "playwright",
+            "index": target_index,
+            "observe_id": session._observe_seq,
+            "failed_tries": session._consecutive_failures,
+            "stopped": stopped,
+            "error": (
+                f"Stopped after {_MAX_CONSECUTIVE_BROWSER_FAILURES} failed tries. Last reason: {exc}"
+                if stopped
+                else f"Browser act '{op}' failed (try {session._consecutive_failures}/{_MAX_CONSECUTIVE_BROWSER_FAILURES}): {exc}"
+            ),
+        }
+
+    # Action succeeded -> reset consecutive failure counter
+    session._consecutive_failures = 0
+    session._last_failure_reason = ""
+    after_url = page.url or ""
+    after_title = page.title() or ""
+    try:
+        after_scroll = int(page.evaluate("() => window.scrollY || 0") or 0)
+    except Exception:
+        after_scroll = before_scroll
+    try:
+        after_text = (page.inner_text("body") or "")[:4000]
+    except Exception:
+        after_text = ""
+    after_fp = _compute_page_fingerprint(after_title, after_text, after_url)
+
+    return _wrap_untrusted_web_data(
+        {
+            "ok": True,
+            "action": "act",
+            "op": op,
+            "engine": "playwright",
+            "observe_id": session._observe_seq,
+            "index": target_index,
+            "element": element_meta,
+            "previous_url": before_url,
+            "url": after_url,
+            "title": after_title,
+            "scroll_y_before": before_scroll,
+            "scroll_y_after": after_scroll,
+            "scroll_changed": after_scroll != before_scroll,
+            "page_fingerprint": after_fp,
+            "page_changed": after_fp != session._last_observe_fingerprint or after_url != before_url,
+            "requires_reobserve": True,
+            "failed_tries": 0,
+        },
+        after_text,
+    )
 
 
 def _playwright_resolve_locator(page: Any, target: str, role: str = "") -> Tuple[Any, str]:
@@ -3096,14 +3739,17 @@ def _check_browser_security_guard(
             "error": "Blocked sensitive field automation (password/OTP/card/token). Please enter credentials directly in your browser.",
         }
 
-    is_sensitive_action = action in ("submit_form", "upload_file", "download_file") or bool(
-        re.search(r"\b(pay|checkout|purchase|order|delete account|confirm payment|transfer money|send money)\b", combined)
+    is_sensitive_action = action in ("submit_form", "upload_file", "download_file") or (
+        action in ("click_text", "click_element", "submit_form")
+        and bool(_SENSITIVE_ACTION_ELEMENT_RE.search(selector_or_text))
+    ) or bool(
+        re.search(r"\b(pay|checkout|purchase|order|delete account|confirm payment|transfer money|send money|add to cart|buy now)\b", f"{action} {selector_or_text}".lower())
     )
     if is_sensitive_action and not bool(body.get("confirmed", False)):
         return {
             "ok": False,
             "needs_confirmation": True,
-            "error": "Sensitive browser action (form submission / upload / download / payment / account change) requires explicit confirmed=true approval.",
+            "error": "Sensitive browser action (add to cart / send / delete / login / payment / upload / download / form submission) requires explicit confirmed=true approval.",
         }
     return None
 
@@ -3116,113 +3762,190 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
     selector_or_text = str(body.get("selector_or_text") or body.get("selector") or "").strip()
     input_text = str(body.get("input_text") or body.get("text") or "").strip()
     timeout_ms = max(3000, min(30000, int(body.get("timeout_ms") or 15000)))
+    # Show the browser window (not headless) by default for user tasks, including read_page.
+    headless = body.get("headless") is True
+    worker_timeout = max(15.0, (timeout_ms / 1000.0) + 15.0)
+
+    if action == "status":
+        return {"ok": True, "action": "status", **BROWSER_SESSION.status()}
+
+    if action == "close":
+        BROWSER_SESSION.close()
+        return {"ok": True, "action": "close", "closed": True, "profile_dir": str(BROWSER_SESSION._profile_dir)}
 
     guard_err = _check_browser_security_guard(action, url, selector_or_text, input_text, body)
     if guard_err is not None:
         return guard_err
+
+    if action == "observe":
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "observe", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            max_el = int(body.get("max_elements") or 150)
+            return BROWSER_SESSION.run(
+                lambda s: _playwright_observe_on_worker(s, url=url, headless=headless, timeout_ms=timeout_ms, max_elements=max_el),
+                timeout=worker_timeout,
+            )
+        except Exception as exc:
+            return {"ok": False, "action": "observe", "engine": "playwright", "error": f"Playwright observe failed: {exc}"}
+
+    if action == "act":
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "act", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            return BROWSER_SESSION.run(
+                lambda s: _playwright_act_on_worker(s, body, timeout_ms=timeout_ms),
+                timeout=worker_timeout,
+            )
+        except Exception as exc:
+            return {"ok": False, "action": "act", "engine": "playwright", "error": f"Playwright act failed: {exc}"}
 
     if action == "search":
         if not query:
             return {"ok": False, "error": "query is required for browser search"}
         if engine not in ("google", "bing", "youtube"):
             engine = "google"
+        encoded = urllib.parse.quote_plus(query)
         if engine == "bing":
-            search_url = f"https://www.bing.com/search?q={urllib.parse.quote_plus(query)}"
-            if not BROWSER_SESSION.is_available():
-                res = action_open_url({"url": search_url})
-                return {**res, "action": "search", "engine": "bing", "query": query}
-            url = search_url
-            action = "open_url"
+            search_url = f"https://www.bing.com/search?q={encoded}"
+        elif engine == "youtube":
+            direct_url = resolve_youtube_watch_url(query) if bool(body.get("autoplay", True)) else None
+            if direct_url:
+                return {**_play_youtube_in_playwright_tab(direct_url, timeout_ms=timeout_ms), "action": "search", "engine": "youtube", "query": query}
+            search_url = f"https://www.youtube.com/results?search_query={encoded}"
         else:
-            return action_web_search({"query": query, "engine": engine})
+            search_url = f"https://www.google.com/search?q={encoded}"
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "search", "engine": "playwright", "query": query, "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_search(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, pages = s._ensure_open(headless=headless)
+                prev_url = page.url
+                page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                title = page.title()
+                fp = _compute_page_fingerprint(title, "", page.url)
+                changed = fp != s._last_fingerprint
+                s._last_fingerprint = fp
+                return {
+                    "ok": True,
+                    "action": "search",
+                    "search_engine": engine,
+                    "engine": "playwright",
+                    "query": query,
+                    "previous_url": prev_url,
+                    "url": page.url,
+                    "title": title,
+                    "tab_count": len(pages),
+                    "page_fingerprint": fp,
+                    "page_changed": changed,
+                    "profile_dir": str(s._profile_dir),
+                }
+            return BROWSER_SESSION.run(_do_search, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "search", "engine": "playwright", "query": query, "error": f"Playwright search failed: {exc}"}
 
     if action == "youtube_play":
         if not query:
             return {"ok": False, "error": "query is required for youtube_play"}
-        return action_web_search({"query": query, "engine": "youtube", "autoplay": True})
+        direct_url = resolve_youtube_watch_url(query)
+        target_url = direct_url or f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "youtube_play", "engine": "playwright", "query": query, "error": _PLAYWRIGHT_MISSING_ERROR}
+        if direct_url:
+            return {**_play_youtube_in_playwright_tab(target_url, timeout_ms=timeout_ms), "action": "youtube_play", "query": query}
+        try:
+            def _yt_search(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, pages = s._ensure_open(headless=headless)
+                page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                return {
+                    "ok": True,
+                    "action": "youtube_play",
+                    "engine": "playwright",
+                    "query": query,
+                    "url": page.url,
+                    "title": page.title(),
+                    "tab_count": len(pages),
+                    "direct_play": False,
+                    "verified_playback": False,
+                }
+            return BROWSER_SESSION.run(_yt_search, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "youtube_play", "engine": "playwright", "query": query, "error": f"Playwright youtube_play failed: {exc}"}
 
     if action in ("youtube_pause", "youtube_resume", "youtube_next", "youtube_prev"):
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=False)
-                    if action == "youtube_pause":
-                        state = page.evaluate("(() => { const v=document.querySelector('video'); if(!v) return {ok:false}; v.pause(); return {ok:true, paused:v.paused, url:location.href, title:document.title}; })()")
-                    elif action == "youtube_resume":
-                        state = page.evaluate("(async () => { const v=document.querySelector('video'); if(!v) return {ok:false}; await v.play().catch(()=>{}); return {ok:true, paused:v.paused, url:location.href, title:document.title}; })()")
-                    elif action == "youtube_next":
-                        prev_url = page.url
-                        btn = page.locator(".ytp-next-button").first
-                        if btn.count() > 0:
-                            btn.click(timeout=4000)
-                        else:
-                            page.keyboard.press("Shift+N")
-                        page.wait_for_timeout(450)
-                        state = {
-                            "ok": True,
-                            "url": page.url,
-                            "title": page.title(),
-                            "previous_url": prev_url,
-                            "changed": page.url != prev_url,
-                        }
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": action, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _yt_ctrl(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if action == "youtube_pause":
+                    state = page.evaluate("(() => { const v=document.querySelector('video'); if(!v) return {ok:false, error:'No <video> element found.'}; v.pause(); return {ok:true, paused:v.paused, url:location.href, title:document.title}; })()")
+                elif action == "youtube_resume":
+                    state = page.evaluate("(async () => { const v=document.querySelector('video'); if(!v) return {ok:false, error:'No <video> element found.'}; await v.play().catch(()=>{}); return {ok:true, paused:v.paused, url:location.href, title:document.title}; })()")
+                elif action == "youtube_next":
+                    prev_url = page.url
+                    btn = page.locator(".ytp-next-button").first
+                    if btn.count() > 0:
+                        btn.click(timeout=4000)
                     else:
-                        prev_url = page.url
-                        btn = page.locator(".ytp-prev-button").first
-                        if btn.count() > 0:
-                            btn.click(timeout=4000)
-                        else:
-                            page.keyboard.press("Shift+P")
-                        page.wait_for_timeout(450)
-                        state = {
-                            "ok": True,
-                            "url": page.url,
-                            "title": page.title(),
-                            "previous_url": prev_url,
-                            "changed": page.url != prev_url,
-                        }
-                    if state.get("ok"):
-                        return {**state, "action": action, "engine": "playwright"}
-            except Exception as exc:
-                LOGGER.debug("Playwright youtube media control failed: %s", exc)
-        media_map = {
-            "youtube_pause": "pause",
-            "youtube_resume": "play",
-            "youtube_next": "next",
-            "youtube_prev": "prev",
-        }
-        # Bug fix: action_media expects "action" (not "command")
-        return {**action_media({"action": media_map[action]}), "action": action}
+                        page.keyboard.press("Shift+N")
+                    page.wait_for_timeout(450)
+                    state = {
+                        "ok": True,
+                        "url": page.url,
+                        "title": page.title(),
+                        "previous_url": prev_url,
+                        "changed": page.url != prev_url,
+                    }
+                else:
+                    prev_url = page.url
+                    btn = page.locator(".ytp-prev-button").first
+                    if btn.count() > 0:
+                        btn.click(timeout=4000)
+                    else:
+                        page.keyboard.press("Shift+P")
+                    page.wait_for_timeout(450)
+                    state = {
+                        "ok": True,
+                        "url": page.url,
+                        "title": page.title(),
+                        "previous_url": prev_url,
+                        "changed": page.url != prev_url,
+                    }
+                return {**state, "action": action, "engine": "playwright"}
+            return BROWSER_SESSION.run(_yt_ctrl, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": action, "engine": "playwright", "error": f"Playwright {action} failed: {exc}"}
 
     if action == "navigate":
         nav = str(body.get("direction") or body.get("nav") or "reload").strip().lower()
         if nav not in ("back", "forward", "reload"):
             return {"ok": False, "error": "navigate direction must be one of: back, forward, reload"}
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
-                    prev_url = page.url
-                    if nav == "back":
-                        page.go_back(wait_until="domcontentloaded", timeout=timeout_ms)
-                    elif nav == "forward":
-                        page.go_forward(wait_until="domcontentloaded", timeout=timeout_ms)
-                    else:
-                        page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
-                    return {
-                        "ok": True,
-                        "action": "navigate",
-                        "direction": nav,
-                        "engine": "playwright",
-                        "previous_url": prev_url,
-                        "url": page.url,
-                        "title": page.title(),
-                        "page_changed": page.url != prev_url or nav == "reload",
-                    }
-            except Exception as exc:
-                return {"ok": False, "error": f"Navigate {nav} failed: {exc}"}
-        hotkey = {"back": "alt+Left", "forward": "alt+Right", "reload": "ctrl+r"}[nav]
-        res = action_press_key({"key": hotkey})
-        return {**res, "action": "navigate", "direction": nav, "fallback": "desktop_hotkey"}
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "navigate", "direction": nav, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_nav(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                prev_url = page.url
+                if nav == "back":
+                    page.go_back(wait_until="domcontentloaded", timeout=timeout_ms)
+                elif nav == "forward":
+                    page.go_forward(wait_until="domcontentloaded", timeout=timeout_ms)
+                else:
+                    page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
+                return {
+                    "ok": True,
+                    "action": "navigate",
+                    "direction": nav,
+                    "engine": "playwright",
+                    "previous_url": prev_url,
+                    "url": page.url,
+                    "title": page.title(),
+                    "page_changed": page.url != prev_url or nav == "reload",
+                }
+            return BROWSER_SESSION.run(_do_nav, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "navigate", "direction": nav, "engine": "playwright", "error": f"Navigate {nav} failed: {exc}"}
 
     if action == "new_tab":
         if not url:
@@ -3231,322 +3954,253 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
             safe_ok, safe_err = _is_safe_public_url(url)
             if not safe_ok:
                 return {"ok": False, "security_blocked": True, "error": safe_err}
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    _, pages = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
-                    new_page = BROWSER_SESSION._context.new_page()
-                    if url != "about:blank":
-                        new_page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    pages = list(BROWSER_SESSION._context.pages)
-                    BROWSER_SESSION._active_index = len(pages) - 1
-                    return {
-                        "ok": True,
-                        "action": "new_tab",
-                        "engine": "playwright",
-                        "tab_index": BROWSER_SESSION._active_index,
-                        "tab_count": len(pages),
-                        "url": new_page.url,
-                        "title": new_page.title(),
-                    }
-            except Exception as exc:
-                LOGGER.debug("Playwright new_tab failed: %s", exc)
-        if url != "about:blank":
-            res = action_open_url({"url": url})
-            return {**res, "action": "new_tab", "fallback": "open_url"}
-        return {**action_press_key({"key": "ctrl+t"}), "action": "new_tab", "fallback": "desktop_hotkey"}
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "new_tab", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_new_tab(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                _, _ = s._ensure_open(headless=headless)
+                new_page = s._context.new_page()
+                if url != "about:blank":
+                    new_page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                pages = list(s._context.pages)
+                s._active_index = len(pages) - 1
+                return {
+                    "ok": True,
+                    "action": "new_tab",
+                    "engine": "playwright",
+                    "tab_index": s._active_index,
+                    "tab_count": len(pages),
+                    "url": new_page.url,
+                    "title": new_page.title(),
+                }
+            return BROWSER_SESSION.run(_do_new_tab, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "new_tab", "engine": "playwright", "error": f"Playwright new_tab failed: {exc}"}
 
     if action == "open_url":
         if not url:
             return {"ok": False, "error": "url is required for open_url"}
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, pages = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
-                    prev_url = page.url
-                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    title = page.title()
-                    fp = _compute_page_fingerprint(title, "", page.url)
-                    changed = fp != BROWSER_SESSION._last_fingerprint
-                    BROWSER_SESSION._last_fingerprint = fp
-                    return {
-                        "ok": True,
-                        "action": "open_url",
-                        "engine": "playwright",
-                        "previous_url": prev_url,
-                        "url": page.url,
-                        "title": title,
-                        "tab_count": len(pages),
-                        "page_fingerprint": fp,
-                        "page_changed": changed,
-                    }
-            except Exception as exc:
-                fallback = action_open_url({"url": url})
-                return {**fallback, "playwright_note": str(exc)}
-        return action_open_url({"url": url})
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "open_url", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_open(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, pages = s._ensure_open(headless=headless)
+                prev_url = page.url
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                title = page.title()
+                fp = _compute_page_fingerprint(title, "", page.url)
+                changed = fp != s._last_fingerprint
+                s._last_fingerprint = fp
+                return {
+                    "ok": True,
+                    "action": "open_url",
+                    "engine": "playwright",
+                    "previous_url": prev_url,
+                    "url": page.url,
+                    "title": title,
+                    "tab_count": len(pages),
+                    "page_fingerprint": fp,
+                    "page_changed": changed,
+                    "profile_dir": str(s._profile_dir),
+                    "headless": bool(s._current_headless),
+                }
+            return BROWSER_SESSION.run(_do_open, timeout=worker_timeout)
+        except Exception as exc:
+            # Never silently fall back to xdg-open and report success.
+            return {"ok": False, "action": "open_url", "engine": "playwright", "error": f"Playwright open_url failed: {exc}"}
 
     if action == "screenshot":
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=True)
-                    if url:
-                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    raw_png = page.screenshot(full_page=bool(body.get("full_page", False)), timeout=timeout_ms)
-                    return {
-                        "ok": True,
-                        "action": "screenshot",
-                        "engine": "playwright",
-                        "url": page.url,
-                        "title": page.title(),
-                        "mime_type": "image/png",
-                        "image_bytes": len(raw_png),
-                        "image_base64": base64.b64encode(raw_png).decode("ascii"),
-                    }
-            except Exception as exc:
-                LOGGER.debug("Playwright screenshot failed: %s", exc)
-        return action_screen_read({"include_image": True})
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "screenshot", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_shot(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                raw_png = page.screenshot(full_page=bool(body.get("full_page", False)), timeout=timeout_ms)
+                return {
+                    "ok": True,
+                    "action": "screenshot",
+                    "engine": "playwright",
+                    "url": page.url,
+                    "title": page.title(),
+                    "mime_type": "image/png",
+                    "image_bytes": len(raw_png),
+                    "image_base64": base64.b64encode(raw_png).decode("ascii"),
+                }
+            return BROWSER_SESSION.run(_do_shot, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "screenshot", "engine": "playwright", "error": f"Playwright screenshot failed: {exc}"}
 
     if action in ("read_page", "analyze_page", "extract_structured", "detect_forms", "inspect_dom"):
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=True)
-                    if url:
-                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    title = page.title()
-                    cur_url = page.url
-                    text = page.inner_text("body")[:12000]
-                    fp = _compute_page_fingerprint(title, text, cur_url)
-                    changed = fp != BROWSER_SESSION._last_fingerprint
-                    BROWSER_SESSION._last_fingerprint = fp
-                    if action == "read_page":
-                        headings = page.eval_on_selector_all(
-                            "h1,h2,h3",
-                            "els => els.slice(0,20).map(e => (e.innerText || '').trim()).filter(Boolean)",
-                        )
-                        return _wrap_untrusted_web_data({
-                            "ok": True,
-                            "action": "read_page",
-                            "engine": "playwright",
-                            "url": cur_url,
-                            "title": title,
-                            "headings": headings,
-                            "text": text,
-                            "page_fingerprint": fp,
-                            "page_changed": changed,
-                        }, text)
-                    dom_data = page.evaluate("""() => {
-                      const sensRe = /(password|passwd|pwd|otp|2fa|mfa|cvv|cvc|card[_ -]?num|credit[_ -]?card|ssn|pin|secret|token|cookie)/i;
-                      const labelOf = (el) => {
-                        if (el.id) {
-                          const l = document.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
-                          if (l && l.innerText) return l.innerText.trim().slice(0, 100);
-                        }
-                        const p = el.closest('label');
-                        if (p && p.innerText) return p.innerText.trim().slice(0, 100);
-                        return el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
-                      };
-                      const headings = Array.from(document.querySelectorAll('h1,h2,h3')).slice(0, 25).map(e => (e.innerText || '').trim()).filter(Boolean);
-                      const landmarks = Array.from(document.querySelectorAll('nav,main,header,footer,aside,article')).slice(0, 20).map(e => e.getAttribute('aria-label') || e.tagName.toLowerCase());
-                      const btns = Array.from(document.querySelectorAll('button,input[type=submit],input[type=button],[role=button]')).slice(0, 40).map((el, i) => ({
-                        text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 100),
-                        selector: el.id ? '#' + el.id : el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase() + ':nth-of-type(' + (i+1) + ')',
-                        type: el.getAttribute('type') || 'button'
-                      }));
-                      const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map(a => ({
-                        text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 100),
-                        href: a.href
-                      })).filter(l => /^https?:/i.test(l.href));
-                      const inputs = Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select')).slice(0, 40).map(el => {
-                        const meta = {
-                          selector: el.id ? '#' + el.id : el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase(),
-                          id: el.id || '',
-                          type: el.getAttribute('type') || el.tagName.toLowerCase(),
-                          name: el.getAttribute('name') || '',
-                          label: labelOf(el),
-                          placeholder: el.getAttribute('placeholder') || '',
-                          aria_label: el.getAttribute('aria-label') || '',
-                          required: el.required || el.getAttribute('aria-required') === 'true',
-                          options: el.tagName === 'SELECT' ? Array.from(el.options).slice(0, 40).map(o => ({ value: o.value, label: (o.text || '').trim().slice(0, 80) })) : undefined
-                        };
-                        meta.is_sensitive = meta.type === 'password' || sensRe.test(meta.name + ' ' + meta.id + ' ' + meta.label + ' ' + meta.placeholder);
-                        return meta;
-                      });
-                      const forms = Array.from(document.querySelectorAll('form')).slice(0, 15).map(f => {
-                        const fields = Array.from(f.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select')).slice(0, 30).map(el => {
-                          const t = el.getAttribute('type') || el.tagName.toLowerCase();
-                          const lbl = labelOf(el);
-                          const nm = el.getAttribute('name') || '';
-                          return {
-                            selector: el.id ? '#' + el.id : nm ? el.tagName.toLowerCase() + '[name="' + nm + '"]' : el.tagName.toLowerCase(),
-                            type: t, name: nm, label: lbl,
-                            required: el.required || el.getAttribute('aria-required') === 'true',
-                            is_sensitive: t === 'password' || sensRe.test(nm + ' ' + (el.id||'') + ' ' + lbl)
-                          };
-                        });
-                        return { id: f.id || '', action: f.action || '', method: (f.method || 'get').toLowerCase(), fields, has_sensitive_fields: fields.some(x => x.is_sensitive) };
-                      });
-                      const tables = Array.from(document.querySelectorAll('table')).slice(0, 8).map(tb => {
-                        const trs = Array.from(tb.querySelectorAll('tr')).slice(0, 26).map(r => Array.from(r.querySelectorAll('th,td')).slice(0, 12).map(c => (c.innerText || '').trim().slice(0, 120)));
-                        return { headers: trs[0] || [], rows: trs.slice(1) };
-                      });
-                      const lists = Array.from(document.querySelectorAll('ul,ol')).slice(0, 12).map(l => Array.from(l.querySelectorAll(':scope > li')).slice(0, 25).map(li => (li.innerText || '').trim().slice(0, 160)).filter(Boolean)).filter(a => a.length > 0);
-                      const errors = Array.from(document.querySelectorAll('[role=alert],.error,.error-message,.invalid-feedback,.form-error')).slice(0, 20).map(e => (e.innerText || '').trim().slice(0, 200)).filter(Boolean);
-                      return { headings, landmarks, buttons: btns, links, inputs, forms, tables, lists, errors, title: document.title, url: location.href };
-                    }""")
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": action, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_read(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                # Keep browser visible (headless=False by default) even for read_page!
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                title = page.title()
+                cur_url = page.url
+                text = page.inner_text("body")[:12000]
+                fp = _compute_page_fingerprint(title, text, cur_url)
+                changed = fp != s._last_fingerprint
+                s._last_fingerprint = fp
+                if action == "read_page":
+                    headings = page.eval_on_selector_all(
+                        "h1,h2,h3",
+                        "els => els.slice(0,20).map(e => (e.innerText || '').trim()).filter(Boolean)",
+                    )
                     return _wrap_untrusted_web_data({
                         "ok": True,
-                        "action": action,
+                        "action": "read_page",
                         "engine": "playwright",
+                        "url": cur_url,
+                        "title": title,
+                        "headings": headings,
+                        "text": text,
                         "page_fingerprint": fp,
                         "page_changed": changed,
-                        **dom_data,
+                        "headless": bool(s._current_headless),
+                        "profile_dir": str(s._profile_dir),
                     }, text)
-            except Exception:
-                pass
-        if not url:
-            if action == "read_page":
-                return action_screen_read({"include_image": False})
-            return {"ok": False, "error": f"url is required for {action} when no Playwright tab is open."}
-        raw_html, final_url = _fetch_html_read_only(url, timeout_sec=timeout_ms / 1000.0)
-        if raw_html is None:
-            return {"ok": False, "error": f"Failed to fetch {url} (blocked by SSRF guard, network unavailable, or timed out)."}
-        parser = _BrowserHtmlParser()
-        parser.feed(raw_html)
-        clean_text = re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip()[:12000]
-        fp = _compute_page_fingerprint(parser.title.strip(), clean_text, final_url or url)
-        changed = fp != BROWSER_SESSION._last_fingerprint
-        BROWSER_SESSION._last_fingerprint = fp
-        if action == "read_page":
-            return _wrap_untrusted_web_data({
-                "ok": True,
-                "action": "read_page",
-                "engine": "urllib_html",
-                "url": final_url or url,
-                "title": parser.title.strip(),
-                "headings": parser.headings,
-                "text": clean_text,
-                "page_fingerprint": fp,
-                "page_changed": changed,
-            }, clean_text)
-        if action == "detect_forms":
-            return _wrap_untrusted_web_data({
-                "ok": True,
-                "action": "detect_forms",
-                "engine": "urllib_html",
-                "url": final_url or url,
-                "title": parser.title.strip(),
-                "forms": parser.forms,
-                "inputs": parser.inputs,
-                "errors": parser.errors,
-                "page_fingerprint": fp,
-            }, clean_text)
-        if action == "extract_structured":
-            return _wrap_untrusted_web_data({
-                "ok": True,
-                "action": "extract_structured",
-                "engine": "urllib_html",
-                "url": final_url or url,
-                "title": parser.title.strip(),
-                "headings": parser.headings,
-                "tables": parser.tables,
-                "lists": parser.lists,
-                "links": parser.links,
-                "page_fingerprint": fp,
-                "page_changed": changed,
-            }, clean_text)
-        return _wrap_untrusted_web_data({
-            "ok": True,
-            "action": action,
-            "engine": "urllib_html",
-            "url": final_url or url,
-            "title": parser.title.strip(),
-            "headings": parser.headings,
-            "landmarks": parser.landmarks,
-            "buttons": parser.buttons,
-            "links": parser.links,
-            "inputs": parser.inputs,
-            "forms": parser.forms,
-            "tables": parser.tables,
-            "lists": parser.lists,
-            "errors": parser.errors,
-            "page_fingerprint": fp,
-            "page_changed": changed,
-        }, clean_text)
+                dom_data = page.evaluate("""() => {
+                  const sensRe = /(password|passwd|pwd|otp|2fa|mfa|cvv|cvc|card[_ -]?num|credit[_ -]?card|ssn|pin|secret|token|cookie)/i;
+                  const labelOf = (el) => {
+                    if (el.id) {
+                      const l = document.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
+                      if (l && l.innerText) return l.innerText.trim().slice(0, 100);
+                    }
+                    const p = el.closest('label');
+                    if (p && p.innerText) return p.innerText.trim().slice(0, 100);
+                    return el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+                  };
+                  const headings = Array.from(document.querySelectorAll('h1,h2,h3')).slice(0, 25).map(e => (e.innerText || '').trim()).filter(Boolean);
+                  const landmarks = Array.from(document.querySelectorAll('nav,main,header,footer,aside,article')).slice(0, 20).map(e => e.getAttribute('aria-label') || e.tagName.toLowerCase());
+                  const btns = Array.from(document.querySelectorAll('button,input[type=submit],input[type=button],[role=button]')).slice(0, 40).map((el, i) => ({
+                    text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 100),
+                    selector: el.id ? '#' + el.id : el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase() + ':nth-of-type(' + (i+1) + ')',
+                    type: el.getAttribute('type') || 'button'
+                  }));
+                  const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map(a => ({
+                    text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 100),
+                    href: a.href
+                  })).filter(l => /^https?:/i.test(l.href));
+                  const inputs = Array.from(document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select')).slice(0, 40).map(el => {
+                    const meta = {
+                      selector: el.id ? '#' + el.id : el.getAttribute('name') ? el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]' : el.tagName.toLowerCase(),
+                      id: el.id || '',
+                      type: el.getAttribute('type') || el.tagName.toLowerCase(),
+                      name: el.getAttribute('name') || '',
+                      label: labelOf(el),
+                      placeholder: el.getAttribute('placeholder') || '',
+                      aria_label: el.getAttribute('aria-label') || '',
+                      required: el.required || el.getAttribute('aria-required') === 'true',
+                      options: el.tagName === 'SELECT' ? Array.from(el.options).slice(0, 40).map(o => ({ value: o.value, label: (o.text || '').trim().slice(0, 80) })) : undefined
+                    };
+                    meta.is_sensitive = meta.type === 'password' || sensRe.test(meta.name + ' ' + meta.id + ' ' + meta.label + ' ' + meta.placeholder);
+                    return meta;
+                  });
+                  const forms = Array.from(document.querySelectorAll('form')).slice(0, 15).map(f => {
+                    const fields = Array.from(f.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select')).slice(0, 30).map(el => {
+                      const t = el.getAttribute('type') || el.tagName.toLowerCase();
+                      const lbl = labelOf(el);
+                      const nm = el.getAttribute('name') || '';
+                      return {
+                        selector: el.id ? '#' + el.id : nm ? el.tagName.toLowerCase() + '[name="' + nm + '"]' : el.tagName.toLowerCase(),
+                        type: t, name: nm, label: lbl,
+                        required: el.required || el.getAttribute('aria-required') === 'true',
+                        is_sensitive: t === 'password' || sensRe.test(nm + ' ' + (el.id||'') + ' ' + lbl)
+                      };
+                    });
+                    return { id: f.id || '', action: f.action || '', method: (f.method || 'get').toLowerCase(), fields, has_sensitive_fields: fields.some(x => x.is_sensitive) };
+                  });
+                  const tables = Array.from(document.querySelectorAll('table')).slice(0, 8).map(tb => {
+                    const trs = Array.from(tb.querySelectorAll('tr')).slice(0, 26).map(r => Array.from(r.querySelectorAll('th,td')).slice(0, 12).map(c => (c.innerText || '').trim().slice(0, 120)));
+                    return { headers: trs[0] || [], rows: trs.slice(1) };
+                  });
+                  const lists = Array.from(document.querySelectorAll('ul,ol')).slice(0, 12).map(l => Array.from(l.querySelectorAll(':scope > li')).slice(0, 25).map(li => (li.innerText || '').trim().slice(0, 160)).filter(Boolean)).filter(a => a.length > 0);
+                  const errors = Array.from(document.querySelectorAll('[role=alert],.error,.error-message,.invalid-feedback,.form-error')).slice(0, 20).map(e => (e.innerText || '').trim().slice(0, 200)).filter(Boolean);
+                  return { headings, landmarks, buttons: btns, links, inputs, forms, tables, lists, errors, title: document.title, url: location.href };
+                }""")
+                return _wrap_untrusted_web_data({
+                    "ok": True,
+                    "action": action,
+                    "engine": "playwright",
+                    "page_fingerprint": fp,
+                    "page_changed": changed,
+                    "headless": bool(s._current_headless),
+                    "profile_dir": str(s._profile_dir),
+                    **dom_data,
+                }, text)
+            return BROWSER_SESSION.run(_do_read, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": action, "engine": "playwright", "error": f"Playwright {action} failed: {exc}"}
 
     if action in ("list_tabs", "switch_tab", "close_tab"):
         if not BROWSER_SESSION.is_available():
-            if action == "list_tabs":
-                windows, werr = get_windows_list()
-                if windows is not None:
-                    browser_re = re.compile(r"chrome|chromium|firefox|edge|brave|opera|youtube|flipkart|amazon", re.I)
-                    b_wins = [w for w in windows if browser_re.search(w.get("title", ""))] or windows
+            return {"ok": False, "action": action, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_tabs(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                _, pages = s._ensure_open(headless=headless)
+                if action == "list_tabs":
                     return {
                         "ok": True,
                         "action": "list_tabs",
-                        "fallback": "window_list",
-                        "active_index": 0,
-                        "tabs": [{"index": i, "id": w.get("id", ""), "url": "", "title": w.get("title", "")} for i, w in enumerate(b_wins)],
-                        "note": "Playwright not installed — returning open desktop browser windows instead.",
+                        "engine": "playwright",
+                        "active_index": s._active_index,
+                        "tabs": [{"index": i, "url": p.url, "title": p.title()} for i, p in enumerate(pages)],
                     }
-                return {"ok": False, "error": werr or "Could not list browser windows (install playwright for per-tab inspection)."}
-            if action == "close_tab":
-                return action_close_tab({})
-            idx = int(body.get("tab_index") if body.get("tab_index") is not None else 0)
-            windows, _ = get_windows_list()
-            if windows:
-                browser_re = re.compile(r"chrome|chromium|firefox|edge|brave|opera|youtube|flipkart|amazon", re.I)
-                b_wins = [w for w in windows if browser_re.search(w.get("title", ""))] or windows
-                if 0 <= idx < len(b_wins):
-                    return action_focus_window({"id": b_wins[idx].get("id", ""), "title": b_wins[idx].get("title", "")})
-            return {"ok": False, "error": "switch_tab fallback could not find a matching browser window."}
-        with BROWSER_SESSION._lock:
-            _, pages = BROWSER_SESSION._ensure_open(headless=True)
-            if action == "list_tabs":
-                return {
-                    "ok": True,
-                    "action": "list_tabs",
-                    "active_index": BROWSER_SESSION._active_index,
-                    "tabs": [{"index": i, "url": p.url, "title": p.title()} for i, p in enumerate(pages)],
-                }
-            idx = int(body.get("tab_index") if body.get("tab_index") is not None else 0)
-            if idx < 0 or idx >= len(pages):
-                return {"ok": False, "error": f"Invalid tab_index {idx}; open tabs: 0..{len(pages) - 1}"}
-            if action == "switch_tab":
-                BROWSER_SESSION._active_index = idx
-                pages[idx].bring_to_front()
-                return {"ok": True, "action": "switch_tab", "active_index": idx, "url": pages[idx].url, "title": pages[idx].title()}
-            if len(pages) == 1:
-                pages[0].goto("about:blank")
-                return {"ok": True, "action": "close_tab", "closed_index": 0, "tab_count": 1}
-            pages[idx].close()
-            BROWSER_SESSION._active_index = max(0, min(BROWSER_SESSION._active_index, len(pages) - 2))
-            return {"ok": True, "action": "close_tab", "closed_index": idx, "tab_count": len(pages) - 1}
+                idx = int(body.get("tab_index") if body.get("tab_index") is not None else 0)
+                if idx < 0 or idx >= len(pages):
+                    return {"ok": False, "error": f"Invalid tab_index {idx}; open tabs: 0..{len(pages) - 1}"}
+                if action == "switch_tab":
+                    s._active_index = idx
+                    pages[idx].bring_to_front()
+                    return {"ok": True, "action": "switch_tab", "engine": "playwright", "active_index": idx, "url": pages[idx].url, "title": pages[idx].title()}
+                if len(pages) == 1:
+                    pages[0].goto("about:blank")
+                    return {"ok": True, "action": "close_tab", "engine": "playwright", "closed_index": 0, "tab_count": 1}
+                pages[idx].close()
+                s._active_index = max(0, min(s._active_index, len(pages) - 2))
+                return {"ok": True, "action": "close_tab", "engine": "playwright", "closed_index": idx, "tab_count": len(pages) - 1}
+            return BROWSER_SESSION.run(_do_tabs, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": action, "engine": "playwright", "error": f"Playwright {action} failed: {exc}"}
 
     if action == "scroll":
         direction = str(body.get("direction") or "down").lower()
         delta_y = int(body.get("delta_y") or (600 if direction == "down" else -600 if direction == "up" else 0))
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
-                    if url:
-                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    before_y = page.evaluate("() => window.scrollY")
-                    if direction == "top":
-                        page.evaluate("window.scrollTo(0, 0)")
-                    elif direction == "bottom":
-                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    else:
-                        page.mouse.wheel(0, delta_y)
-                    page.wait_for_timeout(150)
-                    after_y = page.evaluate("() => window.scrollY")
-                    return {"ok": True, "action": "scroll", "direction": direction, "delta_y": delta_y, "url": page.url, "scroll_changed": after_y != before_y, "scroll_y_after": after_y}
-            except Exception as exc:
-                return {"ok": False, "error": f"Scroll failed: {exc}"}
-        steps = max(1, min(12, abs(delta_y) // 120 or 4))
-        return action_mouse_click({"scroll_y": -steps if delta_y > 0 else steps})
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "scroll", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_scroll(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                before_y = page.evaluate("() => window.scrollY")
+                if direction == "top":
+                    page.evaluate("window.scrollTo(0, 0)")
+                elif direction == "bottom":
+                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                else:
+                    page.mouse.wheel(0, delta_y)
+                page.wait_for_timeout(150)
+                after_y = page.evaluate("() => window.scrollY")
+                return {
+                    "ok": True,
+                    "action": "scroll",
+                    "engine": "playwright",
+                    "direction": direction,
+                    "delta_y": delta_y,
+                    "url": page.url,
+                    "scroll_changed": after_y != before_y,
+                    "scroll_y_after": after_y,
+                }
+            return BROWSER_SESSION.run(_do_scroll, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "scroll", "engine": "playwright", "error": f"Scroll failed: {exc}"}
 
     if action == "download_file":
         if not url:
@@ -3588,95 +4242,153 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
         file_path_raw = str(body.get("file_path") or input_text or "").strip()
         if not file_path_raw:
             return {"ok": False, "error": "file_path is required for upload_file"}
-        resolved, path_err = resolve_path(file_path_raw, ensure_config())
+        resolved, path_err = resolve_path(file_path_raw, require_home=True, cfg=ensure_config())
         if path_err or not resolved or not resolved.exists() or not resolved.is_file():
             return {"ok": False, "error": path_err or f"Upload file not found: {file_path_raw}"}
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
-                    if url:
-                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    loc, strat = _playwright_resolve_locator(page, selector_or_text or "input[type='file']")
-                    loc.set_input_files(str(resolved), timeout=min(timeout_ms, 8000))
-                    return {"ok": True, "action": "upload_file", "engine": "playwright", "strategy": strat, "file": str(resolved), "url": page.url}
-            except Exception as exc:
-                return {"ok": False, "error": f"Playwright upload_file failed: {exc}"}
-        return {"ok": False, "error": "upload_file requires Playwright browser automation (pip install playwright)."}
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "upload_file", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_upload(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                loc, strat = _playwright_resolve_locator(page, selector_or_text or "input[type='file']")
+                loc.set_input_files(str(resolved), timeout=min(timeout_ms, 8000))
+                return {"ok": True, "action": "upload_file", "engine": "playwright", "strategy": strat, "file": str(resolved), "url": page.url}
+            return BROWSER_SESSION.run(_do_upload, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "upload_file", "engine": "playwright", "error": f"Playwright upload_file failed: {exc}"}
 
     if action in ("click_text", "click_element", "fill", "select_option", "submit_form"):
-        if BROWSER_SESSION.is_available():
-            try:
-                with BROWSER_SESSION._lock:
-                    page, _ = BROWSER_SESSION._ensure_open(headless=bool(body.get("headless", False)))
-                    if url:
-                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    prev_url = page.url
-                    strategy = "direct"
-                    if action == "click_element" and selector_or_text:
-                        loc, strategy = _playwright_resolve_locator(page, selector_or_text, str(body.get("role") or ""))
-                        loc.click(timeout=min(timeout_ms, 8000))
-                    elif action == "click_text" and selector_or_text:
-                        loc, strategy = _playwright_resolve_locator(page, selector_or_text, str(body.get("role") or ""))
-                        loc.click(timeout=min(timeout_ms, 8000))
-                    elif action == "select_option" and selector_or_text:
-                        loc, strategy = _playwright_resolve_locator(page, selector_or_text, "combobox")
-                        loc.select_option(input_text, timeout=min(timeout_ms, 8000))
-                    elif action == "fill" and input_text:
-                        if selector_or_text:
-                            loc, strategy = _playwright_resolve_locator(page, selector_or_text, "textbox")
-                            loc.fill(input_text, timeout=min(timeout_ms, 8000))
-                        else:
-                            page.keyboard.type(input_text)
-                    elif action == "submit_form":
-                        if selector_or_text:
-                            loc, strategy = _playwright_resolve_locator(page, selector_or_text, "button")
-                            loc.click(timeout=5000)
-                        else:
-                            page.keyboard.press("Enter")
-                    return {
-                        "ok": True,
-                        "action": action,
-                        "engine": "playwright",
-                        "locator_strategy": strategy,
-                        "previous_url": prev_url,
-                        "url": page.url,
-                        "page_changed": page.url != prev_url,
-                        "title": page.title(),
-                    }
-            except Exception as exc:
-                if not url:
-                    return {"ok": False, "error": f"Playwright {action} failed: {exc}"}
-
-        if url:
-            action_open_url({"url": url})
-            time.sleep(1.2)
-        if action == "fill" and input_text:
-            res = action_type_text({"text": input_text})
-            return {"ok": bool(res.get("ok")), "action": action, "typed_chars": len(input_text), "fallback": True}
-        return {
-            "ok": False,
-            "action": action,
-            "fallback": True,
-            "error": (
-                f"Playwright unavailable to verify DOM {action}; "
-                + (f"opened '{url}' in OS browser only." if url else "no action executed.")
-            ),
-            "summary": f"Playwright unavailable for direct DOM {action}; did not report unverified completion.",
-        }
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": action, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_interact(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                prev_url = page.url
+                strategy = "direct"
+                if action == "click_element" and selector_or_text:
+                    loc, strategy = _playwright_resolve_locator(page, selector_or_text, str(body.get("role") or ""))
+                    loc.click(timeout=min(timeout_ms, 8000))
+                elif action == "click_text" and selector_or_text:
+                    loc, strategy = _playwright_resolve_locator(page, selector_or_text, str(body.get("role") or ""))
+                    loc.click(timeout=min(timeout_ms, 8000))
+                elif action == "select_option" and selector_or_text:
+                    loc, strategy = _playwright_resolve_locator(page, selector_or_text, "combobox")
+                    loc.select_option(input_text, timeout=min(timeout_ms, 8000))
+                elif action == "fill" and input_text:
+                    if selector_or_text:
+                        loc, strategy = _playwright_resolve_locator(page, selector_or_text, "textbox")
+                        loc.fill(input_text, timeout=min(timeout_ms, 8000))
+                    else:
+                        page.keyboard.type(input_text)
+                elif action == "submit_form":
+                    if selector_or_text:
+                        loc, strategy = _playwright_resolve_locator(page, selector_or_text, "button")
+                        loc.click(timeout=5000)
+                    else:
+                        page.keyboard.press("Enter")
+                return {
+                    "ok": True,
+                    "action": action,
+                    "engine": "playwright",
+                    "locator_strategy": strategy,
+                    "previous_url": prev_url,
+                    "url": page.url,
+                    "page_changed": page.url != prev_url,
+                    "title": page.title(),
+                }
+            return BROWSER_SESSION.run(_do_interact, timeout=worker_timeout)
+        except Exception as exc:
+            # Never silently fall back to xdg-open / action_type_text and report success.
+            return {"ok": False, "action": action, "engine": "playwright", "error": f"Playwright {action} failed: {exc}"}
 
     return {"ok": False, "error": f"Unsupported browser_task action '{action}'"}
 
 
 _RETRYABLE_BROWSER_ACTIONS = {
     "open_url", "navigate", "read_page", "analyze_page", "extract_structured",
-    "detect_forms", "inspect_dom", "list_tabs", "scroll", "search",
+    "detect_forms", "inspect_dom", "list_tabs", "scroll", "search", "observe",
 }
 
 
 def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Performs advanced single-step or multi-step browser automation with security, retries & confirmation gates."""
+    """Performs single-step, observe/act loop, or multi-step browser automation with security & confirmation gates."""
     action = str(body.get("action") or "open_url").strip().lower()
+
+    if action == "run_loop":
+        actions = body.get("actions")
+        if not isinstance(actions, list) or len(actions) == 0:
+            return {"ok": False, "action": "run_loop", "error": "actions array is required for run_loop."}
+        if len(actions) > 15:
+            return {"ok": False, "action": "run_loop", "error": "run_loop supports up to 15 actions."}
+        parent_confirmed = bool(body.get("confirmed", False))
+        headless = body.get("headless") is True
+        history: List[Dict[str, Any]] = []
+        failed_tries = 0
+        for idx, step in enumerate(actions):
+            if not isinstance(step, dict):
+                return {"ok": False, "action": "run_loop", "history": history, "error": f"Action {idx + 1} is not an object."}
+            obs_before = _execute_single_browser_step({"action": "observe", "headless": headless, "url": str(step.get("url") or "") if idx == 0 else ""})
+            if not obs_before.get("ok"):
+                return {"ok": False, "action": "run_loop", "step": idx + 1, "observe_before": obs_before, "history": history, "error": obs_before.get("error") or "Initial observe failed."}
+            if obs_before.get("captcha_detected") or obs_before.get("otp_detected"):
+                return {
+                    "ok": False,
+                    "action": "run_loop",
+                    "step": idx + 1,
+                    "security_blocked": True,
+                    "captcha_detected": bool(obs_before.get("captcha_detected")),
+                    "otp_detected": bool(obs_before.get("otp_detected")),
+                    "observe_before": obs_before,
+                    "history": history,
+                    "error": "Stopped: CAPTCHA or OTP detected. Complete verification manually in the browser window.",
+                }
+            act_payload = dict(step)
+            act_payload["action"] = "act"
+            act_payload["observe_id"] = obs_before.get("observe_id")
+            act_payload["headless"] = headless
+            if parent_confirmed and "confirmed" not in act_payload:
+                act_payload["confirmed"] = True
+            act_res = _execute_single_browser_step(act_payload)
+            if act_res.get("needs_confirmation") or act_res.get("security_blocked"):
+                return {"ok": False, "action": "run_loop", "step": idx + 1, "observe_before": obs_before, "act_result": act_res, "history": history, **({k: act_res[k] for k in ("needs_confirmation", "security_blocked") if k in act_res}), "error": act_res.get("error") or "Action blocked pending confirmation."}
+            if not act_res.get("ok"):
+                failed_tries += 1
+                history.append({"step": idx + 1, "observe_before_id": obs_before.get("observe_id"), "act": act_res})
+                if failed_tries >= _MAX_CONSECUTIVE_BROWSER_FAILURES or act_res.get("stopped"):
+                    return {
+                        "ok": False,
+                        "action": "run_loop",
+                        "stopped": True,
+                        "failed_tries": failed_tries,
+                        "step": idx + 1,
+                        "history": history,
+                        "error": f"Stopped after {failed_tries} failed tries. Last reason: {act_res.get('error')}",
+                    }
+                continue
+            failed_tries = 0
+            obs_after = _execute_single_browser_step({"action": "observe", "headless": headless})
+            verified = bool(
+                obs_after.get("ok")
+                and (
+                    obs_after.get("page_fingerprint") != obs_before.get("page_fingerprint")
+                    or obs_after.get("url") != obs_before.get("url")
+                    or obs_after.get("scroll_y") != obs_before.get("scroll_y")
+                    or act_payload.get("op") == "type"
+                )
+            )
+            history.append({
+                "step": idx + 1,
+                "observe_before_id": obs_before.get("observe_id"),
+                "act": act_res,
+                "observe_after_id": obs_after.get("observe_id"),
+                "verified": verified,
+            })
+        return {"ok": True, "action": "run_loop", "completed_steps": len(history), "history": history}
+
     if action == "multi_step":
         steps = body.get("steps")
         if isinstance(steps, str):
@@ -3691,6 +4403,7 @@ def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
         parent_confirmed = bool(body.get("confirmed", False))
         start_from = max(0, int(body.get("resume_from_step") or 0))
         step_results: List[Dict[str, Any]] = []
+        consecutive_failures = 0
         for idx, step in enumerate(steps):
             if idx < start_from:
                 step_results.append({"step": idx + 1, "ok": True, "skipped_checkpoint": True})
@@ -3706,21 +4419,24 @@ def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
             res: Dict[str, Any] = {"ok": False, "error": "not_run"}
             for attempt in range(max_retries + 1):
                 res = _execute_single_browser_step(step_payload)
-                if res.get("ok") or res.get("security_blocked") or res.get("needs_confirmation"):
+                if res.get("ok") or res.get("security_blocked") or res.get("needs_confirmation") or res.get("stopped"):
                     break
                 if attempt < max_retries:
                     time.sleep(0.35)
             step_results.append({"step": idx + 1, "action": step.get("action"), **res})
             if not res.get("ok"):
+                consecutive_failures += 1
                 return {
                     "ok": False,
                     "action": "multi_step",
                     "completed_steps": idx,
                     "total_steps": len(steps),
                     "checkpoint_step": idx,
+                    "failed_tries": consecutive_failures,
                     "step_results": step_results,
                     "error": res.get("error") or f"Step {idx + 1} failed",
                 }
+            consecutive_failures = 0
         return {
             "ok": True,
             "action": "multi_step",
@@ -6768,6 +7484,7 @@ def main() -> int:
 
     def handle_sig(_signum: int, _frame: Any) -> None:
         LOGGER.info("Shutting down mayra-desktop...")
+        BROWSER_SESSION.close()
         _stop_visual()
         audio_hub.stop()
         hotkey_service.stop()
@@ -6781,6 +7498,7 @@ def main() -> int:
     try:
         server.serve_forever()
     finally:
+        BROWSER_SESSION.close()
         _stop_visual()
         audio_hub.stop()
         hotkey_service.stop()

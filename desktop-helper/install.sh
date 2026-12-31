@@ -52,6 +52,9 @@ mkdir -p "${APP_DIR}" "${MODELS_DIR}" "${CONFIG_DIR}" "${AUTOSTART_DIR}"
 chmod 700 "${CONFIG_DIR}" 2>/dev/null || true
 cp "${SCRIPT_DIR}/mayra_desktop.py" "${APP_DIR}/mayra_desktop.py"
 cp "${SCRIPT_DIR}/requirements.txt" "${APP_DIR}/requirements.txt"
+if [ -f "${SCRIPT_DIR}/requirements-visual.txt" ]; then
+  cp "${SCRIPT_DIR}/requirements-visual.txt" "${APP_DIR}/requirements-visual.txt"
+fi
 chmod +x "${APP_DIR}/mayra_desktop.py"
 
 echo "[3/7] Creating Python virtual environment and installing dependencies..."
@@ -63,6 +66,7 @@ if [ ! -x "${VENV_DIR}/bin/python" ]; then
 fi
 
 PIP_BIN="${VENV_DIR}/bin/pip"
+VENV_PY="${VENV_DIR}/bin/python"
 if [ -x "${PIP_BIN}" ]; then
   "${PIP_BIN}" install --upgrade pip >/dev/null 2>&1 || true
   for pkg in sounddevice numpy pynput vosk; do
@@ -70,8 +74,21 @@ if [ -x "${PIP_BIN}" ]; then
       echo "  -> Note: Optional Python package '${pkg}' failed to install on this Python version; continuing."
     fi
   done
+  echo "  -> Installing Playwright browser control inside venv..."
+  if "${PIP_BIN}" install -q "playwright>=1.40.0"; then
+    if command -v apt-get >/dev/null 2>&1; then
+      run_priv "${VENV_PY}" -m playwright install-deps chromium >/dev/null 2>&1 || echo "  -> Note: playwright install-deps chromium returned non-zero; continuing to install Chromium binary."
+    fi
+    if ! "${VENV_PY}" -m playwright install chromium; then
+      echo "  -> WARNING: Failed to download Playwright Chromium browser. Browser control will report this error until installed."
+    else
+      echo "  -> Playwright + Chromium installed in ${VENV_DIR}."
+    fi
+  else
+    echo "  -> WARNING: Failed to install playwright in ${VENV_DIR}. Browser control will remain unavailable."
+  fi
 else
-  echo "  -> Warning: venv pip not available; skipping optional Python helper packages."
+  echo "  -> Warning: venv pip not available; skipping Python helper packages (including Playwright)."
 fi
 
 echo "[4/7] Downloading offline Vosk wake-word model (optional)..."
