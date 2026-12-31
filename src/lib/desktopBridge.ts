@@ -568,20 +568,30 @@ function isDestructiveOrOverwriteAction(path: string, body: Record<string, unkno
       act === "click_text" ||
       act === "click_element" ||
       act === "fill" ||
+      act === "select_option" ||
       act === "submit_form" ||
+      act === "upload_file" ||
+      act === "download_file" ||
       act === "multi_step"
     ) {
+      const isHigh = act === "submit_form" || act === "upload_file" || act === "download_file";
       return {
         needsConfirm: true,
-        risk: act === "submit_form" ? "high" : "medium",
+        risk: isHigh ? "high" : "medium",
         reason:
           act === "submit_form"
             ? `MAYRA will submit a browser form (${String(body.selector_or_text || body.url || "active page")}).`
-            : act === "multi_step"
-              ? "MAYRA will run a multi-step browser automation workflow."
-              : act === "click_text" || act === "click_element"
-                ? `MAYRA will click browser element "${String(body.selector_or_text || "")}".`
-                : `MAYRA will fill text into browser field "${String(body.selector_or_text || "active input")}".`,
+            : act === "upload_file"
+              ? `MAYRA will upload local file "${String(body.file_path || "")}" to the active webpage.`
+              : act === "download_file"
+                ? `MAYRA will download "${String(body.url || "")}" into ~/Downloads (max 25 MB).`
+                : act === "multi_step"
+                  ? "MAYRA will run a multi-step browser automation workflow."
+                  : act === "select_option"
+                    ? `MAYRA will select option "${String(body.input_text || "")}" in "${String(body.selector_or_text || "")}".`
+                    : act === "click_text" || act === "click_element"
+                      ? `MAYRA will click browser element "${String(body.selector_or_text || "")}".`
+                      : `MAYRA will fill text into browser field "${String(body.selector_or_text || "active input")}".`,
       };
     }
   }
@@ -1188,14 +1198,23 @@ export function getAgentToolTier(
     (args?.action === "click_text" ||
       args?.action === "click_element" ||
       args?.action === "fill" ||
+      args?.action === "select_option" ||
       args?.action === "submit_form" ||
+      args?.action === "upload_file" ||
+      args?.action === "download_file" ||
       args?.action === "multi_step")
   ) {
     return 2;
   }
   if (
     toolName === "desktop_browser_task" &&
-    (args?.action === "read_page" || args?.action === "inspect_dom" || args?.action === "list_tabs")
+    (args?.action === "read_page" ||
+      args?.action === "analyze_page" ||
+      args?.action === "extract_structured" ||
+      args?.action === "detect_forms" ||
+      args?.action === "inspect_dom" ||
+      args?.action === "list_tabs" ||
+      args?.action === "screenshot")
   ) {
     return 0;
   }

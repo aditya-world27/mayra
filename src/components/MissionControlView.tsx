@@ -28,6 +28,7 @@ import {
 import { MayraAiCore3D, AiCoreState } from "./MayraAiCore3D";
 import { MultiAgentOrchestratorPanel } from "./MultiAgentOrchestratorPanel";
 import { ComputerUsePanel } from "./ComputerUsePanel";
+import { BrowserAutomationPanel } from "./BrowserAutomationPanel";
 import { FeatureRegistryPanel } from "./FeatureRegistryPanel";
 import { GestureWorkspacePanel } from "./GestureWorkspacePanel";
 import { MayraIssuesPanel } from "./MayraIssuesPanel";
@@ -61,7 +62,7 @@ import {
   UserProfile,
 } from "../types/mayra";
 
-type MissionTab = "overview" | "workspace" | "computer_use" | "execute" | "registry" | "healing" | "issues" | "research" | "memory";
+type MissionTab = "overview" | "workspace" | "computer_use" | "browser" | "execute" | "registry" | "healing" | "issues" | "research" | "memory";
 
 interface ResearchSource {
   title: string;
@@ -115,6 +116,7 @@ const TABS: Array<{
   { id: "overview", label: "Overview", icon: Activity },
   { id: "workspace", label: "Gesture Workspace", icon: Hand },
   { id: "computer_use", label: "Computer Use", icon: MousePointer2 },
+  { id: "browser", label: "Browser Automation", icon: Globe },
   { id: "execute", label: "Mission Execution", icon: GitBranch },
   { id: "registry", label: "Feature Registry", icon: Layers },
   { id: "healing", label: "Self-Healing", icon: ShieldCheck },
@@ -605,6 +607,9 @@ export const MissionControlView: React.FC<MissionControlViewProps> = ({
           getHeaders={buildRequestHeaders}
         />
       )}
+
+      {/* TAB 1C: Advanced Browser Automation Engine */}
+      {tab === "browser" && <BrowserAutomationPanel helperConnected={helperConnected} />}
 
       {/* TAB 2: Autonomous Multi-Agent Mission Execution (reuses existing orchestrator DAG) */}
       {tab === "execute" && (

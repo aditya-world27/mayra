@@ -430,18 +430,18 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "desktop_browser_task",
     description:
-      "Perform Friday/JARVIS-level desktop browser automation on Kali Linux or Windows: open URLs, Google/Bing/YouTube search, YouTube play, read webpage text, inspect DOM buttons/links/inputs, scroll, list/switch/close tabs, click elements, fill inputs, submit forms (confirmation required), or execute multi_step workflows. Never bypasses CAPTCHA/MFA/OTP/paywalls.",
+      "Perform advanced desktop browser automation on Kali Linux or Windows: open URLs, navigate (back/forward/reload), Google/Bing/YouTube search, YouTube play, read webpage text, analyze page structure/accessibility, extract structured tables/lists, detect forms & errors, inspect DOM, select dropdown options, scroll, tab management (list/new/switch/close), screenshot, click elements with smart fallback locators, fill safe inputs, upload user-selected files (confirmation required), download safe public files to ~/Downloads (confirmation required), submit forms (confirmation required), or execute multi_step workflows with checkpoints & bounded retries. Never bypasses CAPTCHA/MFA/OTP/paywalls or touches passwords/cookies/tokens.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
           description:
-            "One of: open_url, search, youtube_play, read_page, inspect_dom, click_text, click_element, fill, submit_form, scroll, list_tabs, switch_tab, close_tab, multi_step.",
+            "One of: open_url, navigate, search, youtube_play, youtube_pause, youtube_resume, youtube_next, youtube_prev, read_page, analyze_page, extract_structured, detect_forms, inspect_dom, click_text, click_element, fill, select_option, submit_form, upload_file, download_file, scroll, screenshot, list_tabs, new_tab, switch_tab, close_tab, multi_step.",
         },
         url: {
           type: Type.STRING,
-          description: "Target http:// or https:// URL.",
+          description: "Target public http:// or https:// URL.",
         },
         query: {
           type: Type.STRING,
@@ -453,15 +453,23 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         selector_or_text: {
           type: Type.STRING,
-          description: "Visible button/link text (for click_text) or CSS selector (for click_element/fill/submit_form).",
+          description: "Visible button/link/label text or CSS selector (smart locator fallback order: CSS -> label -> placeholder -> role -> text).",
+        },
+        role: {
+          type: Type.STRING,
+          description: "Optional ARIA role hint (button, link, textbox, combobox).",
         },
         input_text: {
           type: Type.STRING,
-          description: "Text to enter when action='fill'.",
+          description: "Text to enter for action='fill' or option value/label for action='select_option'.",
+        },
+        file_path: {
+          type: Type.STRING,
+          description: "Local home-scoped file path for action='upload_file' (requires confirmation).",
         },
         direction: {
           type: Type.STRING,
-          description: "Scroll direction for action='scroll': 'up', 'down', 'top', or 'bottom'.",
+          description: "Direction for 'scroll' ('up', 'down', 'top', 'bottom') or 'navigate' ('back', 'forward', 'reload').",
         },
         delta_y: {
           type: Type.INTEGER,
@@ -471,10 +479,14 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           type: Type.INTEGER,
           description: "Zero-based browser tab index for switch_tab or close_tab.",
         },
+        resume_from_step: {
+          type: Type.INTEGER,
+          description: "Optional 0-based checkpoint index when resuming a multi_step browser workflow.",
+        },
         steps: {
           type: Type.STRING,
           description:
-            "JSON array string of step objects (max 10) for action='multi_step', e.g. '[{\"action\":\"open_url\",\"url\":\"https://example.com\"},{\"action\":\"read_page\"}]'.",
+            "JSON array string of step objects (max 15) for action='multi_step', e.g. '[{\"action\":\"open_url\",\"url\":\"https://example.com\"},{\"action\":\"analyze_page\"}]'.",
         },
       },
       required: ["action"],
