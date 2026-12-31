@@ -373,7 +373,7 @@ export async function autoPairLocalDesktopToken(): Promise<string | null> {
 }
 
 export async function checkDesktopHelperHealth(
-  timeoutMs = 2600
+  timeoutMs = 1200
 ): Promise<DesktopBridgeSnapshot> {
   const baseUrl = readUrl();
   let token = readToken();
@@ -474,9 +474,93 @@ export async function checkDesktopHelperHealth(
   }
 }
 
-export function emergencyStopDesktopBridge(): void {
+function sendHelperStopSignal(source: "button" | "voice" | "hotkey"): void {
+  if (typeof window === "undefined") return;
+  const baseUrl = readUrl();
+  const token = readToken();
+  if (!baseUrl || !token) return;
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 1500);
+  void fetch(`${baseUrl}/stop`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Mayra-Token": token,
+    },
+    body: JSON.stringify({
+      source,
+      reason: `STOP triggered via ${source}.`,
+    }),
+    signal: ctrl.signal,
+    keepalive: true,
+  })
+    .catch(() => {
+      // Ignore offline errors during stop
+    })
+    .finally(() => window.clearTimeout(timer));
+}
+
+let softCancelledAt = 0;
+
+/**
+ * Cancels any currently running desktop/browser task without permanently locking
+ * the bridge in localStorage (used for conversational voice "stop"/"ruko").
+ */
+export function cancelActiveDesktopTask(source: "voice" | "button" = "voice"): void {
+  softCancelledAt = Date.now();
+  if (typeof window !== "undefined") {
+    sendHelperStopSignal(source);
+  }
+  for (const ctrl of activeControllers) {
+    try {
+      ctrl.abort();
+    } catch {
+      // Ignore abort errors
+    }
+  }
+  activeControllers.clear();
+  logDesktopEvent(
+    "Active Desktop Task Cancelled",
+    `Sent STOP to helper (${source}) without disabling the bridge.`,
+    "restricted"
+  );
+}
+
+/**
+ * Clears a previous conversational soft-cancel on the Python helper when the user
+ * explicitly issues a new command. Never overrides a hard Emergency Stop.
+ */
+export async function resumeAfterSoftCancel(): Promise<void> {
+  if (!softCancelledAt || readStopped()) return;
+  softCancelledAt = 0;
+  if (typeof window === "undefined") return;
+  const baseUrl = readUrl();
+  const token = readToken();
+  if (!baseUrl || !token) return;
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 1500);
+  try {
+    await fetch(`${baseUrl}/resume`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Mayra-Token": token,
+      },
+      body: JSON.stringify({}),
+      signal: ctrl.signal,
+    });
+  } catch {
+    // Best-effort resume; subsequent action reports connectivity errors honestly.
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export function emergencyStopDesktopBridge(source: "button" | "voice" | "hotkey" = "button"): void {
+  softCancelledAt = 0;
   if (typeof window !== "undefined") {
     window.localStorage.setItem(STORAGE_STOPPED_KEY, "true");
+    sendHelperStopSignal(source);
   }
   for (const ctrl of activeControllers) {
     try {
@@ -494,14 +578,36 @@ export function emergencyStopDesktopBridge(): void {
   });
   logDesktopEvent(
     "Desktop Bridge Emergency Stop",
-    "All Kali desktop helper calls disabled immediately by user.",
+    `All Kali desktop helper calls disabled immediately (${source}).`,
     "restricted"
   );
 }
 
 export async function resumeDesktopBridge(): Promise<DesktopBridgeSnapshot> {
+  softCancelledAt = 0;
   if (typeof window !== "undefined") {
     window.localStorage.setItem(STORAGE_STOPPED_KEY, "false");
+    const baseUrl = readUrl();
+    const token = readToken();
+    if (baseUrl && token) {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 1500);
+      try {
+        await fetch(`${baseUrl}/resume`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Mayra-Token": token,
+          },
+          body: JSON.stringify({}),
+          signal: ctrl.signal,
+        });
+      } catch {
+        // Health check below will report offline state if unreachable
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
   }
   updateSnapshot({
     emergencyStopped: false,

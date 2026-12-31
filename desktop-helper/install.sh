@@ -28,8 +28,8 @@ run_priv() {
 
 echo "[1/7] Checking Linux desktop packages (only installs missing packages)..."
 if command -v apt-get >/dev/null 2>&1; then
-  CORE_PKGS=(python3 python3-venv python3-pip libportaudio2 xdotool wmctrl scrot xdg-utils curl unzip)
-  OPT_PKGS=(tesseract-ocr playerctl pulseaudio-utils libnotify-bin imagemagick espeak-ng xclip xsel slop)
+  CORE_PKGS=(python3 python3-venv python3-pip python3-pyatspi gir1.2-atspi-2.0 libportaudio2 xdotool wmctrl scrot tesseract-ocr xdg-utils curl unzip)
+  OPT_PKGS=(playerctl pulseaudio-utils libnotify-bin imagemagick espeak-ng xclip xsel slop)
   MISSING_PKGS=()
   for pkg in "${CORE_PKGS[@]}" "${OPT_PKGS[@]}"; do
     if ! dpkg -s "${pkg}" >/dev/null 2>&1; then
@@ -59,14 +59,29 @@ chmod +x "${APP_DIR}/mayra_desktop.py"
 
 echo "[3/7] Creating Python virtual environment and installing dependencies..."
 if [ ! -x "${VENV_DIR}/bin/python" ]; then
-  python3 -m venv "${VENV_DIR}" || {
-    echo "  -> python3-venv failed; installing with --without-pip fallback..."
-    python3 -m venv --system-site-packages "${VENV_DIR}" || true
+  # --system-site-packages lets the venv import apt-installed python3-pyatspi / gir1.2-atspi-2.0 (gi)
+  python3 -m venv --system-site-packages "${VENV_DIR}" || {
+    echo "  -> python3-venv failed; retrying with --without-pip fallback..."
+    python3 -m venv --system-site-packages --without-pip "${VENV_DIR}" || true
   }
+elif [ -f "${VENV_DIR}/pyvenv.cfg" ]; then
+  # Ensure existing venvs can also import system AT-SPI bindings
+  if grep -q '^include-system-site-packages' "${VENV_DIR}/pyvenv.cfg"; then
+    sed -i 's/^include-system-site-packages.*/include-system-site-packages = true/' "${VENV_DIR}/pyvenv.cfg"
+  else
+    echo 'include-system-site-packages = true' >> "${VENV_DIR}/pyvenv.cfg"
+  fi
 fi
 
 PIP_BIN="${VENV_DIR}/bin/pip"
 VENV_PY="${VENV_DIR}/bin/python"
+if [ -x "${VENV_PY}" ]; then
+  if "${VENV_PY}" -c "import pyatspi" >/dev/null 2>&1; then
+    echo "  -> Verified pyatspi (AT-SPI) import inside ${VENV_DIR}."
+  else
+    echo "  -> WARNING: pyatspi could not be imported inside ${VENV_DIR}. Ensure python3-pyatspi and gir1.2-atspi-2.0 are installed."
+  fi
+fi
 if [ -x "${PIP_BIN}" ]; then
   "${PIP_BIN}" install --upgrade pip >/dev/null 2>&1 || true
   for pkg in sounddevice numpy pynput vosk; do

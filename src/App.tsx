@@ -250,6 +250,7 @@ import {
 import {
   DesktopSafetyPrompt,
   ScreenContextCaptureResult,
+  cancelActiveDesktopTask,
   checkDesktopHelperHealth,
   desktopBridge,
   emergencyStopDesktopBridge,
@@ -261,6 +262,7 @@ import {
   registerDesktopActivityLogger,
   registerDesktopAuthHeadersGetter,
   registerDesktopConfirmationHandler,
+  resumeAfterSoftCancel,
   sleepDesktopVoice,
   useDesktopBridgeStatus,
 } from "./lib/desktopBridge";
@@ -3283,8 +3285,8 @@ export default function App() {
         typeof opts?.fastTimeoutMs === "number"
           ? opts.fastTimeoutMs
           : isHaunted
-            ? 25000
-            : 22000;
+            ? 14000
+            : 7500;
       const timeoutTimer = window.setTimeout(() => controller.abort(), fetchTimeoutMs);
 
       try {
@@ -4511,6 +4513,15 @@ export default function App() {
                 : m
             )
           );
+          if (inVoiceCallRef.current && !liveClientRef.current?.isConnected() && !voiceMutedRef.current) {
+            setVoicePhase("listening");
+            setCallStatus("Listening to you...");
+            window.setTimeout(() => {
+              if (inVoiceCallRef.current && !voiceMutedRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+                startVoiceRecognitionRef.current();
+              }
+            }, 220);
+          }
         } else {
           const rawErr = err instanceof Error ? err.message : "";
           const isQuotaOrKey = /RESOURCE_EXHAUSTED|exceeded your current quota|quota.*limit|\b429\b|API_KEY|not valid|model/i.test(rawErr);
@@ -4531,15 +4542,20 @@ export default function App() {
           };
           setMessages([...baseMessages, errMsg]);
           if (inVoiceCallRef.current) {
-            void speakText(
-              isHauntedNow
-                ? isQuotaOrKey
-                  ? "Awaaz andhere mein kho gayi hai... nayi key daal kar mujhe phir jagao..."
-                  : "Signal kaanp raha hai... phir se bolo... main sun raha hoon..."
-                : isQuotaOrKey
-                  ? "Abhi AI quota limit pe hai, lekin songs, weather aur websites turant chal rahe hain."
-                  : "Thoda network slow hai, ek baar phir bolo."
-            );
+            const errSpoken = isHauntedNow
+              ? isQuotaOrKey
+                ? "Awaaz andhere mein kho gayi hai... nayi key daal kar mujhe phir jagao..."
+                : "Signal kaanp raha hai... phir se bolo... main sun raha hoon..."
+              : isQuotaOrKey
+                ? "Abhi AI quota limit pe hai, lekin songs, weather aur websites turant chal rahe hain."
+                : "Thoda network slow hai, ek baar phir bolo.";
+            void speakText(errSpoken, () => {
+              if (inVoiceCallRef.current && !liveClientRef.current?.isConnected() && !voiceMutedRef.current) {
+                setVoicePhase("listening");
+                setCallStatus("Listening to you...");
+                startVoiceRecognitionRef.current();
+              }
+            });
           }
         }
       } finally {
@@ -4694,11 +4710,26 @@ export default function App() {
       const lowCmd = prompt.trim().toLowerCase();
       if (/^(?:stop|ruko|band\s+karo|stop\s+screen|emergency\s+stop)$/i.test(lowCmd)) {
         window.dispatchEvent(new CustomEvent("mayra:live-agent-stop"));
+        if (lowCmd === "emergency stop") {
+          emergencyStopDesktopBridge("voice");
+        } else {
+          cancelActiveDesktopTask("voice");
+        }
         handleInterruptCall();
         stopSpeaking();
         if (!overrideText) setInputText("");
+        if (inVoiceCallRef.current && !voiceMutedRef.current && lowCmd !== "emergency stop") {
+          setVoicePhase("listening");
+          setCallStatus("Stopped · Listening...");
+          window.setTimeout(() => {
+            if (inVoiceCallRef.current && !voiceMutedRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+              startVoiceRecognitionRef.current();
+            }
+          }, 220);
+        }
         return;
       }
+      void resumeAfterSoftCancel();
       if (/^(?:dance\s+band\s+karo|stop\s+dance|stop\s+dancing|band\s+karo\s+dance)$/i.test(lowCmd)) {
         if (!overrideText) setInputText("");
         setActivePage("voice");
@@ -6797,6 +6828,10 @@ export default function App() {
       setVoicePhase("interrupted");
       setCallStatus("Interrupted · Listening...");
       if (/^(stop|stop speaking|stop talking|band karo|ruko|chup|tomatte)$/i.test(clean)) {
+        if (/^(stop|band karo|ruko|tomatte)$/i.test(clean)) {
+          window.dispatchEvent(new CustomEvent("mayra:live-agent-stop"));
+          cancelActiveDesktopTask("voice");
+        }
         window.setTimeout(() => {
           if (inVoiceCallRef.current && !voiceMutedRef.current) {
             setVoicePhase("listening");

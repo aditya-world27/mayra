@@ -138,6 +138,7 @@ SAFE_RUNTIME_CONFIG_KEYS = {
     "agent_mode_enabled",
     "agent_max_steps",
     "agent_task_timeout_sec",
+    "desktop_fast_mode",
     "autostart_enabled",
     "autostart_start_server",
     "autostart_open_app",
@@ -1884,6 +1885,10 @@ def _normalize_x11_key(raw_key: str) -> Tuple[Optional[str], Optional[str]]:
 
 
 def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
     text = str(body.get("text") or "")
     if not text:
         return {"ok": False, "error": "Missing required field: text"}
@@ -1891,13 +1896,42 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": "Text too long (max 10,000 characters)."}
     press_enter = bool(body.get("press_enter", False))
     force_paste = bool(body.get("use_clipboard", False))
+    fast_mode = _is_fast_mode(body)
+    verify_text_flag = body.get("verify_text", True) is not False
     target_window = str(body.get("window_title") or body.get("focus_window") or "").strip()
+    target_window_id = str(body.get("window_id") or "").strip()
 
-    if target_window:
-        f_res = action_focus_window({"title": target_window})
+    cfg = ensure_config()
+    env = gui_env(cfg)
+    focus_verified = False
+
+    if target_window or target_window_id:
+        f_res = action_focus_window({"title": target_window, "id": target_window_id, "fast_mode": fast_mode, "verify": True})
         if not f_res.get("ok"):
-            return {"ok": False, "error": f"Could not focus target window '{target_window}' before typing: {f_res.get('error')}"}
-        time.sleep(0.12)
+            return {
+                "ok": False,
+                "focus_verified": False,
+                "error": f"Could not focus target window '{target_window or target_window_id}' before typing: {f_res.get('error')}",
+            }
+        # Re-verify active window right before sending keystrokes (single fast check, no extra sleep)
+        verified_ok, actual_title = _verify_window_focus(target_window, target_window_id, cfg, fast_mode=True)
+        if not verified_ok:
+            return {
+                "ok": False,
+                "focus_verified": False,
+                "active_window_title": actual_title,
+                "error": (
+                    f"Target window focus verification failed before typing: "
+                    f"expected '{target_window or target_window_id}', got '{actual_title or 'none'}'."
+                ),
+            }
+        focus_verified = True
+        if not fast_mode:
+            time.sleep(0.08)
+
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
 
     if IS_WINDOWS:
         try:
@@ -1905,14 +1939,19 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
             ctrl = keyboard.Controller()
             ctrl.type(text)
             if press_enter:
-                time.sleep(0.05)
+                if not fast_mode:
+                    time.sleep(0.05)
                 ctrl.tap(keyboard.Key.enter)
             return {
                 "ok": True,
                 "typed_chars": len(text),
                 "method": "pynput",
+                "fast_mode": fast_mode,
+                "focus_verified": focus_verified,
                 "pressed_enter": press_enter,
                 "verified_enter": press_enter,
+                "verified_text": False,
+                "verification_method": "unsupported_windows",
             }
         except Exception as exc:
             return {"ok": False, "error": f"Windows typing failed (install pynput): {exc}"}
@@ -1920,8 +1959,6 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
     if not shutil.which("xdotool"):
         return {"ok": False, "error": "xdotool is not installed"}
 
-    cfg = ensure_config()
-    env = gui_env(cfg)
     active_title = get_active_window_title(cfg)
     is_term = _is_terminal_window_title(active_title)
     has_non_ascii = any(ord(ch) > 127 for ch in text)
@@ -1932,20 +1969,24 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
     if use_paste and (shutil.which("xclip") or shutil.which("xsel")):
         prev_clip = _get_x11_clipboard_raw(env)
         if _set_x11_clipboard_raw(text, env):
-            time.sleep(0.06)
-            paste_proc = subprocess.run(
+            if not fast_mode:
+                time.sleep(0.05)
+            stopped = _check_desktop_stopped()
+            if stopped:
+                return stopped
+            paste_proc = _run_cancelable(
                 ["xdotool", "key", "--clearmodifiers", paste_combo],
                 env=env,
-                capture_output=True,
-                text=True,
                 timeout=10,
             )
-            if paste_proc.returncode == 0:
+            if paste_proc.get("stopped"):
+                return paste_proc
+            if paste_proc.get("returncode") == 0:
                 method = f"clipboard_paste({paste_combo})"
                 # Restore previous clipboard after a safer delay so slow Electron/browser apps finish pasting
                 if prev_clip is not None:
                     def _restore_clip() -> None:
-                        time.sleep(0.85)
+                        time.sleep(0.35 if fast_mode else 0.85)
                         try:
                             _set_x11_clipboard_raw(prev_clip, env)
                         except Exception:
@@ -1957,58 +1998,104 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
             use_paste = False
 
     if not method.startswith("clipboard_paste"):
-        try:
-            proc = subprocess.run(
-                ["xdotool", "type", "--clearmodifiers", "--delay", "6", "--", text],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=25,
-            )
-            if proc.returncode != 0:
-                return {"ok": False, "error": proc.stderr.strip() or "xdotool type failed"}
-        except subprocess.TimeoutExpired:
+        delay_arg = "0" if fast_mode else "6"
+        type_proc = _run_cancelable(
+            ["xdotool", "type", "--clearmodifiers", "--delay", delay_arg, "--", text],
+            env=env,
+            timeout=25,
+        )
+        if type_proc.get("stopped"):
+            return type_proc
+        if type_proc.get("timed_out"):
             return {
                 "ok": False,
                 "error": "Typing timed out (install xclip/xsel for instant clipboard paste of long/Hindi text).",
             }
+        if type_proc.get("returncode") != 0:
+            return {"ok": False, "error": str(type_proc.get("stderr") or "").strip() or "xdotool type failed"}
 
     enter_ok = False
     if press_enter:
-        time.sleep(0.08)
-        e_proc = subprocess.run(
+        stopped = _check_desktop_stopped()
+        if stopped:
+            return stopped
+        if not fast_mode:
+            time.sleep(0.06)
+        e_proc = _run_cancelable(
             ["xdotool", "key", "--clearmodifiers", "Return"],
             env=env,
-            capture_output=True,
-            text=True,
             timeout=5,
         )
-        if e_proc.returncode != 0:
+        if e_proc.get("stopped"):
+            return e_proc
+        if e_proc.get("returncode") != 0:
             return {
                 "ok": False,
                 "typed_chars": len(text),
                 "method": method,
+                "fast_mode": fast_mode,
+                "focus_verified": focus_verified,
                 "pressed_enter": False,
-                "error": e_proc.stderr.strip() or "Text typed, but pressing Enter failed.",
+                "error": str(e_proc.get("stderr") or "").strip() or "Text typed, but pressing Enter failed.",
                 "active_window_title": active_title,
             }
         enter_ok = True
+
+    verified_text = False
+    verify_method = "skipped"
+    verify_detail = ""
+    if verify_text_flag:
+        stopped = _check_desktop_stopped()
+        if stopped:
+            return stopped
+        if not fast_mode:
+            time.sleep(0.10)
+        verify_res = _verify_typed_text(text, cfg, env=env, window_title=active_title)
+        verified_text = bool(verify_res.get("verified"))
+        verify_method = str(verify_res.get("method") or "unavailable")
+        verify_detail = str(verify_res.get("detail") or "")
+        # If a verifier actually inspected the window/screen and could NOT find the typed text, fail honestly
+        if verify_method in ("atspi", "ocr") and not verified_text:
+            return {
+                "ok": False,
+                "typed_chars": len(text),
+                "method": method,
+                "fast_mode": fast_mode,
+                "focus_verified": focus_verified,
+                "pressed_enter": enter_ok,
+                "verified_enter": enter_ok,
+                "verified_text": False,
+                "verification_method": verify_method,
+                "verification_detail": verify_detail,
+                "active_window_title": active_title,
+                "error": f"Typed text did not appear in '{active_title or 'active window'}' (checked via {verify_method}).",
+            }
 
     return {
         "ok": True,
         "typed_chars": len(text),
         "method": method,
+        "fast_mode": fast_mode,
+        "focus_verified": focus_verified,
         "pressed_enter": enter_ok,
         "verified_enter": enter_ok,
+        "verified_text": verified_text,
+        "verification_method": verify_method,
+        "verification_detail": verify_detail,
         "unicode_text": has_non_ascii,
         "active_window_title": active_title,
     }
 
 
 def action_press_key(body: Dict[str, Any]) -> Dict[str, Any]:
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
     key = str(body.get("key") or "").strip()
     if not key:
         return {"ok": False, "error": "Missing required field: key"}
+    fast_mode = _is_fast_mode(body)
 
     if IS_WINDOWS:
         try:
@@ -2042,7 +2129,7 @@ def action_press_key(body: Dict[str, Any]) -> Dict[str, Any]:
             finally:
                 for k in reversed(resolved_keys[:-1]):
                     ctrl.release(k)
-            return {"ok": True, "key": key}
+            return {"ok": True, "key": key, "fast_mode": fast_mode}
         except Exception as exc:
             return {"ok": False, "error": f"Windows press_key failed: {exc}"}
 
@@ -2054,16 +2141,22 @@ def action_press_key(body: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": key_err or f"Invalid key '{key}'"}
 
     cfg = ensure_config()
-    proc = subprocess.run(
+    proc = _run_cancelable(
         ["xdotool", "key", "--clearmodifiers", normalized_key],
         env=gui_env(cfg),
-        capture_output=True,
-        text=True,
         timeout=10,
     )
-    if proc.returncode != 0:
-        return {"ok": False, "error": proc.stderr.strip() or f"xdotool key failed for '{normalized_key}'"}
-    return {"ok": True, "key": normalized_key, "requested_key": key, "active_window_title": get_active_window_title(cfg)}
+    if proc.get("stopped"):
+        return proc
+    if proc.get("returncode") != 0:
+        return {"ok": False, "error": str(proc.get("stderr") or "").strip() or f"xdotool key failed for '{normalized_key}'"}
+    return {
+        "ok": True,
+        "key": normalized_key,
+        "requested_key": key,
+        "fast_mode": fast_mode,
+        "active_window_title": get_active_window_title(cfg),
+    }
 
 
 def get_screen_size(cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
@@ -2109,8 +2202,13 @@ def get_screen_size(cfg: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
 
 def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     """Clicks or scrolls anywhere on the screen using pixel coordinates or screen percentage."""
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
     cfg = ensure_config()
     sw, sh = get_screen_size(cfg)
+    fast_mode = _is_fast_mode(body)
 
     raw_x = body.get("x")
     raw_y = body.get("y")
@@ -2147,7 +2245,8 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
             import ctypes
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
             user32.SetCursorPos(px, py)
-            time.sleep(0.04)
+            if not fast_mode:
+                time.sleep(0.04)
             if scroll_y != 0:
                 user32.mouse_event(0x0800, 0, 0, scroll_y * 120, 0)
             else:
@@ -2159,7 +2258,8 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
                 for _ in range(clicks):
                     user32.mouse_event(down_flag, 0, 0, 0, 0)
                     user32.mouse_event(up_flag, 0, 0, 0, 0)
-                    time.sleep(0.03)
+                    if not fast_mode:
+                        time.sleep(0.03)
             return {
                 "ok": True,
                 "x": px,
@@ -2169,6 +2269,7 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
                 "button": button,
                 "clicks": clicks,
                 "scroll_y": scroll_y,
+                "fast_mode": fast_mode,
             }
         except Exception as exc:
             return {"ok": False, "error": f"Windows mouse click failed: {exc}"}
@@ -2184,19 +2285,37 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     )
     ripple_kind = ("scroll_up" if scroll_y > 0 else "scroll_down") if scroll_y != 0 else "click"
 
-    # Smooth eased glide so the user clearly sees the cursor travel to the exact target element
-    if not _smooth_move_mouse(px, py, env, duration_ms=170 if scroll_y != 0 else 230):
-        move_proc = subprocess.run(
+    # In fast_mode jump instantly with no glide animation or extra sleeps.
+    moved = False
+    if not fast_mode:
+        moved = _smooth_move_mouse(px, py, env, duration_ms=170 if scroll_y != 0 else 230)
+        stopped = _check_desktop_stopped()
+        if stopped:
+            return stopped
+    if not moved:
+        move_proc = _run_cancelable(
             ["xdotool", "mousemove", "--sync", str(px), str(py)],
             env=env,
-            capture_output=True,
-            text=True,
             timeout=5,
         )
-        if move_proc.returncode != 0:
-            return {"ok": False, "error": move_proc.stderr.strip() or "xdotool mousemove failed"}
+        if move_proc.get("stopped"):
+            return move_proc
+        if move_proc.get("returncode") != 0:
+            return {"ok": False, "error": str(move_proc.get("stderr") or "").strip() or "xdotool mousemove failed"}
 
-    _notify_visual_cursor(px, py, button=button, scroll_y=scroll_y, label=action_label, ripple_kind=ripple_kind)
+    _notify_visual_cursor(
+        px,
+        py,
+        button=button,
+        scroll_y=scroll_y,
+        label=action_label,
+        ripple_kind=ripple_kind,
+        animate=not fast_mode,
+    )
+
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
 
     if scroll_y != 0:
         btn_num = "4" if scroll_y > 0 else "5"
@@ -2205,11 +2324,14 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     else:
         btn_map = {"left": "1", "middle": "2", "right": "3"}
         btn_num = btn_map[button]
-        click_cmd = ["xdotool", "click", "--repeat", str(clicks), "--delay", "45", btn_num]
+        click_delay = "0" if fast_mode else "45"
+        click_cmd = ["xdotool", "click", "--repeat", str(clicks), "--delay", click_delay, btn_num]
 
-    click_proc = subprocess.run(click_cmd, env=env, capture_output=True, text=True, timeout=5)
-    if click_proc.returncode != 0:
-        return {"ok": False, "error": click_proc.stderr.strip() or "xdotool click failed"}
+    click_proc = _run_cancelable(click_cmd, env=env, timeout=5)
+    if click_proc.get("stopped"):
+        return click_proc
+    if click_proc.get("returncode") != 0:
+        return {"ok": False, "error": str(click_proc.get("stderr") or "").strip() or "xdotool click failed"}
 
     return {
         "ok": True,
@@ -2220,6 +2342,7 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
         "button": button,
         "clicks": clicks,
         "scroll_y": scroll_y,
+        "fast_mode": fast_mode,
         "cursor_overlay": _get_overlay_backend(),
     }
 
@@ -2248,47 +2371,36 @@ def _get_overlay_backend() -> str:
 
 def _smooth_move_mouse(px: int, py: int, env: Dict[str, str], duration_ms: int = 220) -> bool:
     """Glides the real X11 cursor smoothly along a curved eased path so movement is unmistakably visible."""
+    if _DESKTOP_STOP_EVENT.is_set():
+        return False
     try:
-        loc_proc = subprocess.run(
-            ["xdotool", "getmouselocation", "--shell"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
+        loc_proc = _run_cancelable(["xdotool", "getmouselocation", "--shell"], env=env, timeout=2)
+        if loc_proc.get("stopped"):
+            return False
         sx, sy = px, py
-        if loc_proc.returncode == 0:
-            for line in loc_proc.stdout.splitlines():
+        if loc_proc.get("returncode") == 0:
+            for line in str(loc_proc.get("stdout") or "").splitlines():
                 if line.startswith("X="):
                     sx = int(line.split("=", 1)[1].strip())
                 elif line.startswith("Y="):
                     sy = int(line.split("=", 1)[1].strip())
         dist = ((px - sx) ** 2 + (py - sy) ** 2) ** 0.5
         if dist < 24:
-            move_proc = subprocess.run(
-                ["xdotool", "mousemove", "--sync", str(px), str(py)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            return move_proc.returncode == 0
+            move_proc = _run_cancelable(["xdotool", "mousemove", "--sync", str(px), str(py)], env=env, timeout=3)
+            return move_proc.get("returncode") == 0 and not move_proc.get("stopped")
 
         from modules.cursor.cursor_animation import build_smooth_path
         steps = max(7, min(14, int(dist / 90) + 6))
         path = build_smooth_path((float(sx), float(sy)), (float(px), float(py)), steps=steps, arc_px=28.0)
         sleep_s = max(0.008, (duration_ms / 1000.0) / float(len(path)))
         for ix, iy in path:
+            if _DESKTOP_STOP_EVENT.is_set():
+                return False
             tx, ty = int(round(ix)), int(round(iy))
-            subprocess.run(
-                ["xdotool", "mousemove", str(tx), str(ty)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
+            _run_cancelable(["xdotool", "mousemove", str(tx), str(ty)], env=env, timeout=2)
             _notify_visual_cursor(tx, ty, label="", ripple_kind="", animate=False)
-            time.sleep(sleep_s)
+            if _DESKTOP_STOP_EVENT.wait(timeout=sleep_s):
+                return False
         return True
     except Exception:
         return False
@@ -2340,6 +2452,817 @@ def _notify_visual_cursor(
     if mgr is not None and ripple_kind:
         mgr.sync_cursor(state or get_cursor_state(), ripple_kind=ripple_kind)
     return {"ok": True, "cursor": state, "backend": _get_overlay_backend()}
+
+
+# ---------------------------------------------------------------------------
+# Linux Desktop Control: Global STOP/Cancel, Fast Mode, AT-SPI + OCR Observe & Act
+# ---------------------------------------------------------------------------
+_DESKTOP_STOP_EVENT = threading.Event()
+_DESKTOP_STOP_LOCK = threading.Lock()
+_DESKTOP_STOP_REASON = ""
+_ACTIVE_SUBPROCS_LOCK = threading.Lock()
+_ACTIVE_SUBPROCS: List[subprocess.Popen[Any]] = []
+_DESKTOP_OBSERVE_LOCK = threading.Lock()
+_DESKTOP_OBSERVE_SEQ = 0
+_DESKTOP_OBSERVED_ELEMENTS: Dict[int, Dict[str, Any]] = {}
+_DESKTOP_LAST_WINDOW: Dict[str, Any] = {}
+
+_DESKTOP_SENSITIVE_ACTION_RE = re.compile(
+    r"\b(delete|remove|trash|erase|uninstall|install|apt(?:-get)?\s+install|pip\s+install|"
+    r"send|submit|post|publish|shutdown|power\s*off|reboot|restart|halt|shell|terminal\s+exec|rm\s+-)\b",
+    re.I,
+)
+_DESKTOP_SENSITIVE_FIELD_RE = re.compile(
+    r"(password|passwd|pwd|otp|2fa|mfa|cvv|cvc|card[_ -]?num|credit[_ -]?card|debit[_ -]?card|ssn|pin|secret|token)",
+    re.I,
+)
+_ATSPI_INTERACTIVE_ROLES = frozenset({
+    "push button", "toggle button", "radio button", "check box", "menu item",
+    "check menu item", "radio menu item", "menu", "link", "text", "entry",
+    "password text", "combo box", "list item", "table cell", "icon",
+    "page tab", "tree item", "spin button", "slider",
+})
+
+
+def _is_fast_mode(body: Optional[Dict[str, Any]] = None) -> bool:
+    if isinstance(body, dict) and "fast_mode" in body:
+        return bool(body.get("fast_mode"))
+    try:
+        return bool(ensure_config().get("desktop_fast_mode", False))
+    except Exception:
+        return False
+
+
+def _check_desktop_stopped() -> Optional[Dict[str, Any]]:
+    if _DESKTOP_STOP_EVENT.is_set():
+        with _DESKTOP_STOP_LOCK:
+            reason = _DESKTOP_STOP_REASON or "Cancelled by STOP command."
+        return {
+            "ok": False,
+            "stopped": True,
+            "cancelled": True,
+            "error": f"Stopped: {reason}",
+        }
+    return None
+
+
+def _run_cancelable(
+    cmd: List[str],
+    env: Optional[Dict[str, str]] = None,
+    timeout: float = 10.0,
+    cwd: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Runs an external command via Popen registered in _ACTIVE_SUBPROCS so STOP kills it immediately."""
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": str(exc), "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": str(exc), "error": str(exc)}
+
+    with _ACTIVE_SUBPROCS_LOCK:
+        _ACTIVE_SUBPROCS.append(proc)
+    try:
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while True:
+            if _DESKTOP_STOP_EVENT.is_set():
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.4)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return {
+                    "ok": False,
+                    "stopped": True,
+                    "cancelled": True,
+                    "returncode": -1,
+                    "stdout": "",
+                    "stderr": "Cancelled by STOP",
+                    "error": "Stopped: command terminated immediately by STOP.",
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "timed_out": True,
+                    "returncode": -1,
+                    "stdout": "",
+                    "stderr": f"Command timed out after {timeout}s",
+                    "error": f"Command timed out after {timeout}s",
+                }
+            try:
+                out, err = proc.communicate(timeout=min(0.1, remaining))
+                if _DESKTOP_STOP_EVENT.is_set():
+                    return {
+                        "ok": False,
+                        "stopped": True,
+                        "cancelled": True,
+                        "returncode": proc.returncode,
+                        "stdout": out or "",
+                        "stderr": err or "Cancelled by STOP",
+                        "error": "Stopped: command terminated immediately by STOP.",
+                    }
+                return {
+                    "ok": proc.returncode == 0,
+                    "returncode": proc.returncode,
+                    "stdout": out or "",
+                    "stderr": err or "",
+                }
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        with _ACTIVE_SUBPROCS_LOCK:
+            try:
+                _ACTIVE_SUBPROCS.remove(proc)
+            except ValueError:
+                pass
+
+
+def action_desktop_stop(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Immediately cancels all in-flight desktop & browser loops, cursor glides, and subprocesses."""
+    global _DESKTOP_STOP_REASON
+    reason = str(body.get("reason") or "Emergency STOP requested.").strip()
+    source = str(body.get("source") or "button").strip().lower()
+    with _DESKTOP_STOP_LOCK:
+        _DESKTOP_STOP_REASON = f"{reason} (source={source})"
+    _DESKTOP_STOP_EVENT.set()
+
+    killed_pids: List[int] = []
+    with _ACTIVE_SUBPROCS_LOCK:
+        active = list(_ACTIVE_SUBPROCS)
+    for proc in active:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                killed_pids.append(proc.pid)
+        except Exception:
+            pass
+    for proc in active:
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=0.25)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "stopped": True,
+        "source": source,
+        "reason": _DESKTOP_STOP_REASON,
+        "killed_pids": killed_pids,
+        "message": "STOP activated: all desktop automation tasks cancelled.",
+    }
+
+
+def action_desktop_resume(_body: Dict[str, Any]) -> Dict[str, Any]:
+    """Clears the global STOP flag so desktop automation can run again."""
+    global _DESKTOP_STOP_REASON
+    _DESKTOP_STOP_EVENT.clear()
+    with _DESKTOP_STOP_LOCK:
+        _DESKTOP_STOP_REASON = ""
+    return {
+        "ok": True,
+        "stopped": False,
+        "resumed": True,
+        "message": "Desktop control resumed.",
+    }
+
+
+def _get_active_window_info(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    active_cfg = cfg or ensure_config()
+    env = gui_env(active_cfg)
+    win_id = ""
+    title = ""
+    pid = 0
+    if not IS_WINDOWS and shutil.which("xdotool"):
+        try:
+            wproc = subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=2)
+            if wproc.returncode == 0 and wproc.stdout.strip():
+                win_id = wproc.stdout.strip()
+                tproc = subprocess.run(["xdotool", "getwindowname", win_id], env=env, capture_output=True, text=True, timeout=2)
+                if tproc.returncode == 0:
+                    title = tproc.stdout.strip()
+                pproc = subprocess.run(["xdotool", "getwindowpid", win_id], env=env, capture_output=True, text=True, timeout=2)
+                if pproc.returncode == 0 and pproc.stdout.strip().isdigit():
+                    pid = int(pproc.stdout.strip())
+        except Exception:
+            pass
+    if not title:
+        title = get_active_window_title(active_cfg)
+    app = title.split(" - ")[-1].strip() if " - " in title else title
+    return {"id": win_id, "title": title, "app": app, "pid": pid}
+
+
+def _window_title_matches(expected_title: str, expected_id: str, actual_info: Dict[str, Any]) -> bool:
+    act_id = str(actual_info.get("id") or "").strip()
+    act_title = str(actual_info.get("title") or "").strip().lower()
+    if expected_id:
+        try:
+            if act_id and (act_id == expected_id or int(act_id, 0) == int(expected_id, 0)):
+                return True
+        except ValueError:
+            if act_id.lower() == expected_id.lower():
+                return True
+        if not expected_title:
+            return False
+    exp = expected_title.strip().lower()
+    if not exp:
+        return bool(act_title)
+    if exp in act_title or (act_title and act_title in exp):
+        return True
+    tokens = [t for t in re.split(r"[\s—–|\-._]+", exp) if len(t) >= 3]
+    if tokens and all(tok in act_title for tok in tokens):
+        return True
+    return False
+
+
+def _verify_window_focus(
+    expected_title: str,
+    expected_id: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    fast_mode: bool = False,
+) -> Tuple[bool, str]:
+    attempts = 1 if fast_mode else 3
+    last_title = ""
+    for attempt in range(attempts):
+        if _DESKTOP_STOP_EVENT.is_set():
+            return False, last_title
+        info = _get_active_window_info(cfg)
+        last_title = str(info.get("title") or "")
+        if _window_title_matches(expected_title, expected_id, info):
+            return True, last_title
+        if not fast_mode and attempt < attempts - 1:
+            _DESKTOP_STOP_EVENT.wait(timeout=0.04)
+    return False, last_title
+
+
+def _desktop_element_conf_reason(role: str, name: str) -> Optional[str]:
+    m = _DESKTOP_SENSITIVE_ACTION_RE.search(f"{role} {name}".strip())
+    if m:
+        return f"Action '{m.group(1).strip()}' requires explicit user confirmation before executing."
+    return None
+
+
+def _desktop_observe_atspi(active_window: Dict[str, Any], max_items: int = 120) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Collects numbered visible UI elements from the active window via AT-SPI (pyatspi)."""
+    try:
+        import pyatspi  # type: ignore
+    except Exception:
+        return [], "pyatspi not installed (install python3-pyatspi and gir1.2-atspi-2.0)."
+
+    title_l = str(active_window.get("title") or "").strip().lower()
+    app_l = str(active_window.get("app") or "").strip().lower()
+    pid = int(active_window.get("pid") or 0)
+    elements: List[Dict[str, Any]] = []
+
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        apps = [a for a in desktop if a]
+        if not apps:
+            return [], None
+
+        # Prefer matching the active window's application first
+        prioritized: List[Any] = []
+        others: List[Any] = []
+        for app in apps:
+            matched = False
+            try:
+                app_name = (getattr(app, "name", "") or "").strip().lower()
+                get_pid = getattr(app, "get_process_id", None)
+                app_pid = int(get_pid()) if callable(get_pid) else 0
+                if pid and app_pid == pid:
+                    matched = True
+                elif app_name and ((app_l and (app_name in app_l or app_l in app_name)) or (title_l and app_name in title_l)):
+                    matched = True
+            except Exception:
+                pass
+            (prioritized if matched else others).append(app)
+
+        scan_roots = prioritized if prioritized else others
+        for root in scan_roots:
+            stack = [root]
+            visited = 0
+            while stack and visited < 800 and len(elements) < max_items:
+                if _DESKTOP_STOP_EVENT.is_set():
+                    break
+                node = stack.pop()
+                visited += 1
+                try:
+                    role = (node.getRoleName() or "").strip().lower()
+                    name = (node.name or "").strip()
+                    if role in _ATSPI_INTERACTIVE_ROLES:
+                        comp = node.queryComponent()
+                        ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                        if ext.width > 2 and ext.height > 2:
+                            is_sens = role == "password text" or bool(_DESKTOP_SENSITIVE_FIELD_RE.search(name))
+                            text_val = ""
+                            if not is_sens:
+                                try:
+                                    t_iface = node.queryText()
+                                    nchars = min(int(t_iface.characterCount or 0), 200)
+                                    if nchars > 0:
+                                        text_val = str(t_iface.getText(0, nchars) or "").strip()
+                                except Exception:
+                                    text_val = ""
+                            else:
+                                text_val = "[REDACTED]"
+                            if name or text_val or role in ("text", "entry", "password text"):
+                                conf_reason = _desktop_element_conf_reason(role, name)
+                                idx = len(elements) + 1
+                                entry: Dict[str, Any] = {
+                                    "index": idx,
+                                    "role": role,
+                                    "name": (name or text_val or role)[:140],
+                                    "x": int(ext.x),
+                                    "y": int(ext.y),
+                                    "width": int(ext.width),
+                                    "height": int(ext.height),
+                                    "center_x": int(ext.x + ext.width // 2),
+                                    "center_y": int(ext.y + ext.height // 2),
+                                    "source": "atspi",
+                                    "is_sensitive": is_sens,
+                                    "requires_confirmation": conf_reason is not None,
+                                }
+                                if text_val:
+                                    entry["text"] = text_val
+                                if conf_reason:
+                                    entry["confirmation_reason"] = conf_reason
+                                elements.append(entry)
+                    child_count = min(int(getattr(node, "childCount", 0) or 0), 40)
+                    for i in range(child_count - 1, -1, -1):
+                        child = node.getChildAtIndex(i)
+                        if child:
+                            stack.append(child)
+                except Exception:
+                    continue
+            if len(elements) >= max_items:
+                break
+        return elements, None
+    except Exception as exc:
+        return [], f"AT-SPI observe failed: {exc}"
+
+
+def _parse_tesseract_tsv(tsv_output: str, max_items: int = 120) -> Tuple[List[Dict[str, Any]], str]:
+    """Parses `tesseract <img> stdout tsv` output into numbered clickable OCR line elements."""
+    lines_map: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    all_words: List[str] = []
+    rows = (tsv_output or "").splitlines()
+    for row in rows[1:]:
+        parts = row.split("\t")
+        if len(parts) < 12:
+            continue
+        level, page_n, block_n, par_n, line_n, _word_n = parts[:6]
+        if level != "5":
+            continue
+        txt = parts[11].strip()
+        if not txt:
+            continue
+        try:
+            conf = float(parts[10])
+            left = int(parts[6])
+            top = int(parts[7])
+            width = int(parts[8])
+            height = int(parts[9])
+        except ValueError:
+            continue
+        if conf < 30 or width <= 1 or height <= 1:
+            continue
+        all_words.append(txt)
+        key = (page_n, block_n, par_n, line_n)
+        grp = lines_map.get(key)
+        if grp is None:
+            lines_map[key] = {
+                "words": [txt],
+                "x1": left,
+                "y1": top,
+                "x2": left + width,
+                "y2": top + height,
+                "conf_sum": conf,
+                "count": 1,
+            }
+        else:
+            grp["words"].append(txt)
+            grp["x1"] = min(grp["x1"], left)
+            grp["y1"] = min(grp["y1"], top)
+            grp["x2"] = max(grp["x2"], left + width)
+            grp["y2"] = max(grp["y2"], top + height)
+            grp["conf_sum"] += conf
+            grp["count"] += 1
+
+    elements: List[Dict[str, Any]] = []
+    for grp in lines_map.values():
+        if len(elements) >= max_items:
+            break
+        label = " ".join(grp["words"]).strip()[:140]
+        if not label:
+            continue
+        x, y = int(grp["x1"]), int(grp["y1"])
+        w, h = max(1, int(grp["x2"] - x)), max(1, int(grp["y2"] - y))
+        conf_reason = _desktop_element_conf_reason("ocr_text", label)
+        entry: Dict[str, Any] = {
+            "index": len(elements) + 1,
+            "role": "ocr_text",
+            "name": label,
+            "x": x,
+            "y": y,
+            "width": w,
+            "height": h,
+            "center_x": x + w // 2,
+            "center_y": y + h // 2,
+            "confidence": round(max(0.0, min(1.0, (grp["conf_sum"] / grp["count"]) / 100.0)), 3),
+            "source": "ocr",
+            "is_sensitive": bool(_DESKTOP_SENSITIVE_FIELD_RE.search(label)),
+            "requires_confirmation": conf_reason is not None,
+        }
+        if conf_reason:
+            entry["confirmation_reason"] = conf_reason
+        elements.append(entry)
+    return elements, " ".join(all_words)[:6000]
+
+
+def _desktop_observe_ocr(
+    env: Dict[str, str],
+    max_items: int = 120,
+    include_image_on_empty: bool = False,
+    timeout_sec: float = 18.0,
+) -> Dict[str, Any]:
+    if not shutil.which("tesseract"):
+        return {
+            "elements": [],
+            "text": "",
+            "error": "tesseract not installed (sudo apt install tesseract-ocr).",
+            "image_base64": "",
+        }
+    with tempfile.TemporaryDirectory(prefix="mayra-desk-ocr-") as tmp_dir:
+        shot_path = Path(tmp_dir) / "screen.png"
+        tool_used, cap_err = _capture_full_screen(shot_path, env)
+        if not tool_used:
+            return {"elements": [], "text": "", "error": cap_err, "image_base64": ""}
+        tess = _run_cancelable(
+            ["tesseract", str(shot_path), "stdout", "--psm", "6", "tsv"],
+            env=env,
+            timeout=timeout_sec,
+        )
+        if tess.get("stopped"):
+            return {"stopped": True, "error": tess.get("error", "Stopped"), "elements": [], "text": ""}
+        if tess.get("returncode") != 0:
+            return {
+                "elements": [],
+                "text": "",
+                "error": str(tess.get("stderr") or "").strip() or f"tesseract exited {tess.get('returncode')}",
+                "image_base64": base64.b64encode(shot_path.read_bytes()).decode("ascii") if include_image_on_empty else "",
+            }
+        elements, full_text = _parse_tesseract_tsv(str(tess.get("stdout") or ""), max_items=max_items)
+        img_b64 = ""
+        if not elements and include_image_on_empty:
+            img_b64 = base64.b64encode(shot_path.read_bytes()).decode("ascii")
+        return {"elements": elements, "text": full_text, "tool": tool_used, "error": "", "image_base64": img_b64}
+
+
+def _read_atspi_active_text(active_window_title: str = "") -> Optional[str]:
+    """Reads text content from the focused / active window via AT-SPI if available."""
+    try:
+        import pyatspi  # type: ignore
+    except Exception:
+        return None
+    chunks: List[str] = []
+    title_l = active_window_title.strip().lower()
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        for app in desktop:
+            if not app:
+                continue
+            stack = [app]
+            visited = 0
+            while stack and visited < 500:
+                node = stack.pop()
+                visited += 1
+                try:
+                    role = (node.getRoleName() or "").strip().lower()
+                    if role in ("text", "entry", "document frame", "document text"):
+                        t_iface = node.queryText()
+                        nchars = min(int(t_iface.characterCount or 0), 4000)
+                        if nchars > 0:
+                            chunks.append(str(t_iface.getText(0, nchars) or ""))
+                    name = (node.name or "").strip().lower()
+                    if title_l and role in ("frame", "window") and title_l not in name and app.name and app.name.lower() not in title_l:
+                        continue
+                    child_count = min(int(getattr(node, "childCount", 0) or 0), 30)
+                    for i in range(child_count - 1, -1, -1):
+                        child = node.getChildAtIndex(i)
+                        if child:
+                            stack.append(child)
+                except Exception:
+                    continue
+        if not chunks:
+            return None
+        return "\n".join(chunks)
+    except Exception:
+        return None
+
+
+def _verify_typed_text(
+    typed_text: str,
+    cfg: Dict[str, Any],
+    env: Optional[Dict[str, str]] = None,
+    window_title: str = "",
+) -> Dict[str, Any]:
+    """Verifies typed text appeared on screen via AT-SPI first, then OCR (tesseract) fallback."""
+    needle_lines = [ln.strip() for ln in typed_text.splitlines() if ln.strip()]
+    needle = needle_lines[-1][:60] if needle_lines else typed_text.strip()[:60]
+    if not needle:
+        return {"verified": False, "method": "skipped", "detail": "Empty text needle"}
+
+    # 1. Try AT-SPI text read first (fast, exact, no screenshot)
+    atspi_text = _read_atspi_active_text(window_title)
+    if atspi_text is not None:
+        matched = needle.lower() in atspi_text.lower()
+        return {
+            "verified": matched,
+            "method": "atspi",
+            "detail": f"Matched '{needle[:40]}' via AT-SPI." if matched else f"'{needle[:40]}' not found in AT-SPI text.",
+        }
+
+    # 2. Fallback to OCR (tesseract) if AT-SPI text is unavailable
+    active_env = env or gui_env(cfg)
+    if shutil.which("tesseract"):
+        ocr_res = _desktop_observe_ocr(active_env, max_items=120, include_image_on_empty=False, timeout_sec=4.0)
+        if ocr_res.get("stopped"):
+            return {"verified": False, "method": "stopped", "detail": str(ocr_res.get("error") or "Stopped")}
+        ocr_text = str(ocr_res.get("text") or "")
+        if not ocr_res.get("error"):
+            matched = needle.lower() in ocr_text.lower()
+            return {
+                "verified": matched,
+                "method": "ocr",
+                "detail": f"Matched '{needle[:40]}' via OCR." if matched else f"'{needle[:40]}' not found in OCR output.",
+            }
+
+    return {
+        "verified": False,
+        "method": "unavailable",
+        "detail": "Neither AT-SPI text interface nor tesseract OCR is available to verify typed text.",
+    }
+
+
+def action_desktop_observe(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Observes active X11 window and numbered elements: AT-SPI -> OCR (tesseract) -> AI vision fallback flag."""
+    global _DESKTOP_OBSERVE_SEQ, _DESKTOP_OBSERVED_ELEMENTS, _DESKTOP_LAST_WINDOW
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
+    cfg = ensure_config()
+    env = gui_env(cfg)
+    max_elements = max(10, min(200, int(body.get("max_elements") or 120)))
+    allow_ai_vision = bool(body.get("allow_ai_vision_fallback", False))
+    active_window = _get_active_window_info(cfg)
+
+    # Tier 1: AT-SPI (pyatspi)
+    elements, atspi_err = _desktop_observe_atspi(active_window, max_items=max_elements)
+    source = "atspi" if elements else ""
+    ocr_err = ""
+    ocr_text = ""
+    ai_vision_fallback_required = False
+    image_base64 = ""
+
+    # Tier 2: OCR (tesseract) if AT-SPI found nothing
+    if not elements:
+        stopped = _check_desktop_stopped()
+        if stopped:
+            return stopped
+        ocr_res = _desktop_observe_ocr(env, max_items=max_elements, include_image_on_empty=allow_ai_vision)
+        if ocr_res.get("stopped"):
+            return {"ok": False, "stopped": True, "cancelled": True, "error": ocr_res.get("error", "Stopped")}
+        elements = list(ocr_res.get("elements") or [])
+        ocr_text = str(ocr_res.get("text") or "")
+        ocr_err = str(ocr_res.get("error") or "")
+        if elements:
+            source = "ocr"
+        else:
+            # Tier 3: AI vision ONLY as the last option
+            source = "ai_vision_needed"
+            ai_vision_fallback_required = True
+            image_base64 = str(ocr_res.get("image_base64") or "")
+
+    with _DESKTOP_OBSERVE_LOCK:
+        _DESKTOP_OBSERVE_SEQ += 1
+        obs_id = _DESKTOP_OBSERVE_SEQ
+        _DESKTOP_OBSERVED_ELEMENTS = {int(e["index"]): e for e in elements}
+        _DESKTOP_LAST_WINDOW = dict(active_window)
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "action": "observe",
+        "observe_id": obs_id,
+        "source": source,
+        "active_window": active_window,
+        "active_window_title": active_window.get("title") or "",
+        "count": len(elements),
+        "elements": elements,
+        "ai_vision_fallback_required": ai_vision_fallback_required,
+    }
+    if ocr_text:
+        result["ocr_text"] = ocr_text[:4000]
+    if atspi_err:
+        result["atspi_warning"] = atspi_err
+    if ocr_err:
+        result["ocr_warning"] = ocr_err
+    if image_base64:
+        result["image_base64"] = image_base64
+        result["mime_type"] = "image/png"
+    return result
+
+
+def action_desktop_act(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Performs a single Linux desktop action (click, type, scroll, hotkey, focus_window) via xdotool/wmctrl."""
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
+    raw_op = str(body.get("op") or body.get("action") or "").strip().lower()
+    op_aliases = {
+        "press_key": "hotkey",
+        "key": "hotkey",
+        "shortcut": "hotkey",
+        "focus": "focus_window",
+        "type_text": "type",
+        "left_click": "click",
+        "mouse_click": "click",
+    }
+    op = op_aliases.get(raw_op, raw_op)
+    if op not in ("click", "double_click", "right_click", "type", "scroll", "hotkey", "focus_window"):
+        return {
+            "ok": False,
+            "action": "act",
+            "error": "op must be one of: click, double_click, right_click, type, scroll, hotkey, focus_window",
+        }
+
+    fast_mode = _is_fast_mode(body)
+    confirmed = bool(body.get("confirmed", False))
+
+    # Resolve numbered element from latest observe snapshot when provided
+    element_meta: Optional[Dict[str, Any]] = None
+    raw_idx = body.get("index")
+    if raw_idx is None:
+        raw_idx = body.get("element_id")
+    if raw_idx is not None and str(raw_idx).strip() != "":
+        try:
+            target_idx = int(raw_idx)
+        except (ValueError, TypeError):
+            return {"ok": False, "action": "act", "error": f"Invalid element index '{raw_idx}'."}
+        with _DESKTOP_OBSERVE_LOCK:
+            obs_seq = _DESKTOP_OBSERVE_SEQ
+            element_meta = _DESKTOP_OBSERVED_ELEMENTS.get(target_idx)
+            last_win = dict(_DESKTOP_LAST_WINDOW)
+        if obs_seq == 0:
+            return {"ok": False, "action": "act", "error": "Call '/desktop/observe' before targeting an element by index."}
+        req_obs_id = body.get("observe_id")
+        if req_obs_id is not None:
+            try:
+                if int(req_obs_id) != obs_seq:
+                    return {
+                        "ok": False,
+                        "action": "act",
+                        "stale_observe": True,
+                        "error": f"Stale observe_id {req_obs_id} (current is {obs_seq}). Run '/desktop/observe' again.",
+                    }
+            except (ValueError, TypeError):
+                return {"ok": False, "action": "act", "error": f"Invalid observe_id '{req_obs_id}'."}
+        if element_meta is None:
+            return {"ok": False, "action": "act", "error": f"Element #{target_idx} not found in observe snapshot #{obs_seq}."}
+    else:
+        with _DESKTOP_OBSERVE_LOCK:
+            last_win = dict(_DESKTOP_LAST_WINDOW)
+
+    # Safety confirmations: delete, shell commands, install, send, shutdown
+    if element_meta is not None:
+        if op == "type" and element_meta.get("is_sensitive"):
+            return {
+                "ok": False,
+                "action": "act",
+                "security_blocked": True,
+                "error": "Blocked typing into sensitive field (password/OTP/card/token).",
+            }
+        if element_meta.get("requires_confirmation") and not confirmed:
+            return {
+                "ok": False,
+                "action": "act",
+                "needs_confirmation": True,
+                "element": element_meta,
+                "error": element_meta.get("confirmation_reason") or "Explicit user confirmation required.",
+            }
+
+    if not confirmed:
+        check_blob = " ".join([
+            op,
+            str(body.get("key") or ""),
+            str(body.get("window_title") or ""),
+            str(body.get("reason") or ""),
+            str(body.get("label") or ""),
+        ])
+        if _DESKTOP_SENSITIVE_ACTION_RE.search(check_blob):
+            return {
+                "ok": False,
+                "action": "act",
+                "needs_confirmation": True,
+                "error": "Sensitive desktop action (delete / shell / install / send / shutdown) requires confirmed=true.",
+            }
+
+    if op == "focus_window":
+        res = action_focus_window({
+            "title": str(body.get("window_title") or body.get("title") or (element_meta or {}).get("name") or ""),
+            "id": str(body.get("window_id") or body.get("id") or ""),
+            "fast_mode": fast_mode,
+            "verify": True,
+        })
+        return {**res, "action": "act", "op": op}
+
+    if op == "hotkey":
+        key = str(body.get("key") or body.get("hotkey") or body.get("text") or "").strip()
+        res = action_press_key({"key": key, "fast_mode": fast_mode})
+        return {**res, "action": "act", "op": op}
+
+    if op == "scroll":
+        payload: Dict[str, Any] = {
+            "direction": body.get("direction") or "down",
+            "amount": body.get("amount"),
+            "scroll_y": body.get("scroll_y"),
+            "fast_mode": fast_mode,
+        }
+        if element_meta is not None:
+            payload["x"] = element_meta["center_x"]
+            payload["y"] = element_meta["center_y"]
+        elif body.get("x") is not None and body.get("y") is not None:
+            payload["x"] = body.get("x")
+            payload["y"] = body.get("y")
+        res = action_scroll(payload)
+        return {**res, "action": "act", "op": op}
+
+    if op in ("click", "double_click", "right_click"):
+        payload = {
+            "button": "right" if op == "right_click" else str(body.get("button") or "left"),
+            "clicks": 2 if op == "double_click" else int(body.get("clicks") or 1),
+            "fast_mode": fast_mode,
+        }
+        if element_meta is not None:
+            payload["x"] = element_meta["center_x"]
+            payload["y"] = element_meta["center_y"]
+        elif body.get("x") is not None and body.get("y") is not None:
+            payload["x"] = body.get("x")
+            payload["y"] = body.get("y")
+        elif body.get("x_pct") is not None and body.get("y_pct") is not None:
+            payload["x_pct"] = body.get("x_pct")
+            payload["y_pct"] = body.get("y_pct")
+        else:
+            return {"ok": False, "action": "act", "op": op, "error": "Provide element 'index' or (x, y) coordinates."}
+        res = action_mouse_click(payload)
+        return {**res, "action": "act", "op": op, **({"element": element_meta} if element_meta else {})}
+
+    # op == "type": optionally click target element first, always focus & verify window, type, then verify text
+    text = str(body.get("text") or "")
+    target_title = str(body.get("window_title") or body.get("focus_window") or last_win.get("title") or "").strip()
+    target_id = str(body.get("window_id") or last_win.get("id") or "").strip()
+    if element_meta is not None:
+        click_res = action_mouse_click({
+            "x": element_meta["center_x"],
+            "y": element_meta["center_y"],
+            "button": "left",
+            "clicks": 1,
+            "fast_mode": fast_mode,
+        })
+        if not click_res.get("ok"):
+            return {**click_res, "action": "act", "op": op}
+    res = action_type_text({
+        "text": text,
+        "window_title": target_title,
+        "window_id": target_id,
+        "press_enter": bool(body.get("press_enter", False)),
+        "use_clipboard": bool(body.get("use_clipboard", False)),
+        "fast_mode": fast_mode,
+        "verify_text": body.get("verify_text", True),
+    })
+    return {**res, "action": "act", "op": op, **({"element": element_meta} if element_meta else {})}
 
 
 def action_atspi_find(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -2555,8 +3478,13 @@ def _parse_int_safe(val: Any, default: int) -> int:
 
 def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
     """Dedicated scroll endpoint defaulting to screen center, supporting direction or scroll_y with PageUp/Down fallback."""
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
     cfg = ensure_config()
     sw, sh = get_screen_size(cfg)
+    fast_mode = _is_fast_mode(body)
     direction = str(body.get("direction") or "").strip().lower()
     raw_scroll_y = body.get("scroll_y")
     raw_amount = body.get("amount")
@@ -2565,19 +3493,23 @@ def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
 
     if direction in ("top", "home"):
         if not IS_WINDOWS and shutil.which("xdotool"):
-            kproc = subprocess.run(["xdotool", "key", "--clearmodifiers", "Home"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
-            if kproc.returncode != 0:
-                return {"ok": False, "error": kproc.stderr.strip() or "xdotool Home key failed"}
+            kproc = _run_cancelable(["xdotool", "key", "--clearmodifiers", "Home"], env=gui_env(cfg), timeout=5)
+            if kproc.get("stopped"):
+                return kproc
+            if kproc.get("returncode") != 0:
+                return {"ok": False, "error": str(kproc.get("stderr") or "").strip() or "xdotool Home key failed"}
             _notify_visual_cursor(sw // 2, sh // 2, scroll_y=15, label="Scroll Top", ripple_kind="scroll_up", animate=False)
-            return {"ok": True, "direction": "top", "method": "xdotool_key", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
+            return {"ok": True, "direction": "top", "method": "xdotool_key", "fast_mode": fast_mode, "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
         scroll_y = 15
     elif direction in ("bottom", "end"):
         if not IS_WINDOWS and shutil.which("xdotool"):
-            kproc = subprocess.run(["xdotool", "key", "--clearmodifiers", "End"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
-            if kproc.returncode != 0:
-                return {"ok": False, "error": kproc.stderr.strip() or "xdotool End key failed"}
+            kproc = _run_cancelable(["xdotool", "key", "--clearmodifiers", "End"], env=gui_env(cfg), timeout=5)
+            if kproc.get("stopped"):
+                return kproc
+            if kproc.get("returncode") != 0:
+                return {"ok": False, "error": str(kproc.get("stderr") or "").strip() or "xdotool End key failed"}
             _notify_visual_cursor(sw // 2, sh // 2, scroll_y=-15, label="Scroll Bottom", ripple_kind="scroll_down", animate=False)
-            return {"ok": True, "direction": "bottom", "method": "xdotool_key", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
+            return {"ok": True, "direction": "bottom", "method": "xdotool_key", "fast_mode": fast_mode, "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
         scroll_y = -15
     elif direction in ("up", "prev", "previous"):
         scroll_y = amount
@@ -2589,7 +3521,7 @@ def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
     else:
         scroll_y = -5
 
-    payload: Dict[str, Any] = {"scroll_y": scroll_y}
+    payload: Dict[str, Any] = {"scroll_y": scroll_y, "fast_mode": fast_mode}
     if body.get("x") is not None and body.get("y") is not None:
         payload["x"] = body.get("x")
         payload["y"] = body.get("y")
@@ -2601,17 +3533,15 @@ def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
         payload["y"] = sh // 2
 
     res = action_mouse_click(payload)
+    if res.get("stopped"):
+        return res
     if not res.get("ok") and not IS_WINDOWS and shutil.which("xdotool"):
         # Fallback to Page_Up / Page_Down when mouse-wheel scroll fails on Wayland/Electron panes
         key_name = "Page_Up" if scroll_y > 0 else "Page_Down"
-        kproc = subprocess.run(
-            ["xdotool", "key", "--clearmodifiers", key_name],
-            env=gui_env(cfg),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if kproc.returncode == 0:
+        kproc = _run_cancelable(["xdotool", "key", "--clearmodifiers", key_name], env=gui_env(cfg), timeout=5)
+        if kproc.get("stopped"):
+            return kproc
+        if kproc.get("returncode") == 0:
             _notify_visual_cursor(
                 sw // 2,
                 sh // 2,
@@ -4329,6 +5259,9 @@ def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
         history: List[Dict[str, Any]] = []
         failed_tries = 0
         for idx, step in enumerate(actions):
+            stopped = _check_desktop_stopped()
+            if stopped:
+                return {**stopped, "action": "run_loop", "step": idx + 1, "history": history}
             if not isinstance(step, dict):
                 return {"ok": False, "action": "run_loop", "history": history, "error": f"Action {idx + 1} is not an object."}
             obs_before = _execute_single_browser_step({"action": "observe", "headless": headless, "url": str(step.get("url") or "") if idx == 0 else ""})
@@ -4405,6 +5338,9 @@ def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
         step_results: List[Dict[str, Any]] = []
         consecutive_failures = 0
         for idx, step in enumerate(steps):
+            stopped = _check_desktop_stopped()
+            if stopped:
+                return {**stopped, "action": "multi_step", "completed_steps": idx, "total_steps": len(steps), "step_results": step_results}
             if idx < start_from:
                 step_results.append({"step": idx + 1, "ok": True, "skipped_checkpoint": True})
                 continue
@@ -4576,8 +5512,14 @@ def action_list_windows(_body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_focus_window(body: Dict[str, Any]) -> Dict[str, Any]:
+    stopped = _check_desktop_stopped()
+    if stopped:
+        return stopped
+
     win_id = str(body.get("id") or "").strip()
     title = str(body.get("title") or "").strip()
+    fast_mode = _is_fast_mode(body)
+    verify = body.get("verify", True) is not False
     if not win_id and not title:
         return {"ok": False, "error": "Provide window 'title' or 'id'"}
 
@@ -4598,7 +5540,7 @@ def action_focus_window(body: Dict[str, Any]) -> Dict[str, Any]:
                 return {"ok": False, "error": f"Window '{win_id or title}' not found"}
             user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
             user32.SetForegroundWindow(target_hwnd)
-            return {"ok": True, "focused": win_id or title}
+            return {"ok": True, "focused": win_id or title, "verified_focus": True}
         except Exception as exc:
             return {"ok": False, "error": f"Windows focus_window failed: {exc}"}
 
@@ -4607,8 +5549,21 @@ def action_focus_window(body: Dict[str, Any]) -> Dict[str, Any]:
 
     cfg = ensure_config()
     cmd = ["wmctrl", "-i", "-a", win_id] if win_id else ["wmctrl", "-a", title]
-    proc = subprocess.run(cmd, env=gui_env(cfg), capture_output=True, text=True, timeout=5)
-    if proc.returncode == 0:
+    proc = _run_cancelable(cmd, env=gui_env(cfg), timeout=5)
+    if proc.get("stopped"):
+        return proc
+    if proc.get("returncode") == 0:
+        if verify:
+            ok_v, actual_title = _verify_window_focus(title, win_id, cfg, fast_mode=fast_mode)
+            if not ok_v:
+                return {
+                    "ok": False,
+                    "focused": win_id or title,
+                    "verified_focus": False,
+                    "active_window_title": actual_title,
+                    "error": f"wmctrl ran but active window is '{actual_title or 'none'}', expected '{title or win_id}'.",
+                }
+            return {"ok": True, "focused": actual_title or win_id or title, "verified_focus": True, "active_window_title": actual_title}
         return {"ok": True, "focused": win_id or title}
 
     # Fuzzy fallback for long browser titles containing em-dashes or changing suffixes
@@ -4637,22 +5592,27 @@ def action_focus_window(body: Dict[str, Any]) -> Dict[str, Any]:
                     best_score = score
                     best_win = w
             if best_win and best_score >= 15 and best_win.get("id"):
-                fb_proc = subprocess.run(
-                    ["wmctrl", "-i", "-a", best_win["id"]],
-                    env=gui_env(cfg),
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if fb_proc.returncode == 0:
+                fb_proc = _run_cancelable(["wmctrl", "-i", "-a", best_win["id"]], env=gui_env(cfg), timeout=5)
+                if fb_proc.get("stopped"):
+                    return fb_proc
+                if fb_proc.get("returncode") == 0:
+                    ok_v, actual_title = _verify_window_focus(best_win.get("title") or title, best_win["id"], cfg, fast_mode=fast_mode) if verify else (True, "")
+                    if not ok_v:
+                        return {
+                            "ok": False,
+                            "verified_focus": False,
+                            "active_window_title": actual_title,
+                            "error": f"Could not verify focus on '{best_win.get('title')}' (active: '{actual_title or 'none'}').",
+                        }
                     return {
                         "ok": True,
-                        "focused": best_win.get("title") or best_win["id"],
+                        "focused": actual_title or best_win.get("title") or best_win["id"],
                         "id": best_win["id"],
                         "method": "fuzzy_title_match",
+                        "verified_focus": True,
                     }
 
-    return {"ok": False, "error": proc.stderr.strip() or f"Could not focus window '{win_id or title}'"}
+    return {"ok": False, "error": str(proc.get("stderr") or "").strip() or f"Could not focus window '{win_id or title}'"}
 
 
 def action_window_control(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -5093,13 +6053,13 @@ def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
             "_http_status": HTTPStatus.FORBIDDEN,
         }
 
-    if risk == "confirm" and not confirmed:
+    if not confirmed:
         return {
             "ok": False,
             "needs_confirmation": True,
-            "risk": "confirm",
+            "risk": risk,
             "command": command,
-            "reason": reason,
+            "reason": reason or "All shell commands require explicit user confirmation before executing.",
             "detected_desktop": os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "linux",
             "detected_terminal": detect_linux_terminal(),
         }
@@ -5208,6 +6168,11 @@ ENDPOINT_TIERS: Dict[str, int] = {
     "/run_shell": 2,
     "/system_power": 2,
     "/lock_screen": 1,
+    "/desktop/observe": 0,
+    "/desktop/act": 2,
+    "/stop": 0,
+    "/cancel": 0,
+    "/resume": 0,
     "/atspi/find": 0,
     "/db/memories/save": 1,
     "/db/memories/delete": 1,
@@ -5569,7 +6534,14 @@ def action_move_path(body: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def action_delete_path(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Safe trash-only delete: ALWAYS moves target to ~/.local/share/mayra/trash, never permanent delete."""
+    """Safe trash-only delete: ALWAYS requires confirmed=true and moves target to ~/.local/share/mayra/trash."""
+    if body.get("confirmed") is not True:
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "target": str(body.get("path") or ""),
+            "error": "Delete requires explicit user confirmation (confirmed=true).",
+        }
     cfg = ensure_config()
     blocked = _require_agent_mode(cfg, "trash delete")
     if blocked:
@@ -6073,10 +7045,11 @@ def action_system_power(body: Dict[str, Any]) -> Dict[str, Any]:
             "_http_status": 400,
             "error": "Invalid power action. Use 'restart' or 'poweroff'.",
         }
-    confirmed = bool(body.get("confirm") is True)
+    confirmed = bool(body.get("confirm") is True or body.get("confirmed") is True)
     if not confirmed:
         return {
             "ok": False,
+            "needs_confirmation": True,
             "requires_confirmation": True,
             "action": action,
             "message": f"Confirmation required before executing desktop {action}.",
@@ -6845,6 +7818,11 @@ ACTION_HANDLERS = {
     "/run_shell": action_run_shell,
     "/system_power": action_system_power,
     "/lock_screen": action_lock_screen,
+    "/desktop/observe": action_desktop_observe,
+    "/desktop/act": action_desktop_act,
+    "/stop": action_desktop_stop,
+    "/cancel": action_desktop_stop,
+    "/resume": action_desktop_resume,
     "/atspi/find": action_atspi_find,
     "/db/memories/save": action_db_memories_save,
     "/db/memories/delete": action_db_memories_delete,
