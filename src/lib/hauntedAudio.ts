@@ -750,40 +750,189 @@ export function playJumpscareSound(volume?: number): void {
   }
 }
 
+export type HunterIntensity = "mild" | "spooky" | "intense";
+export type HunterFrequency = "rare" | "normal" | "frequent";
+export type HunterEventKind = "whisper" | "laugh" | "scream" | "scare" | "footsteps";
+
+const EERIE_WHISPER_PHRASES = [
+  "Peeche mat dekhna...",
+  "Main yahin khadi hoon...",
+  "Kuch suna tumne?",
+  "Darwaza khula reh gaya shayad...",
+  "Andhere mein koi dekh raha hai...",
+  "Awaaz mere paas se nahi... tumhare kamre se aa rahi hai.",
+];
+
 /**
- * Schedules random eerie sounds & original creepy laughter every 30-90 seconds,
- * with occasional sudden jumpscare callbacks when jumpscareOff is false.
+ * Plays slow, muffled creeping footsteps echoing in a dark hall.
+ */
+export function playEerieFootsteps(volume?: number): void {
+  const ctx = createTrackedHunterContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.05, Math.min(1.0, (volume ?? 0.55) * hunterVolumeLimit));
+    const now = ctx.currentTime;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(vol, now);
+    master.connect(ctx.destination);
+
+    const steps = 4;
+    for (let i = 0; i < steps; i++) {
+      const t = now + i * (0.68 + Math.random() * 0.14);
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(86 - i * 4, t);
+      osc.frequency.exponentialRampToValueAtTime(28, t + 0.18);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 180;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.45 + i * 0.08, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+      osc.connect(lp);
+      lp.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.32);
+    }
+    closeTrackedHunterContext(ctx, 3600);
+  } catch {
+    closeTrackedHunterContext(ctx, 100);
+  }
+}
+
+/**
+ * Plays a breathy eerie whisper cue paired with a low-pitch local Web Speech whisper line.
+ */
+export function playEerieWhisper(phrase?: string, volume?: number): string {
+  const line =
+    phrase || EERIE_WHISPER_PHRASES[Math.floor(Math.random() * EERIE_WHISPER_PHRASES.length)];
+  const ctx = createTrackedHunterContext();
+  if (ctx) {
+    try {
+      const vol = Math.max(0.04, Math.min(0.65, (volume ?? 0.36) * hunterVolumeLimit));
+      const now = ctx.currentTime;
+      const bufLen = Math.floor(ctx.sampleRate * 1.4);
+      const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufLen; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.sin((i / bufLen) * Math.PI);
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(1400, now);
+      bp.frequency.exponentialRampToValueAtTime(720, now + 1.35);
+      bp.Q.value = 3.6;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(vol * 0.55, now + 0.28);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 1.38);
+      noise.connect(bp);
+      bp.connect(g);
+      g.connect(ctx.destination);
+      noise.start(now);
+      closeTrackedHunterContext(ctx, 1700);
+    } catch {
+      closeTrackedHunterContext(ctx, 100);
+    }
+  }
+  // Optional whisper voice via free local Web Speech API (respects volumeLimit)
+  try {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      const utter = new SpeechSynthesisUtterance(line);
+      utter.rate = 0.72;
+      utter.pitch = 0.45;
+      utter.volume = Math.max(0.08, Math.min(0.75, hunterVolumeLimit * 0.7));
+      utter.lang = "hi-IN";
+      window.speechSynthesis.speak(utter);
+    }
+  } catch {}
+  return line;
+}
+
+/**
+ * Schedules automatic synchronized eerie Hunter events (whispers, footsteps, laughs, screams & jumpscares)
+ * respecting intensity, frequency, volume limit, and jumpscareOff safety toggles.
  */
 export function startHunterScareScheduler(opts: {
   volumeLimit: number;
   jumpscareOff: boolean;
+  intensity?: HunterIntensity;
+  frequency?: HunterFrequency;
   onJumpscare?: () => void;
+  onEvent?: (kind: HunterEventKind, phrase?: string) => void;
 }): void {
   stopHunterScareSchedulerOnly();
   setHunterVolumeLimit(opts.volumeLimit);
   hunterSchedulerActive = true;
 
-  const scheduleNext = () => {
-    if (!hunterSchedulerActive) return;
-    // 20 to 55 seconds randomized interval for lively creepy screams, laughter & sudden scares
-    const waitMs = 20000 + Math.floor(Math.random() * 35000);
-    hunterScareTimer = window.setTimeout(() => {
-      if (!hunterSchedulerActive) return;
-      if (!opts.jumpscareOff && opts.onJumpscare && Math.random() < 0.5) {
-        if (Math.random() < 0.55) {
-          playHorrorScream(0.75);
-        } else {
-          playJumpscareSound(0.78);
-        }
-        opts.onJumpscare();
+  const intensity: HunterIntensity = opts.intensity || "spooky";
+  const frequency: HunterFrequency = opts.frequency || "normal";
+  const [minMs, maxMs] =
+    frequency === "frequent"
+      ? [9000, 18000]
+      : frequency === "rare"
+        ? [34000, 62000]
+        : [17000, 34000];
+
+  const fireOne = () => {
+    const r = Math.random();
+    if (intensity === "mild") {
+      if (r < 0.55) {
+        const line = playEerieWhisper(undefined, 0.34);
+        opts.onEvent?.("whisper", line);
       } else {
-        playRandomEerieSound(0.55);
+        playEerieFootsteps(0.45);
+        opts.onEvent?.("footsteps");
       }
-      scheduleNext();
-    }, waitMs);
+      return;
+    }
+
+    if (intensity === "intense" && !opts.jumpscareOff && r < 0.32) {
+      playJumpscareSound(0.86);
+      playHorrorScream(0.74);
+      opts.onEvent?.("scare");
+      opts.onJumpscare?.();
+      return;
+    }
+
+    if (r < 0.25) {
+      const line = playEerieWhisper(undefined, 0.42);
+      opts.onEvent?.("whisper", line);
+    } else if (r < 0.48) {
+      playEerieFootsteps(0.58);
+      opts.onEvent?.("footsteps");
+    } else if (r < 0.78) {
+      playCreepyLaughter(intensity === "intense" ? 0.85 : 0.68);
+      opts.onEvent?.("laugh");
+    } else if (!opts.jumpscareOff && intensity === "intense") {
+      playHorrorScream(0.8);
+      opts.onEvent?.("scream");
+      opts.onJumpscare?.();
+    } else {
+      playRandomEerieSound(0.52);
+      opts.onEvent?.("whisper");
+    }
   };
 
-  scheduleNext();
+  // First subtle cue shortly after entering Hunter Mode so user feels it is alive immediately
+  hunterScareTimer = window.setTimeout(() => {
+    if (!hunterSchedulerActive) return;
+    fireOne();
+    const scheduleNext = () => {
+      if (!hunterSchedulerActive) return;
+      const waitMs = minMs + Math.floor(Math.random() * Math.max(1000, maxMs - minMs));
+      hunterScareTimer = window.setTimeout(() => {
+        if (!hunterSchedulerActive) return;
+        fireOne();
+        scheduleNext();
+      }, waitMs);
+    };
+    scheduleNext();
+  }, frequency === "frequent" ? 3200 : 6000);
 }
 
 function stopHunterScareSchedulerOnly(): void {
@@ -795,11 +944,16 @@ function stopHunterScareSchedulerOnly(): void {
 }
 
 /**
- * Immediate emergency kill switch: cancels all Hunter timers, stops ambient drone,
- * and closes every active horror AudioContext immediately with zero delay.
+ * Immediate emergency kill switch: cancels all Hunter timers, stops whisper speech,
+ * stops ambient drone, and closes every active horror AudioContext immediately.
  */
 export function stopAllHunterEffects(): void {
   stopHunterScareSchedulerOnly();
+  try {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  } catch {}
   const ctx = ambientCtx;
   const oscs = ambientOscs;
   ambientCtx = null;

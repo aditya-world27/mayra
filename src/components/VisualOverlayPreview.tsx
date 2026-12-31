@@ -129,7 +129,7 @@ export const VisualOverlayPreview: React.FC<VisualOverlayPreviewProps> = ({
         rafRef.current = null;
       }
     };
-  }, [cursor?.x, cursor?.y, cursor?.visible, showCursor, cursorAnimation]);
+  }, [cursor?.x, cursor?.y, cursor?.label, cursor?.visible, showCursor, cursorAnimation]);
 
   // Fade old trail dots after arrival
   useEffect(() => {

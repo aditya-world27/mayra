@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
   BellRing,
@@ -53,11 +53,31 @@ export const CustomNotificationsPanel: React.FC<CustomNotificationsPanelProps> =
   const [gmailAlerts, setGmailAlerts] = useState<PriorityEmailAlert[]>([]);
   const [gmailStatus, setGmailStatus] = useState<string | null>(null);
   const [pollingGmail, setPollingGmail] = useState(false);
+  const seenGmailIdsRef = useRef<Set<string>>(new Set());
 
   const updateBridge = (patch: Partial<NotificationBridgePrefs>) => {
     const next = { ...bridgePrefs, ...patch };
     setBridgePrefs(next);
     saveBridgePrefs(next);
+  };
+
+  const notifyNewEmails = (items: PriorityEmailAlert[]) => {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (Notification.permission !== "granted") return;
+    for (const em of items) {
+      if (seenGmailIdsRef.current.has(em.id)) continue;
+      seenGmailIdsRef.current.add(em.id);
+      if (em.priority === "urgent" || em.priority === "important") {
+        try {
+          new Notification(
+            `${em.priority === "urgent" ? "URGENT Email" : "Important Email"}: ${em.subject}`,
+            { body: `From: ${em.from}`, tag: `mayra-gmail-${em.id}` }
+          );
+        } catch {
+          // Browser blocked notification creation
+        }
+      }
+    }
   };
 
   const handleCheckGmailNow = async () => {
@@ -74,12 +94,41 @@ export const CustomNotificationsPanel: React.FC<CustomNotificationsPanelProps> =
       return;
     }
     setGmailAlerts(res.alerts);
+    notifyNewEmails(res.alerts);
+    const permNote =
+      browserPerm === "denied"
+        ? " (Browser alerts blocked in site settings.)"
+        : browserPerm === "default"
+          ? " (Click Allow Browser Alerts for desktop popups.)"
+          : "";
     setGmailStatus(
       res.alerts.length === 0
         ? "No unread priority messages in the last 2 days."
-        : `Found ${res.alerts.length} unread message(s) (metadata only).`
+        : `Found ${res.alerts.length} unread message(s) (metadata only).${permNote}`
     );
   };
+
+  // Automatic interval polling when enabled (enforced >= 120s minimum interval)
+  useEffect(() => {
+    if (!bridgePrefs.gmailPollingEnabled) return;
+    const waitMs = Math.max(120, Number(bridgePrefs.pollIntervalSec) || 120) * 1000;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        const res = await pollUnreadPriorityGmail({
+          voiceCallActive: false,
+          keywords: bridgePrefs.priorityKeywords,
+          maxResults: 5,
+        });
+        if (res.ok) {
+          setGmailAlerts(res.alerts);
+          notifyNewEmails(res.alerts);
+        } else {
+          setGmailStatus(res.error || "Gmail polling skipped.");
+        }
+      })();
+    }, waitMs);
+    return () => window.clearInterval(timer);
+  }, [bridgePrefs.gmailPollingEnabled, bridgePrefs.pollIntervalSec, bridgePrefs.priorityKeywords]);
 
   const requestBrowserPermission = async () => {
     if (typeof window === "undefined" || !("Notification" in window)) return;

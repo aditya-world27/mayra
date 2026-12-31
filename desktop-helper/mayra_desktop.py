@@ -2039,15 +2039,26 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": "xdotool is not installed"}
 
     env = gui_env(cfg)
-    move_proc = subprocess.run(
-        ["xdotool", "mousemove", "--sync", str(px), str(py)],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=5,
+    action_label = (
+        f"Scroll {'Up' if scroll_y > 0 else 'Down'}"
+        if scroll_y != 0
+        else (f"{button.title()} Click" + (f" ×{clicks}" if clicks > 1 else ""))
     )
-    if move_proc.returncode != 0:
-        return {"ok": False, "error": move_proc.stderr.strip() or "xdotool mousemove failed"}
+    ripple_kind = ("scroll_up" if scroll_y > 0 else "scroll_down") if scroll_y != 0 else "click"
+
+    # Smooth eased glide so the user clearly sees the cursor travel to the exact target element
+    if not _smooth_move_mouse(px, py, env, duration_ms=170 if scroll_y != 0 else 230):
+        move_proc = subprocess.run(
+            ["xdotool", "mousemove", "--sync", str(px), str(py)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if move_proc.returncode != 0:
+            return {"ok": False, "error": move_proc.stderr.strip() or "xdotool mousemove failed"}
+
+    _notify_visual_cursor(px, py, button=button, scroll_y=scroll_y, label=action_label, ripple_kind=ripple_kind)
 
     if scroll_y != 0:
         btn_num = "4" if scroll_y > 0 else "5"
@@ -2062,7 +2073,6 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
     if click_proc.returncode != 0:
         return {"ok": False, "error": click_proc.stderr.strip() or "xdotool click failed"}
 
-    _notify_visual_cursor(px, py, button=button, scroll_y=scroll_y)
     return {
         "ok": True,
         "x": px,
@@ -2072,23 +2082,126 @@ def action_mouse_click(body: Dict[str, Any]) -> Dict[str, Any]:
         "button": button,
         "clicks": clicks,
         "scroll_y": scroll_y,
+        "cursor_overlay": _get_overlay_backend(),
     }
 
 
-def _notify_visual_cursor(px: int, py: int, button: str = "left", scroll_y: int = 0) -> None:
-    """Best-effort hook to existing visual_cursor/overlay modules; silent on headless hosts."""
-    if not os.environ.get("DISPLAY") and not IS_WINDOWS:
-        return
+def _get_overlay_manager() -> Optional[Any]:
+    mgr = getattr(_get_overlay_manager, "_mgr", None)
+    if mgr is None:
+        try:
+            from modules.overlay.overlay_manager import OverlayManager
+            mgr = OverlayManager()
+            _get_overlay_manager._mgr = mgr  # type: ignore[attr-defined]
+        except Exception:
+            return None
+    return mgr
+
+
+def _get_overlay_backend() -> str:
+    mgr = getattr(_get_overlay_manager, "_mgr", None)
+    if mgr is None:
+        return "none"
     try:
-        from modules.cursor.cursor_controller import CursorController  # type: ignore
-        ctrl = getattr(_notify_visual_cursor, "_ctrl", None)
-        if ctrl is None:
-            ctrl = CursorController()
-            _notify_visual_cursor._ctrl = ctrl  # type: ignore[attr-defined]
-        if hasattr(ctrl, "move_to"):
-            ctrl.move_to(px, py)
+        return str(mgr.window.backend or "none")
     except Exception:
-        pass
+        return "none"
+
+
+def _smooth_move_mouse(px: int, py: int, env: Dict[str, str], duration_ms: int = 220) -> bool:
+    """Glides the real X11 cursor smoothly along a curved eased path so movement is unmistakably visible."""
+    try:
+        loc_proc = subprocess.run(
+            ["xdotool", "getmouselocation", "--shell"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        sx, sy = px, py
+        if loc_proc.returncode == 0:
+            for line in loc_proc.stdout.splitlines():
+                if line.startswith("X="):
+                    sx = int(line.split("=", 1)[1].strip())
+                elif line.startswith("Y="):
+                    sy = int(line.split("=", 1)[1].strip())
+        dist = ((px - sx) ** 2 + (py - sy) ** 2) ** 0.5
+        if dist < 24:
+            move_proc = subprocess.run(
+                ["xdotool", "mousemove", "--sync", str(px), str(py)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            return move_proc.returncode == 0
+
+        from modules.cursor.cursor_animation import build_smooth_path
+        steps = max(7, min(14, int(dist / 90) + 6))
+        path = build_smooth_path((float(sx), float(sy)), (float(px), float(py)), steps=steps, arc_px=28.0)
+        sleep_s = max(0.008, (duration_ms / 1000.0) / float(len(path)))
+        for ix, iy in path:
+            tx, ty = int(round(ix)), int(round(iy))
+            subprocess.run(
+                ["xdotool", "mousemove", str(tx), str(ty)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            _notify_visual_cursor(tx, ty, label="", ripple_kind="", animate=False)
+            time.sleep(sleep_s)
+        return True
+    except Exception:
+        return False
+
+
+def _notify_visual_cursor(
+    px: int,
+    py: int,
+    button: str = "left",
+    scroll_y: int = 0,
+    label: str = "",
+    ripple_kind: str = "",
+    animate: bool = True,
+) -> Dict[str, Any]:
+    """Updates MAYRA's real visible cursor controller and syncs the PyQt6/Tkinter click-through overlay."""
+    try:
+        from modules.cursor.cursor_controller import (
+            animate_cursor_to,
+            get_cursor_state,
+            move_ai_cursor,
+            set_cursor_listener,
+            show_ai_cursor,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"Cursor module unavailable: {exc}"}
+
+    display_ready = bool(os.environ.get("DISPLAY") or IS_WINDOWS)
+    mgr = _get_overlay_manager() if display_ready else None
+
+    if mgr is not None and not mgr.window.visible and not getattr(_notify_visual_cursor, "_init_attempted", False):
+        _notify_visual_cursor._init_attempted = True  # type: ignore[attr-defined]
+        try:
+            mgr.enable(click_through=True)
+        except Exception:
+            pass
+
+    if mgr is not None and not getattr(_notify_visual_cursor, "_listener_bound", False):
+        _notify_visual_cursor._listener_bound = True  # type: ignore[attr-defined]
+        set_cursor_listener(lambda st: mgr.sync_cursor(st))
+
+    show_ai_cursor()
+    effective_label = label or (
+        f"Scroll {'Up' if scroll_y > 0 else 'Down'}" if scroll_y != 0 else (f"{button.title()} Click" if ripple_kind else "")
+    )
+    if animate:
+        state = animate_cursor_to(float(px), float(py), label=effective_label)
+    else:
+        state = move_ai_cursor(float(px), float(py), label=effective_label)
+    if mgr is not None and ripple_kind:
+        mgr.sync_cursor(state or get_cursor_state(), ripple_kind=ripple_kind)
+    return {"ok": True, "cursor": state, "backend": _get_overlay_backend()}
 
 
 def action_atspi_find(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -2314,12 +2427,18 @@ def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
 
     if direction in ("top", "home"):
         if not IS_WINDOWS and shutil.which("xdotool"):
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "Home"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+            kproc = subprocess.run(["xdotool", "key", "--clearmodifiers", "Home"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+            if kproc.returncode != 0:
+                return {"ok": False, "error": kproc.stderr.strip() or "xdotool Home key failed"}
+            _notify_visual_cursor(sw // 2, sh // 2, scroll_y=15, label="Scroll Top", ripple_kind="scroll_up", animate=False)
             return {"ok": True, "direction": "top", "method": "xdotool_key", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
         scroll_y = 15
     elif direction in ("bottom", "end"):
         if not IS_WINDOWS and shutil.which("xdotool"):
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "End"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+            kproc = subprocess.run(["xdotool", "key", "--clearmodifiers", "End"], env=gui_env(cfg), capture_output=True, text=True, timeout=5)
+            if kproc.returncode != 0:
+                return {"ok": False, "error": kproc.stderr.strip() or "xdotool End key failed"}
+            _notify_visual_cursor(sw // 2, sh // 2, scroll_y=-15, label="Scroll Bottom", ripple_kind="scroll_down", animate=False)
             return {"ok": True, "direction": "bottom", "method": "xdotool_key", "x": sw // 2, "y": sh // 2, "active_window_title": get_active_window_title(cfg)}
         scroll_y = -15
     elif direction in ("up", "prev", "previous"):
@@ -2355,6 +2474,14 @@ def action_scroll(body: Dict[str, Any]) -> Dict[str, Any]:
             timeout=5,
         )
         if kproc.returncode == 0:
+            _notify_visual_cursor(
+                sw // 2,
+                sh // 2,
+                scroll_y=scroll_y,
+                label="Scroll Up" if scroll_y > 0 else "Scroll Down",
+                ripple_kind="scroll_up" if scroll_y > 0 else "scroll_down",
+                animate=False,
+            )
             return {
                 "ok": True,
                 "direction": direction or ("up" if scroll_y > 0 else "down"),

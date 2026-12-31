@@ -27,6 +27,7 @@ import {
   shouldBypassDesktopEndpointConfirm,
 } from "./lib/permissionPrefs";
 import { matchSmartWebOrUiAction, openWebAppSafely } from "./lib/smartWebActions";
+import { verifyYouTubeSongMatch } from "./lib/browserAutomationEngine";
 import {
   attachGlobalAudioUnlockListeners,
   ensureRunningAudioContext,
@@ -50,7 +51,6 @@ import {
   setHunterVolumeLimit,
   spookifySpeechText,
   startHauntedAmbient,
-  startHunterScareScheduler,
   stopAllHunterEffects,
   stopHauntedAmbient,
 } from "./lib/hauntedAudio";
@@ -4630,7 +4630,72 @@ export default function App() {
             window.dispatchEvent(new CustomEvent("mayra:vkey-type", { detail: { text: smartAction.text } }));
           }, 120);
         } else if (smartAction.type === "open_url" && smartAction.url) {
-          openWebAppSafely(smartAction.url);
+          if (smartAction.youtubeQuery) {
+            const ytQuery = smartAction.youtubeQuery;
+            const fallbackUrl = smartAction.url;
+            const userMsgId = `u-sa-${Date.now()}`;
+            const botMsgId = `a-sa-${Date.now() + 1}`;
+            setMessages((prev) => [
+              ...prev,
+              { id: userMsgId, role: "user", content: prompt, timestamp: new Date().toISOString() },
+              {
+                id: botMsgId,
+                role: "assistant",
+                content: `YouTube par "${ytQuery}" ka exact video verify kar rahi hoon...`,
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+            void (async () => {
+              let finalUrl = fallbackUrl;
+              let finalReply = `Exact match verify nahi hua — YouTube search results for "${ytQuery}" open kar diye hain.`;
+              try {
+                const resp = await fetch(`/api/youtube/search?q=${encodeURIComponent(ytQuery)}`);
+                if (resp.ok) {
+                  const data = (await resp.json()) as {
+                    ok?: boolean;
+                    tracks?: Array<{ videoId: string; title: string; url: string }>;
+                  };
+                  const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+                  let best: { title: string; url: string; score: number } | null = null;
+                  for (const tr of tracks) {
+                    const check = verifyYouTubeSongMatch(ytQuery, tr.title || "");
+                    if (check.matched && (!best || check.score > best.score)) {
+                      best = { title: tr.title, url: tr.url, score: check.score };
+                    }
+                  }
+                  if (best) {
+                    finalUrl = best.url;
+                    finalReply = `Exact match mila: "${best.title}" (score ${best.score}). Direct video open kar diya hai.`;
+                  } else if (tracks.length > 0) {
+                    finalUrl = fallbackUrl;
+                    finalReply = `"${ytQuery}" ke liye reliable exact match nahi mila (top result: "${tracks[0].title}"), isliye YouTube search results open kar diye hain.`;
+                  }
+                }
+              } catch {
+                finalReply = `YouTube resolver unreachable tha — "${ytQuery}" ke search results open kar diye hain.`;
+              }
+              const opened = openWebAppSafely(finalUrl);
+              if (!opened) {
+                finalReply = `Browser ne popup block kar diya — "${ytQuery}" open nahi ho saka.`;
+              }
+              setMessages((prev) =>
+                prev.map((m) => (m.id === botMsgId ? { ...m, content: finalReply } : m))
+              );
+              void speakText(finalReply);
+            })();
+            return;
+          }
+          const opened = openWebAppSafely(smartAction.url);
+          if (!opened) {
+            const failMsg = `Browser ne "${smartAction.label}" open karne se block kar diya.`;
+            setMessages((prev) => [
+              ...prev,
+              { id: `u-sa-${Date.now()}`, role: "user", content: prompt, timestamp: new Date().toISOString() },
+              { id: `a-sa-${Date.now() + 1}`, role: "assistant", content: failMsg, timestamp: new Date().toISOString() },
+            ]);
+            void speakText(failMsg);
+            return;
+          }
         }
         setMessages((prev) => [
           ...prev,
@@ -7940,26 +8005,18 @@ export default function App() {
     };
   }, [desktopBridgeSnap.status]);
 
-  // Keep dark ambient horror drone & 30-90s eerie/jumpscare scheduler synced with Hunter Mode & safety toggles
+  // Keep dark ambient horror drone synced with Hunter Mode (event scheduling is owned by HauntedAtmosphere)
   useEffect(() => {
     setHunterVolumeLimit(hunterVolumeLimitState);
     if (hauntedMode && !voiceSpeakerMuted) {
       startHauntedAmbient(0.12 * hunterVolumeLimitState);
-      startHunterScareScheduler({
-        volumeLimit: hunterVolumeLimitState,
-        jumpscareOff: hunterJumpscareOff,
-        onJumpscare: () => {
-          setHunterScareImgIdx((n) => (n + 1) % 2);
-          setHunterScareTrigger((n) => n + 1);
-        },
-      });
     } else {
       stopAllHunterEffects();
     }
     return () => {
       stopAllHunterEffects();
     };
-  }, [hauntedMode, voiceSpeakerMuted, hunterVolumeLimitState, hunterJumpscareOff]);
+  }, [hauntedMode, voiceSpeakerMuted, hunterVolumeLimitState]);
 
   // Global Esc key instantly exits Hunter Mode and stops ALL effects immediately
   useEffect(() => {
@@ -9061,6 +9118,7 @@ export default function App() {
         jumpscareOff={hunterJumpscareOff}
         reduceFlashing={hunterReduceFlashing}
         volumeLimit={hunterVolumeLimitState}
+        muted={voiceSpeakerMuted}
         scareTrigger={hunterScareTrigger}
         scareImageIndex={hunterScareImgIdx}
         onToggleJumpscareOff={() => {

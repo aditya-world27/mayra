@@ -22,6 +22,7 @@ import {
   updateWorkflowStep,
   verifyYouTubeSongMatch,
 } from "../src/lib/browserAutomationEngine";
+import { matchSmartWebOrUiAction } from "../src/lib/smartWebActions";
 
 async function run() {
   let passed = 0;
@@ -286,7 +287,34 @@ async function run() {
     assert.equal(shortClip.matched, false);
   });
 
-  console.log(`\nALL ${passed}/12 BROWSER AUTOMATION TESTS PASSED.`);
+  // 13. Direct site open vs Google search + YouTube query resolution
+  await check("13. Direct site opens (Flipkart/Amazon/Myntra/YouTube) & exact YouTube query tag", () => {
+    const fk = matchSmartWebOrUiAction("Flipkart open karo");
+    assert.ok(fk);
+    assert.equal(fk.type, "open_url");
+    assert.equal(fk.url, "https://www.flipkart.com");
+
+    const amz = matchSmartWebOrUiAction("Amazon kholo please");
+    assert.ok(amz);
+    assert.equal(amz.type, "open_url");
+    assert.equal(amz.url, "https://www.amazon.in");
+
+    const myn = matchSmartWebOrUiAction("open myntra");
+    assert.ok(myn);
+    assert.equal(myn.type, "open_url");
+    assert.equal(myn.url, "https://www.myntra.com");
+
+    const yt = matchSmartWebOrUiAction("YouTube par Kesariya song chalao");
+    assert.ok(yt);
+    assert.equal(yt.type, "open_url");
+    assert.equal(yt.youtubeQuery, "Kesariya");
+
+    const fkShop = matchSmartWebOrUiAction("Flipkart par running shoes search karo");
+    assert.ok(fkShop);
+    assert.equal(fkShop.type, "open_showcase");
+  });
+
+  console.log(`\nALL ${passed}/13 BROWSER AUTOMATION TESTS PASSED.`);
 }
 
 run().catch((err) => {

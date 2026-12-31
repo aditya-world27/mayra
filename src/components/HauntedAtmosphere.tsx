@@ -1,6 +1,13 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ShieldAlert, Skull, Volume2, X, Zap } from "lucide-react";
-import { playCreepyLaughter, playHorrorScream, playJumpscareSound } from "../lib/hauntedAudio";
+import { ShieldAlert, Volume2, X } from "lucide-react";
+import {
+  startHunterScareScheduler,
+  stopAllHunterEffects,
+  type HunterEventKind,
+  type HunterFrequency,
+  type HunterIntensity,
+} from "../lib/hauntedAudio";
+import { HunterEntity3D } from "./HunterEntity3D";
 
 interface HauntedAtmosphereProps {
   active: boolean;
@@ -10,6 +17,7 @@ interface HauntedAtmosphereProps {
   volumeLimit?: number;
   scareTrigger?: number;
   scareImageIndex?: number;
+  muted?: boolean;
   onToggleJumpscareOff?: () => void;
   onToggleReduceFlashing?: () => void;
   onChangeVolumeLimit?: (next: number) => void;
@@ -21,14 +29,21 @@ const SCARE_IMAGES = [
   "/images/hunter_scare_mask.jpg",
 ];
 
+/**
+ * Automatic, immersive Hunter Mode atmosphere.
+ * Zero manual laugh/scream/scare buttons — all horror events (whispers, footsteps,
+ * creepy laughter, screams & jumpscares) fire automatically, synchronized with the
+ * animated 3D Three.js phantom entity that lunges toward the viewer.
+ * Completely unmounts when active === false (zero leakage into normal mode).
+ */
 export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
   active,
-  flashTrigger = 0,
   jumpscareOff = false,
   reduceFlashing = false,
   volumeLimit = 0.7,
   scareTrigger = 0,
   scareImageIndex = 0,
+  muted = false,
   onToggleJumpscareOff,
   onToggleReduceFlashing,
   onChangeVolumeLimit,
@@ -36,11 +51,35 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
 }) => {
   const [scareVisible, setScareVisible] = useState(false);
   const [localScareNonce, setLocalScareNonce] = useState(0);
-  const [intensity, setIntensity] = useState<"mild" | "spooky" | "intense">("spooky");
+  const [intensity, setIntensity] = useState<HunterIntensity>(() => {
+    try {
+      const saved = localStorage.getItem("mayra_hunter_intensity_v1");
+      if (saved === "mild" || saved === "spooky" || saved === "intense") return saved;
+    } catch {}
+    return "spooky";
+  });
+  const [frequency, setFrequency] = useState<HunterFrequency>(() => {
+    try {
+      const saved = localStorage.getItem("mayra_hunter_frequency_v1");
+      if (saved === "rare" || saved === "normal" || saved === "frequent") return saved;
+    } catch {}
+    return "normal";
+  });
   const [autoStopMins, setAutoStopMins] = useState<number>(0); // 0 = off
   const [remainingSec, setRemainingSec] = useState<number>(0);
+  const [eventKind, setEventKind] = useState<HunterEventKind | null>(null);
+  const [eventNonce, setEventNonce] = useState<number>(0);
+  const [whisperCaption, setWhisperCaption] = useState<string>("");
 
   const effectiveScareTrigger = scareTrigger + localScareNonce;
+
+  useEffect(() => {
+    try { localStorage.setItem("mayra_hunter_intensity_v1", intensity); } catch {}
+  }, [intensity]);
+
+  useEffect(() => {
+    try { localStorage.setItem("mayra_hunter_frequency_v1", frequency); } catch {}
+  }, [frequency]);
 
   useEffect(() => {
     if (!active || autoStopMins <= 0) {
@@ -61,23 +100,41 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
     return () => window.clearInterval(tick);
   }, [active, autoStopMins, onExitHunter]);
 
-  // Safe random ambient events (disabled on mild; respects jumpscareOff & volumeLimit)
+  // Single unified automatic Hunter event scheduler synchronized with 3D entity & whisper voice
   useEffect(() => {
-    if (!active || intensity === "mild") return;
-    const intervalMs = intensity === "intense" ? 28000 : 52000;
-    const timer = window.setInterval(() => {
-      if (Math.random() < 0.45) {
-        if (intensity === "intense" && !jumpscareOff && Math.random() < 0.4) {
-          playJumpscareSound(Math.min(0.95, volumeLimit));
-          playHorrorScream(Math.min(0.8, volumeLimit * 0.9));
-          setLocalScareNonce((n) => n + 1);
+    if (!active || muted) {
+      setEventKind(null);
+      setWhisperCaption("");
+      return;
+    }
+    startHunterScareScheduler({
+      volumeLimit,
+      jumpscareOff,
+      intensity,
+      frequency,
+      onJumpscare: () => {
+        if (!jumpscareOff) setLocalScareNonce((n) => n + 1);
+      },
+      onEvent: (kind, phrase) => {
+        setEventKind(kind);
+        setEventNonce((n) => n + 1);
+        if (kind === "whisper" && phrase) {
+          setWhisperCaption(phrase);
         } else {
-          playCreepyLaughter(Math.min(0.85, volumeLimit * 0.85));
+          setWhisperCaption("");
         }
-      }
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [active, intensity, jumpscareOff, volumeLimit]);
+      },
+    });
+    return () => {
+      stopAllHunterEffects();
+    };
+  }, [active, muted, volumeLimit, jumpscareOff, intensity, frequency]);
+
+  useEffect(() => {
+    if (!whisperCaption) return;
+    const t = window.setTimeout(() => setWhisperCaption(""), 4200);
+    return () => window.clearTimeout(t);
+  }, [whisperCaption]);
 
   useEffect(() => {
     if (!active || jumpscareOff || effectiveScareTrigger <= 0) {
@@ -120,33 +177,26 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
 
   return (
     <>
-      {/* Background atmospheric layer placed BEHIND UI controls (z-0 / low opacity so buttons stay 100% readable) */}
+      {/* Background atmospheric layer (no backdrop-filter over WebGL) */}
       <div
         className="fixed inset-0 pointer-events-none z-[1] overflow-hidden haunted-atmosphere"
         style={{ contain: "strict" }}
         aria-hidden="true"
       >
-        {/* Dark atmospheric vignette — keeps center & buttons clear and legible */}
         <div
           className="fixed inset-0"
           style={{
             background:
-              "radial-gradient(circle at 50% 45%, rgba(8,2,4,0.06) 0%, rgba(8,0,4,0.34) 72%, rgba(0,0,0,0.68) 100%)",
+              "radial-gradient(circle at 50% 45%, rgba(8,2,4,0.08) 0%, rgba(12,0,6,0.42) 70%, rgba(0,0,0,0.78) 100%)",
           }}
         />
-
-        {/* Subtle eerie corridor phantom silhouette (never obscures buttons) */}
         <img
           src="/images/hunter_nightmare_abyss.jpg"
           alt=""
           className="hunter-backdrop-veil hunter-phantom-breathe"
-          style={{ opacity: 0.22 }}
+          style={{ opacity: intensity === "mild" ? 0.14 : intensity === "spooky" ? 0.22 : 0.3 }}
         />
-
-        {/* Creeping dark fog bands along the bottom edges */}
-        <div className="hunter-creeping-fog hunter-fog-a" style={{ opacity: 0.45 }} />
-
-        {/* Thin crimson top rim + subtle drips */}
+        <div className="hunter-creeping-fog hunter-fog-a" style={{ opacity: 0.48 }} />
         <div className="hunter-blood-rim" />
         {bloodDrips.map((d) => (
           <span
@@ -161,8 +211,6 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
             }}
           />
         ))}
-
-        {/* Light rising embers (reduced count for zero lag) */}
         {ashEmbers.map((e) => (
           <span
             key={e.id}
@@ -176,8 +224,6 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
             }}
           />
         ))}
-
-        {/* Edge-only shadow hunter eyes */}
         <div className="hunter-shadow-eyes hunter-eyes-left">
           <span className="hunter-eye hunter-eye-pale" />
           <span className="hunter-eye hunter-eye-red" />
@@ -186,36 +232,31 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           <span className="hunter-eye hunter-eye-red" />
           <span className="hunter-eye hunter-eye-red" />
         </div>
-
-        {/* Subtle animated local SVG ghost/shadow silhouette (edge-only, zero lag) */}
-        <svg
-          className="fixed bottom-12 right-6 w-28 h-40 pointer-events-none"
-          style={{
-            opacity: intensity === "mild" ? 0.12 : intensity === "spooky" ? 0.22 : 0.34,
-            animation: "hunterGhostFloat 5.5s ease-in-out infinite",
-          }}
-          viewBox="0 0 120 180"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M60 12C31 12 18 35 18 68v86c10-12 18-12 24 0 8-14 14-14 18 0 6-12 12-12 20 0 8-12 14-12 22 0V68c0-33-13-56-42-56Z"
-            fill="rgba(18,4,10,0.85)"
-            stroke="rgba(244,63,94,0.38)"
-            strokeWidth="1.5"
-          />
-          <ellipse cx="44" cy="64" rx="5.5" ry="7.5" fill="#fb7185" />
-          <ellipse cx="76" cy="64" rx="5.5" ry="7.5" fill="#fb7185" />
-          <ellipse cx="60" cy="88" rx="8" ry="11" fill="rgba(0,0,0,0.72)" />
-        </svg>
-
-        {/* Gentle subtle glitch line only when reduceFlashing is OFF (never hides buttons) */}
         {!reduceFlashing && (
           <div className="hunter-glitch-bar" style={{ opacity: intensity === "intense" ? 0.38 : 0.2 }} />
         )}
       </div>
 
-      {/* Sudden crisp jumpscare pop (fast strike, zero slow-motion, pointer-events-none) */}
+      {/* Real 3D animated horror phantom entity lunging forward on synchronized events */}
+      <HunterEntity3D
+        active={active}
+        intensity={intensity}
+        reduceFlashing={reduceFlashing}
+        eventKind={eventKind}
+        eventNonce={eventNonce}
+      />
+
+      {/* Subtle eerie whisper subtitle when Hunter Mode whispers automatically */}
+      {whisperCaption && (
+        <div
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[65] pointer-events-none px-4 py-1.5 rounded-lg bg-black/80 border border-rose-500/40 text-rose-200 text-xs italic tracking-wide shadow-2xl"
+          aria-live="polite"
+        >
+          “{whisperCaption}”
+        </div>
+      )}
+
+      {/* Sudden crisp jumpscare flash (pointer-events-none, disabled when jumpscareOff) */}
       {scareVisible && !jumpscareOff && (
         <div
           key={`scare-${effectiveScareTrigger}`}
@@ -234,7 +275,6 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
         </div>
       )}
 
-      {/* Fast sharp jumpscare keyframes */}
       <style>{`
         @keyframes hunterScareSnap {
           0% { opacity: 0; transform: scale(1.38) rotate(-2deg); filter: contrast(1.85) brightness(1.15); }
@@ -242,15 +282,11 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           52% { opacity: 0.92; transform: scale(1.04) rotate(-0.8deg); filter: contrast(1.65) brightness(0.9); }
           100% { opacity: 0; transform: scale(0.88) rotate(0deg); filter: contrast(1.2) brightness(0.5); }
         }
-        @keyframes hunterGhostFloat {
-          0%, 100% { transform: translateY(0px) rotate(-1.5deg); }
-          50% { transform: translateY(-10px) rotate(1.5deg); }
-        }
       `}</style>
 
-      {/* Compact Floating Hunter Safety & Instant Exit Controls */}
+      {/* Safety & Instant Exit Controls only (zero manual laugh/scream/scare buttons) */}
       <div
-        className="fixed bottom-4 left-4 z-[90] flex flex-wrap items-center gap-2 rounded-xl border border-rose-500/40 bg-black/90 backdrop-blur-md px-3 py-2 text-[11px] text-rose-100 shadow-[0_8px_36px_rgba(0,0,0,0.9)]"
+        className="fixed bottom-4 left-4 z-[90] flex flex-wrap items-center gap-2 rounded-xl border border-rose-500/40 bg-black/92 px-3 py-2 text-[11px] text-rose-100 shadow-[0_8px_36px_rgba(0,0,0,0.9)]"
         role="region"
         aria-label="Hunter Mode Safety Controls"
       >
@@ -271,13 +307,23 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
         </label>
         <select
           value={intensity}
-          onChange={(e) => setIntensity(e.target.value as "mild" | "spooky" | "intense")}
+          onChange={(e) => setIntensity(e.target.value as HunterIntensity)}
           className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
           aria-label="Hunter Mode intensity"
         >
           <option value="mild">Mild</option>
           <option value="spooky">Spooky</option>
           <option value="intense">Intense</option>
+        </select>
+        <select
+          value={frequency}
+          onChange={(e) => setFrequency(e.target.value as HunterFrequency)}
+          className="px-1.5 py-0.5 rounded bg-black/80 border border-rose-400/35 text-rose-100 text-[10px] cursor-pointer"
+          aria-label="Hunter Mode event frequency"
+        >
+          <option value="rare">Rare</option>
+          <option value="normal">Normal</option>
+          <option value="frequent">Frequent</option>
         </select>
         <select
           value={autoStopMins}
@@ -316,36 +362,6 @@ export const HauntedAtmosphere: React.FC<HauntedAtmosphereProps> = ({
           }`}
         >
           Reduce Flash: {reduceFlashing ? "ON" : "OFF"}
-        </button>
-        <button
-          type="button"
-          onClick={() => playCreepyLaughter(0.88)}
-          className="px-2 py-0.5 rounded border border-rose-400/40 bg-rose-500/15 hover:bg-rose-500/30 text-rose-100 text-[10px] font-semibold cursor-pointer"
-          title="Play creepy ghost laughter (Hasi)"
-        >
-          Hasi
-        </button>
-        <button
-          type="button"
-          onClick={() => playHorrorScream(0.9)}
-          className="px-2 py-0.5 rounded border border-rose-400/50 bg-rose-600/25 hover:bg-rose-600/45 text-rose-50 text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
-          title="Play horror scream / shriek (Cheekh)"
-        >
-          <Skull className="w-3 h-3" />
-          <span>Cheekh</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            playJumpscareSound(0.92);
-            playHorrorScream(0.75);
-            if (!jumpscareOff) setLocalScareNonce((n) => n + 1);
-          }}
-          className="px-2 py-0.5 rounded border border-amber-400/50 bg-amber-500/20 hover:bg-amber-500/35 text-amber-100 text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
-          title="Trigger sudden jumpscare + scream"
-        >
-          <Zap className="w-3 h-3" />
-          <span>Scare</span>
         </button>
         <button
           type="button"

@@ -16,6 +16,7 @@ export interface SmartWebAction {
   url?: string;
   text?: string;
   mode?: "shopping" | "visual";
+  youtubeQuery?: string;
   navDir?: "next" | "prev" | "open" | "flipkart" | "amazon" | "myntra" | "images" | "detail" | "autotour" | "stop_tour" | "example";
   spokenReply: string;
 }
@@ -35,12 +36,24 @@ const KNOWN_WEB_APPS: Array<{ keys: string[]; label: string; url: string }> = [
   { keys: ["netflix"], label: "Netflix", url: "https://www.netflix.com" },
   { keys: ["flipkart"], label: "Flipkart", url: "https://www.flipkart.com" },
   { keys: ["amazon"], label: "Amazon", url: "https://www.amazon.in" },
+  { keys: ["myntra"], label: "Myntra", url: "https://www.myntra.com" },
+  { keys: ["meesho"], label: "Meesho", url: "https://www.meesho.com" },
+  { keys: ["ajio"], label: "AJIO", url: "https://www.ajio.com" },
+  { keys: ["swiggy"], label: "Swiggy", url: "https://www.swiggy.com" },
+  { keys: ["zomato"], label: "Zomato", url: "https://www.zomato.com" },
   { keys: ["linkedin"], label: "LinkedIn", url: "https://www.linkedin.com" },
   { keys: ["twitter", "x.com"], label: "X (Twitter)", url: "https://x.com" },
   { keys: ["reddit"], label: "Reddit", url: "https://www.reddit.com" },
   { keys: ["canva"], label: "Canva", url: "https://www.canva.com" },
   { keys: ["figma"], label: "Figma", url: "https://www.figma.com" },
   { keys: ["wikipedia", "wiki"], label: "Wikipedia", url: "https://en.wikipedia.org" },
+  { keys: ["stackoverflow", "stack overflow"], label: "Stack Overflow", url: "https://stackoverflow.com" },
+  { keys: ["twitch"], label: "Twitch", url: "https://www.twitch.tv" },
+  { keys: ["discord"], label: "Discord", url: "https://discord.com/app" },
+  { keys: ["notion"], label: "Notion", url: "https://www.notion.so" },
+  { keys: ["telegram"], label: "Telegram Web", url: "https://web.telegram.org" },
+  { keys: ["perplexity"], label: "Perplexity", url: "https://www.perplexity.ai" },
+  { keys: ["huggingface", "hugging face"], label: "Hugging Face", url: "https://huggingface.co" },
 ];
 
 const SHOPPING_ITEM_RE =
@@ -234,15 +247,48 @@ export function matchSmartWebOrUiAction(
     };
   }
 
+  // Strict direct-site homepage opener FIRST ("flipkart open karo", "amazon kholo", "open youtube please")
+  // Never routes direct open requests through Google search or shopping search!
+  const directCandidate = q
+    .replace(/\b(please|pls|bhai|yaar|mayra|zara|ek\s+baar|just|now|abhi|website|site|app|page|par|pe|ko|web|open|kholo|khol|karo|kijiye|kar\s+do|do|launch|chalu|jao|go\s+to|visit)\b/gi, " ")
+    .replace(/[^\w\s.-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const hasOpenVerb = /\b(open|kholo|khol|launch|chalu\s+karo|jao|go\s+to|visit)\b/i.test(q);
+  const hasSearchIntent = /\b(search|find|dhundho|dhoondo|dikhao|play|chalao|bajao|lagao|sunao|song|gaana|gana|video|buy|kharid|price|compare)\b/i.test(q);
+  if (hasOpenVerb && !hasSearchIntent && directCandidate) {
+    const directDomain = original.match(/https?:\/\/[^\s]+|\b([a-z0-9-]+\.(?:com|in|org|io|net|ai|app|dev|co)(?:\/[^\s]*)?)\b/i);
+    if (directDomain) {
+      const candidate = directDomain[0].startsWith("http") ? directDomain[0] : `https://${directDomain[0]}`;
+      return {
+        type: "open_url",
+        label: `Open ${directDomain[0]}`,
+        url: candidate,
+        spokenReply: `${directDomain[0]} directly open kar diya hai.`,
+      };
+    }
+    for (const app of KNOWN_WEB_APPS) {
+      if (app.keys.some((k) => directCandidate === k || directCandidate === `${k} web`)) {
+        return {
+          type: "open_url",
+          label: `Open ${app.label}`,
+          url: app.url,
+          spokenReply: `${app.label} directly open kar diya hai.`,
+        };
+      }
+    }
+  }
+
   // Site-specific searches (YouTube, Google, Flipkart, Amazon, Maps)
-  const ytSearch = original.match(/(?:open\s+)?(?:youtube|yt)\s+(?:and\s+|aur\s+|par\s+|on\s+|pe\s+|mein\s+)?(?:search\s+(?:for\s+)?)?(.+?)\s*(?:search|chalao|play|bajao|dikhao|kholo)(?:\s+(?:karo|kijiye|do|please|na))?$/i);
+  const ytSearch = original.match(/(?:open\s+)?(?:youtube|yt)\s+(?:and\s+|aur\s+|par\s+|on\s+|pe\s+|mein\s+)?(?:search\s+(?:for\s+)?|play\s+)?(.+?)\s*(?:search|chalao|play|bajao|dikhao|kholo)(?:\s+(?:karo|kijiye|do|please|na))?$/i);
   if (ytSearch && ytSearch[1].trim().length >= 2) {
-    const term = ytSearch[1].trim();
+    const term = ytSearch[1].replace(/\b(song|gaana|gana|video|par|pe|on)\b/gi, " ").replace(/\s+/g, " ").trim() || ytSearch[1].trim();
     return {
       type: "open_url",
       label: `YouTube: ${term}`,
       url: `https://www.youtube.com/results?search_query=${encodeURIComponent(term)}`,
-      spokenReply: `YouTube par "${term}" search open kar diya hai.`,
+      youtubeQuery: term,
+      spokenReply: `YouTube par "${term}" ka exact video dhundh kar open kar rahi hoon.`,
     };
   }
 

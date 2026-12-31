@@ -280,5 +280,45 @@ class TestSelfRepairAndGpuMonitor(unittest.TestCase):
         self.assertTrue(second["dormant"])
 
 
+class TestVisibleCursorAndOverlay(unittest.TestCase):
+    def test_cursor_controller_animation_and_overlay_sync(self):
+        from modules.cursor.cursor_animation import build_smooth_path
+        from modules.cursor.cursor_controller import (
+            animate_cursor_to,
+            get_cursor_state,
+            hide_ai_cursor,
+            move_ai_cursor,
+            set_cursor_listener,
+            show_ai_cursor,
+        )
+        from modules.overlay.overlay_manager import OverlayManager
+
+        path = build_smooth_path((0.0, 0.0), (400.0, 300.0), steps=10)
+        self.assertEqual(len(path), 10)
+        self.assertEqual(path[-1], (400.0, 300.0))
+
+        mgr = OverlayManager()
+        received = []
+        set_cursor_listener(lambda st: (received.append(st), mgr.sync_cursor(st)))
+        try:
+            show_ai_cursor()
+            st1 = move_ai_cursor(120.0, 140.0, label="Left Click")
+            self.assertTrue(st1["visible"])
+            self.assertEqual(st1["x"], 120.0)
+            self.assertEqual(st1["label"], "Left Click")
+
+            st2 = animate_cursor_to(320.0, 260.0, label="Scroll Down")
+            self.assertEqual(st2["x"], 320.0)
+            self.assertEqual(st2["y"], 260.0)
+            self.assertGreaterEqual(len(received), 3)
+
+            snap = mgr.snapshot()
+            self.assertEqual(snap["cursor"]["label"], "Scroll Down")
+            hide_ai_cursor()
+            self.assertFalse(get_cursor_state()["visible"])
+        finally:
+            set_cursor_listener(None)
+
+
 if __name__ == "__main__":
     unittest.main()
