@@ -4513,6 +4513,9 @@ def _playwright_act_on_worker(
     session._last_action_sig = sig
     session._last_action_observe_id = session._observe_seq
 
+    fast_mode = bool(body.get("fast_mode", True))
+    include_text = bool(body.get("include_text", False))
+
     try:
         if op == "scroll":
             if direction == "top":
@@ -4521,35 +4524,38 @@ def _playwright_act_on_worker(
                 page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             else:
                 page.mouse.wheel(0, delta_y)
-            page.wait_for_timeout(150)
+            if not fast_mode:
+                page.wait_for_timeout(120)
         elif op == "press_enter":
             if element_meta is not None:
                 loc = page.locator(element_meta["selector"]).first
-                loc.focus(timeout=min(timeout_ms, 8000))
+                loc.focus(timeout=min(timeout_ms, 6000))
             page.keyboard.press("Enter")
-            page.wait_for_timeout(200)
+            if not fast_mode:
+                page.wait_for_timeout(150)
         elif op == "click" and element_meta is not None:
             loc = page.locator(element_meta["selector"]).first
             try:
-                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.scroll_into_view_if_needed(timeout=3000)
             except Exception:
                 pass
-            loc.click(timeout=min(timeout_ms, 8000))
-            page.wait_for_timeout(150)
+            loc.click(timeout=min(timeout_ms, 6000))
+            if not fast_mode:
+                page.wait_for_timeout(120)
         elif op == "type" and element_meta is not None:
             loc = page.locator(element_meta["selector"]).first
             try:
-                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.scroll_into_view_if_needed(timeout=3000)
             except Exception:
                 pass
-            loc.fill(input_text, timeout=min(timeout_ms, 8000))
+            loc.fill(input_text, timeout=min(timeout_ms, 6000))
         elif op == "select" and element_meta is not None:
             loc = page.locator(element_meta["selector"]).first
             try:
-                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.scroll_into_view_if_needed(timeout=3000)
             except Exception:
                 pass
-            loc.select_option(input_text, timeout=min(timeout_ms, 8000))
+            loc.select_option(input_text, timeout=min(timeout_ms, 6000))
     except Exception as exc:
         session._consecutive_failures += 1
         session._last_failure_reason = str(exc)
@@ -4570,20 +4576,33 @@ def _playwright_act_on_worker(
             ),
         }
 
-    # Action succeeded -> reset consecutive failure counter
+    # Action succeeded -> reset consecutive failure counter; lightweight DOM verify in a single eval
     session._consecutive_failures = 0
     session._last_failure_reason = ""
-    after_url = page.url or ""
-    after_title = page.title() or ""
     try:
-        after_scroll = int(page.evaluate("() => window.scrollY || 0") or 0)
+        meta = page.evaluate(
+            """(wantText) => ({
+              url: location.href || '',
+              title: document.title || '',
+              scrollY: Math.round(window.scrollY || 0),
+              ready: document.readyState || '',
+              text: wantText ? ((document.body && document.body.innerText) || '').slice(0, 4000) : '',
+              sig: ((document.title || '') + '|' + location.href + '|' + ((document.body && document.body.innerText) || '').slice(0, 1200)).length
+            })""",
+            include_text,
+        )
+        after_url = str(meta.get("url") or page.url or "")
+        after_title = str(meta.get("title") or "")
+        after_scroll = int(meta.get("scrollY") or before_scroll)
+        after_text = str(meta.get("text") or "")
+        after_sig_hint = str(meta.get("sig") or "")
     except Exception:
+        after_url = page.url or ""
+        after_title = page.title() or ""
         after_scroll = before_scroll
-    try:
-        after_text = (page.inner_text("body") or "")[:4000]
-    except Exception:
         after_text = ""
-    after_fp = _compute_page_fingerprint(after_title, after_text, after_url)
+        after_sig_hint = ""
+    after_fp = _compute_page_fingerprint(after_title, after_text or after_sig_hint, after_url)
 
     return _wrap_untrusted_web_data(
         {
@@ -4606,6 +4625,174 @@ def _playwright_act_on_worker(
             "failed_tries": 0,
         },
         after_text,
+    )
+
+
+_FAST_SEARCH_SELECTORS: List[str] = [
+    "input[name='q']",
+    "input[type='search']",
+    "input[role='searchbox']",
+    "[role='searchbox']",
+    "input[name='search_query']",
+    "input[id*='search' i]",
+    "input[placeholder*='search' i]",
+    "input[aria-label*='search' i]",
+    "input[type='text']",
+]
+
+
+def _playwright_search_site_on_worker(
+    session: _PlaywrightBrowserSession,
+    *,
+    url: str,
+    query: str,
+    headless: bool = False,
+    timeout_ms: int = 12000,
+    fast_mode: bool = True,
+) -> Dict[str, Any]:
+    """DOM/accessibility-first site search: reuses page/context, zero screenshots, single DOM probe."""
+    started = time.monotonic()
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return {"ok": False, "action": "search_site", "engine": "playwright", "error": "query is required for search_site"}
+
+    page, _pages = session._ensure_open(headless=headless)
+    prev_url = str(page.url or "")
+    target_url = (url or "").strip()
+    reused_page = False
+
+    if target_url:
+        target_host = (urllib.parse.urlparse(target_url).hostname or "").lower().lstrip("www.")
+        current_host = (urllib.parse.urlparse(prev_url).hostname or "").lower().lstrip("www.")
+        if current_host and target_host and (current_host == target_host or current_host.endswith("." + target_host)):
+            reused_page = True
+        else:
+            page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+    else:
+        reused_page = bool(prev_url and prev_url != "about:blank")
+
+    after_nav_url = str(page.url or prev_url)
+    # Single DOM probe for the first visible search input (avoids serial .count() roundtrips)
+    found: Dict[str, Any] = {}
+    try:
+        res = page.evaluate(
+            """(selectors) => {
+              for (const sel of selectors) {
+                const nodes = document.querySelectorAll(sel);
+                for (const el of nodes) {
+                  const r = el.getBoundingClientRect();
+                  const style = window.getComputedStyle(el);
+                  if (r.width > 20 && r.height > 10 && style.visibility !== 'hidden' && style.display !== 'none' && !el.disabled) {
+                    const attr = (el.getAttribute('name') ? `[name="${el.getAttribute('name')}"]` : (el.id ? `#${el.id}` : sel));
+                    return { found: true, selector: attr, matchedBy: sel, name: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '' };
+                  }
+                }
+              }
+              return { found: false };
+            }""",
+            _FAST_SEARCH_SELECTORS,
+        )
+        if isinstance(res, dict):
+            found = res
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": "search_site",
+            "engine": "playwright",
+            "url": after_nav_url,
+            "reused_page": reused_page,
+            "screenshot_used": False,
+            "needs_visual_fallback": True,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": f"DOM searchbox probe failed: {exc}",
+        }
+
+    if not found.get("found"):
+        return {
+            "ok": False,
+            "action": "search_site",
+            "engine": "playwright",
+            "url": after_nav_url,
+            "reused_page": reused_page,
+            "screenshot_used": False,
+            "needs_visual_fallback": True,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": "No visible search box found via DOM/accessibility selectors.",
+        }
+
+    chosen_sel = str(found.get("selector") or found.get("matchedBy") or "input[type='search']")
+    try:
+        loc = page.locator(chosen_sel).first
+        loc.fill(clean_query, timeout=min(timeout_ms, 6000))
+        loc.press("Enter", timeout=min(timeout_ms, 4000))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": "search_site",
+            "engine": "playwright",
+            "url": str(page.url or after_nav_url),
+            "selector": chosen_sel,
+            "reused_page": reused_page,
+            "screenshot_used": False,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": f"Failed to fill/submit search box '{chosen_sel}': {exc}",
+        }
+
+    # Intelligent wait: stop as soon as URL changes or document finishes loading
+    try:
+        page.wait_for_function(
+            """(prev) => location.href !== prev || document.readyState === 'complete'""",
+            arg=after_nav_url,
+            timeout=min(timeout_ms, 5000 if fast_mode else 8000),
+        )
+    except Exception:
+        pass
+
+    try:
+        summary = page.evaluate(
+            """() => ({
+              url: location.href || '',
+              title: document.title || '',
+              ready: document.readyState || '',
+              text: ((document.body && document.body.innerText) || '').slice(0, 1200),
+            })"""
+        )
+        final_url = str(summary.get("url") or page.url or "")
+        final_title = str(summary.get("title") or "")
+        snippet = str(summary.get("text") or "")
+    except Exception:
+        final_url = str(page.url or "")
+        final_title = str(page.title() or "")
+        snippet = ""
+
+    q_lower = clean_query.lower()
+    verified = (
+        final_url != after_nav_url
+        or q_lower in urllib.parse.unquote_plus(final_url).lower()
+        or q_lower in final_title.lower()
+        or q_lower in snippet.lower()
+    )
+    session._last_fingerprint = _compute_page_fingerprint(final_title, snippet, final_url)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    return _wrap_untrusted_web_data(
+        {
+            "ok": True,
+            "action": "search_site",
+            "engine": "playwright",
+            "query": clean_query,
+            "selector": chosen_sel,
+            "previous_url": prev_url,
+            "url": final_url,
+            "title": final_title,
+            "reused_page": reused_page,
+            "page_changed": final_url != after_nav_url,
+            "verified": verified,
+            "fast_mode": fast_mode,
+            "screenshot_used": False,
+            "elapsed_ms": elapsed_ms,
+        },
+        snippet,
     )
 
 
@@ -4729,6 +4916,27 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
             )
         except Exception as exc:
             return {"ok": False, "action": "act", "engine": "playwright", "error": f"Playwright act failed: {exc}"}
+
+    if action == "search_site":
+        if not query:
+            return {"ok": False, "action": "search_site", "engine": "playwright", "error": "query is required for search_site"}
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "search_site", "engine": "playwright", "query": query, "error": _PLAYWRIGHT_MISSING_ERROR}
+        fast_mode = bool(body.get("fast_mode", True))
+        try:
+            return BROWSER_SESSION.run(
+                lambda s: _playwright_search_site_on_worker(
+                    s,
+                    url=url,
+                    query=query,
+                    headless=headless,
+                    timeout_ms=timeout_ms,
+                    fast_mode=fast_mode,
+                ),
+                timeout=worker_timeout,
+            )
+        except Exception as exc:
+            return {"ok": False, "action": "search_site", "engine": "playwright", "query": query, "error": f"Playwright search_site failed: {exc}"}
 
     if action == "search":
         if not query:
@@ -5240,7 +5448,7 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
 
 _RETRYABLE_BROWSER_ACTIONS = {
     "open_url", "navigate", "read_page", "analyze_page", "extract_structured",
-    "detect_forms", "inspect_dom", "list_tabs", "scroll", "search", "observe",
+    "detect_forms", "inspect_dom", "list_tabs", "scroll", "search", "search_site", "observe",
 }
 
 

@@ -79,6 +79,18 @@ class _FakeLocator(_ThreadChecked):
             raise RuntimeError("Option not found")
         self._page._actions.append(("select_option", self._selector, value))
 
+    def press(self, key: str, timeout: int = 4000) -> None:
+        self._assert_same_thread("locator.press")
+        if self._page._fail_actions:
+            raise RuntimeError("Key press failed")
+        self._page._actions.append(("locator_press", self._selector, key))
+        if key == "Enter" and self._page._last_filled:
+            encoded = urllib.parse.quote_plus(self._page._last_filled)
+            host = urllib.parse.urlparse(self._page.url).netloc or "example.com"
+            self._page.url = f"https://{host}/search?q={encoded}"
+            self._page._title = f"Results for {self._page._last_filled}"
+            self._page._body_text = f"Search results for {self._page._last_filled}"
+
 
 class _FakeMouse(_ThreadChecked):
     def __init__(self, page: "_FakePage") -> None:
@@ -178,6 +190,26 @@ class _FakePage(_ThreadChecked):
                 entry["selector"] = f'[data-mayra-id="{obs_id}:{idx}"]'
                 items.append(entry)
             return {"items": items, "scrollY": self._scroll_y, "scrollHeight": self._scroll_height}
+        if "document.querySelectorAll(sel)" in script and isinstance(arg, list):
+            if getattr(self, "_no_searchbox", False):
+                return {"found": False}
+            return {"found": True, "selector": "[name=\"q\"]", "matchedBy": arg[0], "name": "Search products"}
+        if "wantText" in script:
+            return {
+                "url": self.url,
+                "title": self._title,
+                "scrollY": self._scroll_y,
+                "ready": "complete",
+                "text": self._body_text if arg else "",
+                "sig": len(self._title) + len(self.url),
+            }
+        if "location.href" in script and "innerText" in script:
+            return {
+                "url": self.url,
+                "title": self._title,
+                "ready": "complete",
+                "text": self._body_text[:1200],
+            }
         if "window.scrollY" in script:
             return self._scroll_y
         if "window.scrollTo(0, 0)" in script:
@@ -188,8 +220,13 @@ class _FakePage(_ThreadChecked):
             return None
         return None
 
+    def wait_for_function(self, script: str, arg: Any = None, timeout: int = 5000) -> None:
+        self._assert_same_thread("page.wait_for_function")
+        self._actions.append(("wait_for_function", timeout))
+
     def wait_for_timeout(self, ms: int) -> None:
         self._assert_same_thread("page.wait_for_timeout")
+        self._actions.append(("wait_for_timeout", ms))
 
     def locator(self, selector: str) -> _FakeLocator:
         self._assert_same_thread("page.locator")
@@ -580,6 +617,65 @@ class TestBrowserControl(unittest.TestCase):
         self.assertIn("requirements-visual.txt", installer_text)
         self.assertIn("playwright", installer_text)
         self.assertIn("install chromium", installer_text)
+
+    def test_search_site_dom_first_reuses_page_without_screenshot(self) -> None:
+        with patch.object(mayra_desktop, "BROWSER_SESSION", self.session):
+            first = mayra_desktop.action_browser_task({
+                "action": "search_site",
+                "url": "https://www.flipkart.com",
+                "query": "gaming laptop",
+                "fast_mode": True,
+                "headless": False,
+            })
+            self.assertTrue(first.get("ok"), first)
+            self.assertFalse(first.get("reused_page"))
+            self.assertFalse(first.get("screenshot_used"))
+            self.assertTrue(first.get("verified"))
+            self.assertTrue(first.get("page_changed"))
+            self.assertIn("gaming+laptop", first.get("url", ""))
+            self.assertEqual(first.get("selector"), '[name="q"]')
+
+            second = mayra_desktop.action_browser_task({
+                "action": "search_site",
+                "url": "https://www.flipkart.com",
+                "query": "wireless mouse",
+                "fast_mode": True,
+                "headless": False,
+            })
+            self.assertTrue(second.get("ok"), second)
+            self.assertTrue(second.get("reused_page"))
+            self.assertFalse(second.get("screenshot_used"))
+            self.assertTrue(second.get("verified"))
+            self.assertEqual(len(self.tracker["launch_persistent_calls"]), 1)
+
+    def test_search_site_requests_visual_fallback_when_no_searchbox(self) -> None:
+        self.session.run(lambda s: setattr(s._ensure_open(False)[0], "_no_searchbox", True))
+        with patch.object(mayra_desktop, "BROWSER_SESSION", self.session):
+            res = mayra_desktop.action_browser_task({
+                "action": "search_site",
+                "url": "https://example.com",
+                "query": "laptop",
+                "fast_mode": True,
+            })
+        self.assertFalse(res.get("ok"))
+        self.assertTrue(res.get("needs_visual_fallback"))
+        self.assertFalse(res.get("screenshot_used"))
+
+    def test_fast_mode_act_skips_blind_timeout_sleeps(self) -> None:
+        with patch.object(mayra_desktop, "BROWSER_SESSION", self.session):
+            obs = mayra_desktop.action_browser_task({"action": "observe", "url": "https://example.com"})
+            self.session.run(lambda s: s._ensure_open(False)[0]._actions.clear())
+            res = mayra_desktop.action_browser_task({
+                "action": "act",
+                "op": "scroll",
+                "direction": "down",
+                "observe_id": obs["observe_id"],
+                "fast_mode": True,
+            })
+            self.assertTrue(res.get("ok"), res)
+            self.assertTrue(res.get("scroll_changed"))
+            actions = self.session.run(lambda s: list(s._ensure_open(False)[0]._actions))
+            self.assertFalse(any(a[0] == "wait_for_timeout" for a in actions), actions)
 
 
 if __name__ == "__main__":

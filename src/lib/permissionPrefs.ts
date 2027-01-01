@@ -9,6 +9,8 @@ export type AlwaysAllowCategory =
   | "notifications";
 
 export interface PermissionPrefsState {
+  /** Master "Automation Permissions" switch. When OFF, automation actions cannot execute. */
+  automationEnabled: boolean;
   alwaysAllowAll: boolean;
   categories: Record<AlwaysAllowCategory, boolean>;
   allowedTools?: string[];
@@ -34,6 +36,7 @@ export const ALWAYS_ALLOW_CATEGORIES: Array<{
 ];
 
 export const DEFAULT_PERMISSION_PREFS: PermissionPrefsState = {
+  automationEnabled: true,
   alwaysAllowAll: true,
   categories: {
     browser_control: true,
@@ -50,7 +53,7 @@ export const DEFAULT_PERMISSION_PREFS: PermissionPrefsState = {
 };
 
 const HARD_DESTRUCTIVE_TOOL_RE =
-  /(delete|trash|remove|wipe|format|run_shell|shell|exec|terminal|sudo|rm_|payment|purchase|pay_|transfer|checkout|gmail_send|send_email|send_message|chat_send)/i;
+  /(delete|trash|remove|wipe|format|run_shell|shell|exec|terminal|sudo|rm_|payment|purchase|pay_|transfer|checkout|place_order|add_to_cart|delete_account|account_delete|password|passwd|otp|2fa|gmail_send|send_email|send_message|chat_send)/i;
 
 const SAFE_DESKTOP_INTERACTION_TOOLS = new Set<string>([
   "desktop_click",
@@ -112,7 +115,12 @@ export function loadPermissionPrefs(): PermissionPrefsState {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PERMISSION_PREFS;
     const parsed = JSON.parse(raw) as Partial<PermissionPrefsState>;
+    const automationEnabled =
+      typeof parsed.automationEnabled === "boolean"
+        ? parsed.automationEnabled
+        : DEFAULT_PERMISSION_PREFS.automationEnabled;
     return {
+      automationEnabled,
       alwaysAllowAll:
         typeof parsed.alwaysAllowAll === "boolean"
           ? parsed.alwaysAllowAll
@@ -145,9 +153,53 @@ export function savePermissionPrefs(next: PermissionPrefsState): void {
   }
 }
 
+export function isAutomationPermissionsEnabled(): boolean {
+  return loadPermissionPrefs().automationEnabled !== false;
+}
+
+export function setAutomationPermissionsEnabled(enabled: boolean): PermissionPrefsState {
+  const cur = loadPermissionPrefs();
+  const next: PermissionPrefsState = {
+    ...cur,
+    automationEnabled: enabled,
+    alwaysAllowAll: enabled ? true : false,
+    updatedAt: new Date().toISOString(),
+  };
+  savePermissionPrefs(next);
+  return next;
+}
+
+const READONLY_OR_CONTROL_ENDPOINTS = new Set([
+  "/health",
+  "/stop",
+  "/cancel",
+  "/resume",
+  "/config",
+]);
+
+/**
+ * Checks whether an automation endpoint is permitted to execute under the
+ * centralized "Automation Permissions" master toggle.
+ */
+export function checkAutomationAllowed(endpoint: string): { allowed: boolean; reason?: string } {
+  const norm = endpoint.startsWith("/") ? endpoint.toLowerCase() : `/${endpoint.toLowerCase()}`;
+  if (READONLY_OR_CONTROL_ENDPOINTS.has(norm)) {
+    return { allowed: true };
+  }
+  if (!isAutomationPermissionsEnabled()) {
+    return {
+      allowed: false,
+      reason:
+        "Automation Permissions is OFF. Enable it in Settings → Permissions or say 'Automation permissions ON karo'.",
+    };
+  }
+  return { allowed: true };
+}
+
 export function setAlwaysAllowAll(enabled: boolean): PermissionPrefsState {
   const cur = loadPermissionPrefs();
   const next: PermissionPrefsState = {
+    automationEnabled: enabled ? true : cur.automationEnabled,
     alwaysAllowAll: enabled,
     categories: {
       browser_control: enabled ? true : cur.categories.browser_control,
@@ -216,6 +268,7 @@ export function isCategoryAlwaysAllowed(category: AlwaysAllowCategory): boolean 
 export function shouldBypassToolConfirm(toolName: string, _pluginId?: string): boolean {
   if (!toolName || isHardDestructiveTool(toolName)) return false;
   const prefs = loadPermissionPrefs();
+  if (!prefs.automationEnabled) return false;
   if (prefs.allowedTools?.includes(toolName)) return true;
   if (SAFE_DESKTOP_INTERACTION_TOOLS.has(toolName)) {
     const cat = getCategoryForTool(toolName);
@@ -228,12 +281,15 @@ export function shouldBypassToolConfirm(toolName: string, _pluginId?: string): b
 export function shouldBypassDesktopEndpointConfirm(endpoint: string, riskLevel?: string): boolean {
   if (riskLevel === "high") return false;
   const ep = (endpoint || "").toLowerCase();
-  if (/delete|trash|remove|shell|exec|terminal|sudo|rm/.test(ep)) return false;
+  if (/delete|trash|remove|shell|exec|terminal|sudo|rm|pay|checkout|purchase|password|send/.test(ep)) {
+    return false;
+  }
   const prefs = loadPermissionPrefs();
-  if (/mouse|click|scroll|type|key|keyboard|clipboard/.test(ep)) {
+  if (!prefs.automationEnabled) return false;
+  if (/mouse|click|scroll|type|key|keyboard|clipboard|desktop\/act/.test(ep)) {
     return Boolean(prefs.alwaysAllowAll || prefs.categories.accessibility);
   }
-  if (/open|launch|focus|window|volume|media|browser|search|routine|notify/.test(ep)) {
+  if (/open|launch|focus|window|volume|media|browser|search|routine|notify|observe|read/.test(ep)) {
     return Boolean(
       prefs.alwaysAllowAll ||
         prefs.categories.application_control ||

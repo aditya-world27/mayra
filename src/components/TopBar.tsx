@@ -42,7 +42,11 @@ import {
   ThemeId,
   UserAccount,
 } from "../types/mayra";
-import { THEME_DEFINITIONS } from "../styles/themes";
+import {
+  CLASSIC_THEME_IDS,
+  FEATURED_THEME_IDS,
+  THEME_DEFINITIONS,
+} from "../styles/themes";
 import { useAuth } from "../lib/authContext";
 import { isCapacitorNative } from "../lib/mobileRuntime";
 import {
@@ -53,7 +57,7 @@ import { CustomNotificationsPanel } from "./CustomNotificationsPanel";
 
 interface TopBarProps {
   studio: StudioConfig;
-  onSelectTheme: (theme: ThemeId) => void;
+  onSelectTheme: (theme: ThemeId, preferredMode?: "dark" | "light") => void;
   onSelectHackerAccent: (accent: HackerAccentId) => void;
   onToggleLightDark: () => void;
   searchQuery: string;
@@ -85,14 +89,7 @@ interface TopBarProps {
   weatherControl?: React.ReactNode;
 }
 
-const THEME_LIST: ThemeId[] = [
-  "obsidian-luxe",
-  "dark-dev",
-  "ethical-hacker",
-  "sakura",
-  "enterprise",
-  "haunted",
-];
+const TOTAL_THEME_COUNT = FEATURED_THEME_IDS.length + CLASSIC_THEME_IDS.length;
 
 export const TopBar: React.FC<TopBarProps> = ({
   studio,
@@ -210,7 +207,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </form>
       </div>
 
-      {/* Center: 5-Theme Selector Dropdown */}
+      {/* Center: Curated Theme Selector Dropdown */}
       <div className="relative flex items-center gap-2">
         <button
           type="button"
@@ -256,15 +253,20 @@ export const TopBar: React.FC<TopBarProps> = ({
         )}
 
         {themeOpen && (
-          <div className="absolute top-full left-0 mt-2 w-72 mayra-panel p-2 space-y-1 z-50">
-            <div className="px-2.5 py-1 flex items-center justify-between">
-              <span className="text-[11px] font-semibold" style={{ color: "var(--m-muted)" }}>
-                Select Theme ({THEME_LIST.length} Presets)
-              </span>
+          <div className="absolute top-full left-0 mt-2 w-80 max-h-[75vh] overflow-y-auto mayra-panel p-2.5 space-y-2 z-50">
+            <div className="px-2 py-1 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold" style={{ color: "var(--m-text)" }}>
+                  Appearance
+                </div>
+                <div className="text-[10px]" style={{ color: "var(--m-muted)" }}>
+                  {TOTAL_THEME_COUNT} curated themes
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={onToggleLightDark}
-                className="mayra-card px-2 py-1 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                className="mayra-card px-2.5 py-1 text-[10px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
                 title="Switch Light / Dark Mode"
               >
                 {studio.isLight ? (
@@ -280,40 +282,110 @@ export const TopBar: React.FC<TopBarProps> = ({
                 )}
               </button>
             </div>
-            {THEME_LIST.map((id) => {
-              const def = THEME_DEFINITIONS[id];
-              const active = studio.theme === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => {
-                    onSelectTheme(id);
-                    setThemeOpen(false);
-                  }}
-                  className="w-full flex items-center justify-between gap-3 px-2.5 py-2 text-left transition-colors cursor-pointer border"
-                  style={{
-                    borderRadius: "var(--m-radius)",
-                    backgroundColor: active ? "var(--m-accent-soft)" : "transparent",
-                    borderColor: active ? "var(--m-accent)" : "transparent",
-                  }}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className="w-4 h-4 rounded-full shrink-0 border border-white/20"
-                      style={{ backgroundColor: def.badgeColor }}
-                    />
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold truncate">{def.name}</div>
-                      <div className="text-[10px] truncate" style={{ color: "var(--m-muted)" }}>
-                        {def.subtitle}
+
+            <div className="space-y-1">
+              <div className="px-2 pt-0.5 text-[10px] font-medium" style={{ color: "var(--m-muted)" }}>
+                Signature Collection ({FEATURED_THEME_IDS.length})
+              </div>
+              {FEATURED_THEME_IDS.map((id) => {
+                const def = THEME_DEFINITIONS[id];
+                const active = studio.theme === id;
+                const previewMode = active
+                  ? studio.isLight
+                    ? "light"
+                    : "dark"
+                  : def.preferredMode || (studio.isLight ? "light" : "dark");
+                const pal = previewMode === "light" ? def.light : def.dark;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      onSelectTheme(id, def.preferredMode);
+                      setThemeOpen(false);
+                    }}
+                    className="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 text-left transition-colors cursor-pointer border"
+                    style={{
+                      borderRadius: "var(--m-radius)",
+                      backgroundColor: active ? "var(--m-accent-soft)" : "transparent",
+                      borderColor: active ? "var(--m-accent)" : "transparent",
+                    }}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="w-7 h-7 rounded-lg shrink-0 border border-black/15 shadow-inner"
+                        style={{
+                          background: pal.canvasBackground || pal.bgCanvas,
+                        }}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold truncate">{def.name}</span>
+                          {def.mood && (
+                            <span
+                              className="text-[9px] px-1.5 py-0.5 rounded-full shrink-0"
+                              style={{
+                                backgroundColor: "var(--m-accent-soft)",
+                                color: "var(--m-accent)",
+                              }}
+                            >
+                              {def.mood}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] truncate" style={{ color: "var(--m-muted)" }}>
+                          {def.subtitle}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  {active && <Check className="w-4 h-4 shrink-0" style={{ color: "var(--m-accent)" }} />}
-                </button>
-              );
-            })}
+                    {active && <Check className="w-4 h-4 shrink-0" style={{ color: "var(--m-accent)" }} />}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="space-y-1 pt-2 border-t" style={{ borderColor: "var(--m-border)" }}>
+              <div className="px-2 text-[10px] font-medium" style={{ color: "var(--m-muted)" }}>
+                Classic Themes ({CLASSIC_THEME_IDS.length})
+              </div>
+              {CLASSIC_THEME_IDS.map((id) => {
+                const def = THEME_DEFINITIONS[id];
+                const active = studio.theme === id;
+                const pal = studio.isLight ? def.light : def.dark;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      onSelectTheme(id, def.preferredMode);
+                      setThemeOpen(false);
+                    }}
+                    className="w-full flex items-center justify-between gap-2.5 px-2.5 py-1.5 text-left transition-colors cursor-pointer border"
+                    style={{
+                      borderRadius: "var(--m-radius)",
+                      backgroundColor: active ? "var(--m-accent-soft)" : "transparent",
+                      borderColor: active ? "var(--m-accent)" : "transparent",
+                    }}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="w-4 h-4 rounded-full shrink-0 border border-black/15"
+                        style={{
+                          background: `linear-gradient(135deg, ${pal.bgCanvas} 0%, ${def.badgeColor} 100%)`,
+                        }}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium truncate">{def.name}</div>
+                        <div className="text-[10px] truncate" style={{ color: "var(--m-muted)" }}>
+                          {def.subtitle}
+                        </div>
+                      </div>
+                    </div>
+                    {active && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--m-accent)" }} />}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 

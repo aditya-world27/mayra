@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ClientActionPayload } from "../types/mayra";
 import { isCapacitorAndroid, resolveApiUrl } from "./mobileRuntime";
 import { logMayraIssue } from "./mayraIssuesLog";
+import { checkAutomationAllowed } from "./permissionPrefs";
 
 const STORAGE_URL_KEY = "mayra_desktop_helper_url_v1";
 const STORAGE_TOKEN_KEY = "mayra_desktop_helper_token_v1";
@@ -781,6 +782,13 @@ export async function callDesktopHelper<T = Record<string, unknown>>(
     const msg = "Desktop Helper is disabled by Emergency Stop. Click Resume Bridge to re-enable.";
     logDesktopEvent(`Blocked: ${normPath}`, msg, "restricted");
     return { ok: false, stopped: true, error: msg };
+  }
+
+  const autoCheck = checkAutomationAllowed(normPath);
+  if (!autoCheck.allowed) {
+    const msg = autoCheck.reason || "Automation Permissions is OFF.";
+    logDesktopEvent(`Blocked by Automation Permissions: ${normPath}`, msg, "restricted");
+    return { ok: false, cancelled: true, error: msg };
   }
 
   if (!token) {

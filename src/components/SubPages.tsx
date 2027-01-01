@@ -100,8 +100,9 @@ import {
   VoicePhase,
   WelcomeLanguage,
 } from "../types/mayra";
-import { DEFAULT_STUDIO_CONFIG, THEME_DEFINITIONS } from "../styles/themes";
+import { DEFAULT_STUDIO_CONFIG } from "../styles/themes";
 import { CustomizationStudio } from "./CustomizationStudio";
+import { ThemeSwitcherPanel } from "./ThemeSwitcherPanel";
 import { JsonImportExportModal, JsonImportTarget } from "./JsonImportExportModal";
 import { useAuth } from "../lib/authContext";
 import {
@@ -115,6 +116,7 @@ import {
 } from "../lib/mobileRuntime";
 import { testDirectProviderConnection } from "../lib/directProviderClient";
 import { DesktopHelperCard } from "./DesktopHelperCard";
+import { AutomationPermissionsCard } from "./AutomationPermissionsCard";
 import { GoogleWorkspacePanel } from "./GoogleWorkspacePanel";
 import { CustomNotificationsPanel } from "./CustomNotificationsPanel";
 import { ProviderManagerPanel } from "./ProviderManagerPanel";
@@ -234,7 +236,7 @@ interface SubPagesProps {
   studio?: StudioConfig;
   onUpdateStudio?: (next: StudioConfig) => void;
   voicePhase?: VoicePhase;
-  onSelectTheme?: (theme: ThemeId) => void;
+  onSelectTheme?: (theme: ThemeId, preferredMode?: "dark" | "light") => void;
   onSelectHackerAccent?: (accent: HackerAccentId) => void;
   onNavigate?: (page: PageId) => void;
   onOpenSettingsTab?: (tab: SettingsCategoryId) => void;
@@ -275,13 +277,7 @@ const SETTINGS_CATEGORIES: Array<{
   { id: "diagnostics", label: "Diagnostics", keywords: "health test connectivity status check", icon: Activity },
 ];
 
-const THEME_IDS: ThemeId[] = [
-  "obsidian-luxe",
-  "dark-dev",
-  "ethical-hacker",
-  "sakura",
-  "enterprise",
-];
+
 
 export const SubPages: React.FC<SubPagesProps> = (props) => {
   const { activePage } = props;
@@ -2615,72 +2611,21 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
             {settingsTab === "appearance" && props.studio && props.onUpdateStudio && (
               <div className="space-y-4">
                 <div className="mayra-card p-5 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold" style={{ color: "var(--m-accent)" }}>
-                        Themes &amp; Color Mode
-                      </h3>
-                      <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
-                        Switch between all 5 curated MAYRA AI themes and light/dark contrast.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        props.onUpdateStudio?.({ ...props.studio!, isLight: !props.studio!.isLight })
-                      }
-                      className="mayra-panel px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {props.studio.isLight ? (
-                        <>
-                          <Sun className="w-3.5 h-3.5 text-amber-400" />
-                          <span>Light Mode</span>
-                        </>
-                      ) : (
-                        <>
-                          <Moon className="w-3.5 h-3.5" style={{ color: "var(--m-accent)" }} />
-                          <span>Dark Mode</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-                    {THEME_IDS.map((tid) => {
-                      const def = THEME_DEFINITIONS[tid];
-                      const active = props.studio!.theme === tid;
-                      return (
-                        <button
-                          key={tid}
-                          type="button"
-                          onClick={() =>
-                            props.onSelectTheme
-                              ? props.onSelectTheme(tid)
-                              : props.onUpdateStudio?.({ ...props.studio!, theme: tid })
-                          }
-                          className="mayra-panel p-3 text-left cursor-pointer border transition-all"
-                          style={{
-                            borderColor: active ? "var(--m-accent)" : "var(--m-border)",
-                            backgroundColor: active ? "var(--m-accent-soft)" : undefined,
-                          }}
-                        >
-                          <div className="flex items-center justify-between mb-1.5">
-                            <span
-                              className="w-4 h-4 rounded-full border border-white/20"
-                              style={{ backgroundColor: def.badgeColor }}
-                            />
-                            {active && (
-                              <Check className="w-3.5 h-3.5" style={{ color: "var(--m-accent)" }} />
-                            )}
-                          </div>
-                          <div className="text-xs font-bold">{def.name}</div>
-                          <div className="text-[10px] mt-0.5" style={{ color: "var(--m-muted)" }}>
-                            {def.subtitle}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <ThemeSwitcherPanel
+                    studio={props.studio}
+                    onSelectTheme={(tid, preferredMode) =>
+                      props.onSelectTheme
+                        ? props.onSelectTheme(tid, preferredMode)
+                        : props.onUpdateStudio?.({
+                            ...props.studio!,
+                            theme: tid,
+                            ...(preferredMode ? { isLight: preferredMode === "light" } : {}),
+                          })
+                    }
+                    onToggleLightDark={() =>
+                      props.onUpdateStudio?.({ ...props.studio!, isLight: !props.studio!.isLight })
+                    }
+                  />
 
                   {props.studio.theme === "ethical-hacker" && (
                     <div className="flex items-center gap-2 pt-1">
@@ -3430,7 +3375,9 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
 
             {/* 7. PERMISSIONS */}
             {settingsTab === "permissions" && (
-              <div className="mayra-card p-5 space-y-4">
+              <div className="space-y-4">
+                <AutomationPermissionsCard osCapabilities={props.osCapabilities} />
+                <div className="mayra-card p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-bold flex items-center gap-2" style={{ color: "var(--m-accent)" }}>
@@ -3606,6 +3553,7 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                     )}
                   </div>
                 </div>
+              </div>
               </div>
             )}
 

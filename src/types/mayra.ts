@@ -30,6 +30,7 @@ export type PageId =
   | "brain"
   | "power_50"
   | "japan_dream"
+  | "yuvahi"
   | "social_mode"
   | "docs_hub"
   | "help"
@@ -310,11 +311,18 @@ export interface NotificationSettings {
 }
 
 export type ThemeId =
+  | "aurora-glass"
+  | "ivory-editorial"
+  | "midnight-obsidian"
+  | "oceanic-studio"
+  | "noola-sanctuary"
+  | "serenya-botanical"
   | "dark-dev"
   | "ethical-hacker"
   | "sakura"
   | "enterprise"
   | "obsidian-luxe"
+  | "studio-dusk"
   | "haunted";
 
 import type { AiProviderId } from "./aiProviders";

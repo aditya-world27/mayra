@@ -3,21 +3,28 @@
 
 :root {
   --m-bg: #09090c;
-  --m-panel: rgba(17, 17, 22, 0.96);
+  --m-canvas-bg: #09090c;
+  --m-panel: rgba(17, 17, 22, 0.92);
   --m-card: #14141a;
   --m-input: #0c0c10;
-  --m-border: rgba(212, 175, 55, 0.28);
-  --m-hover: rgba(212, 175, 55, 0.14);
+  --m-border: rgba(212, 175, 55, 0.24);
+  --m-hover: rgba(212, 175, 55, 0.12);
   --m-text: #faf6eb;
   --m-muted: #b6aa8e;
   --m-accent: #d4af37;
   --m-accent-2: #f3e5ab;
-  --m-accent-soft: rgba(212, 175, 55, 0.15);
-  --m-hero-overlay: linear-gradient(90deg, rgba(9,9,12,0.94) 0%, rgba(9,9,12,0.72) 60%, rgba(9,9,12,0.28) 100%);
-  --m-radius: 14px;
+  --m-accent-soft: rgba(212, 175, 55, 0.14);
+  --m-hero-overlay: linear-gradient(90deg, rgba(9,9,12,0.92) 0%, rgba(9,9,12,0.68) 60%, rgba(9,9,12,0.24) 100%);
+  --m-blur: 16px;
+  --m-card-highlight: rgba(255, 255, 255, 0.07);
+  --m-grain: 0.02;
+  --m-ambient-glow: transparent;
+  --m-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --m-radius: 16px;
   --m-border-w: 1px;
-  --m-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.35);
-  --m-font: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --m-shadow: 0 14px 34px -18px rgba(0, 0, 0, 0.45);
+  --m-font: 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, sans-serif;
+  --m-display-font: 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, sans-serif;
   --m-font-size: 14px;
   --m-font-weight: 500;
   --m-line-height: 1.5;
@@ -26,12 +33,13 @@
   --m-card-opacity: 1;
   --m-card-pad: 16px;
   --m-card-margin: 0px;
-  --m-btn-pad-y: 0.5rem;
-  --m-btn-pad-x: 1rem;
+  --m-btn-pad-y: 0.52rem;
+  --m-btn-pad-x: 1.05rem;
   --m-btn-font: 12px;
   --m-btn-bg: linear-gradient(135deg, #d4af37, #f3e5ab);
   --m-btn-text: #09090c;
   --m-btn-border: transparent;
+  --m-btn-shadow: 0 8px 22px -12px rgba(212, 175, 55, 0.38);
   --m-composer-pad: 8px;
   --m-sep-style: solid;
   --font-mono: 'JetBrains Mono', monospace;
@@ -47,23 +55,42 @@ body {
   font-weight: var(--m-font-weight);
   line-height: var(--m-line-height);
   text-align: var(--m-text-align);
+  background: var(--m-canvas-bg);
   background-color: var(--m-bg);
+  background-attachment: fixed;
   color: var(--m-text);
   margin: 0;
   overflow: hidden;
-  transition: background-color 0.2s ease, color 0.2s ease;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 0.32s var(--m-ease), color 0.24s var(--m-ease);
+}
+
+/* Ultra-subtle tactile film grain texture (zero distracting patterns, zero layout cost) */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: var(--m-grain);
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 180px 180px;
 }
 
 h1, h2, h3 {
-  letter-spacing: -0.015em;
+  font-family: var(--m-display-font);
+  letter-spacing: -0.02em;
+  text-wrap: balance;
 }
 
 h2 {
-  font-size: calc(1.15rem * var(--m-heading-scale));
+  font-size: calc(1.18rem * var(--m-heading-scale));
 }
 
 h3 {
-  font-size: calc(0.95rem * var(--m-heading-scale));
+  font-size: calc(0.96rem * var(--m-heading-scale));
 }
 
 .font-mono-tabular {
@@ -73,16 +100,21 @@ h3 {
 
 .mayra-panel {
   background: var(--m-panel);
+  backdrop-filter: blur(var(--m-blur)) saturate(1.16);
+  -webkit-backdrop-filter: blur(var(--m-blur)) saturate(1.16);
   border-width: var(--m-border-w);
   border-style: var(--m-sep-style);
   border-color: var(--m-border);
   border-radius: var(--m-radius);
   box-shadow: var(--m-shadow);
   color: var(--m-text);
+  transition: background-color 0.28s var(--m-ease), border-color 0.22s var(--m-ease), box-shadow 0.28s var(--m-ease);
 }
 
 .mayra-card {
   background: var(--m-card);
+  backdrop-filter: blur(calc(var(--m-blur) * 0.72)) saturate(1.1);
+  -webkit-backdrop-filter: blur(calc(var(--m-blur) * 0.72)) saturate(1.1);
   border-width: var(--m-border-w);
   border-style: var(--m-sep-style);
   border-color: var(--m-border);
@@ -90,12 +122,13 @@ h3 {
   box-shadow: var(--m-shadow);
   color: var(--m-text);
   opacity: var(--m-card-opacity);
-  transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
+  transition: border-color 0.2s var(--m-ease), background-color 0.22s var(--m-ease), transform 0.22s var(--m-ease), box-shadow 0.22s var(--m-ease);
 }
 
 .mayra-card-interactive:hover {
   background: var(--m-hover);
   border-color: var(--m-accent);
+  transform: translateY(-1px);
 }
 
 .mayra-accent-btn {
@@ -104,13 +137,25 @@ h3 {
   border: var(--m-border-w) solid var(--m-btn-border);
   border-radius: var(--m-radius);
   font-size: var(--m-btn-font);
-  box-shadow: 0 6px 20px -6px var(--m-accent);
-  transition: transform 0.18s ease, filter 0.18s ease, box-shadow 0.18s ease;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  box-shadow: var(--m-btn-shadow);
+  transition: transform 0.18s var(--m-ease), filter 0.18s var(--m-ease), box-shadow 0.2s var(--m-ease);
 }
 
-.mayra-accent-btn:hover {
-  filter: brightness(1.08);
+.mayra-accent-btn:hover:not(:disabled) {
+  filter: brightness(1.05);
   transform: translateY(-1px);
+}
+
+.mayra-accent-btn:active:not(:disabled) {
+  transform: scale(0.985) translateY(0);
+}
+
+.mayra-accent-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
 }
 
 .mayra-btn-sized {
@@ -123,16 +168,69 @@ h3 {
   border: var(--m-border-w) solid var(--m-border);
   border-radius: var(--m-radius);
   color: var(--m-text);
+  transition: border-color 0.18s var(--m-ease), box-shadow 0.18s var(--m-ease), background-color 0.2s var(--m-ease);
 }
 
 .mayra-input:focus {
   outline: none;
   border-color: var(--m-accent);
+  box-shadow: 0 0 0 3px var(--m-accent-soft);
 }
 
 .mayra-divider {
   border-color: var(--m-border);
   border-style: var(--m-sep-style);
+}
+
+/* Smooth page/card entrance motion */
+@keyframes mayraPageEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.mayra-page-enter {
+  animation: mayraPageEnter 0.34s var(--m-ease) both;
+}
+
+@keyframes mayraAmbientFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: translate3d(1.5%, -1.5%, 0) scale(1.04);
+    opacity: 1;
+  }
+}
+
+.mayra-ambient-orb {
+  animation: mayraAmbientFloat 20s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Editorial theme micro-polish */
+html[data-theme="ivory-editorial"][data-mode="light"] h1,
+html[data-theme="ivory-editorial"][data-mode="light"] h2 {
+  letter-spacing: -0.025em;
+  font-weight: 600;
+}
+
+html[data-theme="ivory-editorial"][data-mode="light"] .mayra-card,
+html[data-theme="serenya-botanical"][data-mode="light"] .mayra-card {
+  border-width: 1px;
+}
+
+html[data-theme="noola-sanctuary"][data-mode="light"] .mayra-panel,
+html[data-theme="aurora-glass"] .mayra-panel,
+html[data-theme="oceanic-studio"] .mayra-panel,
+html[data-theme="midnight-obsidian"] .mayra-panel {
+  border-width: 1px;
 }
 
 /* Custom sleek scrollbar */
@@ -600,7 +698,88 @@ textarea {
   .weather-cloud-band,
   .weather-fog-layer,
   .weather-snowflake,
-  .weather-sun-mote {
+  .weather-sun-mote,
+  .yuvahi-live-kenburns,
+  .yuvahi-live-breath,
+  .yuvahi-live-drift,
+  .mayra-page-enter,
+  .mayra-ambient-orb {
     animation: none !important;
   }
 }
+
+/* Studio Dusk theme — DO.er dusty plum + Carae warm amber ambient glow + cream input ink safety */
+.studio-dusk-mode body {
+  background:
+    radial-gradient(ellipse 60% 48% at 78% 12%, rgba(217, 169, 122, 0.14), transparent 65%),
+    radial-gradient(ellipse 52% 45% at 18% 88%, rgba(162, 124, 173, 0.11), transparent 65%),
+    #211b24;
+}
+
+.studio-dusk-mode .mayra-input {
+  color: #1f1923;
+  border-color: rgba(246, 240, 224, 0.35);
+}
+
+.studio-dusk-mode .mayra-input input::placeholder,
+.studio-dusk-mode .mayra-input textarea::placeholder,
+.studio-dusk-mode .mayra-input::placeholder {
+  color: #6b5f70;
+}
+
+.studio-dusk-mode .mayra-panel {
+  box-shadow: 0 18px 42px -22px rgba(0, 0, 0, 0.65);
+}
+
+.studio-dusk-mode .mayra-accent-btn {
+  box-shadow: 0 8px 22px -8px rgba(242, 230, 206, 0.35);
+}
+
+/* Yuvahi Studio — subtle compositor-only CSS motion presets (no distortion) */
+@keyframes yuvahiKenBurns {
+  0%, 100% {
+    transform: scale(calc(1 + 0.03 * var(--yuvahi-amp, 0.5))) translate3d(0%, 0%, 0);
+  }
+  50% {
+    transform: scale(calc(1 + 0.08 * var(--yuvahi-amp, 0.5)))
+      translate3d(calc(-1.8% * var(--yuvahi-amp, 0.5)), calc(-1.2% * var(--yuvahi-amp, 0.5)), 0);
+  }
+}
+
+@keyframes yuvahiBreath {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.96;
+  }
+  50% {
+    transform: scale(calc(1 + 0.045 * var(--yuvahi-amp, 0.5)));
+    opacity: 1;
+  }
+}
+
+@keyframes yuvahiDrift {
+  0%, 100% {
+    transform: scale(calc(1 + 0.04 * var(--yuvahi-amp, 0.5)))
+      translate3d(calc(-1.5% * var(--yuvahi-amp, 0.5)), 0%, 0);
+  }
+  50% {
+    transform: scale(calc(1 + 0.05 * var(--yuvahi-amp, 0.5)))
+      translate3d(calc(1.5% * var(--yuvahi-amp, 0.5)), calc(-0.8% * var(--yuvahi-amp, 0.5)), 0);
+  }
+}
+
+.yuvahi-live-kenburns {
+  animation: yuvahiKenBurns 16s ease-in-out infinite;
+  will-change: transform;
+}
+
+.yuvahi-live-breath {
+  animation: yuvahiBreath 10s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.yuvahi-live-drift {
+  animation: yuvahiDrift 18s ease-in-out infinite;
+  will-change: transform;
+}
+

@@ -24,10 +24,22 @@ import {
   allowAllSafeDesktopTools,
   allowToolAlways,
   isHardDestructiveTool,
+  setAutomationPermissionsEnabled,
   shouldBypassDesktopEndpointConfirm,
 } from "./lib/permissionPrefs";
 import { matchSmartWebOrUiAction, openWebAppSafely } from "./lib/smartWebActions";
-import { verifyYouTubeSongMatch } from "./lib/browserAutomationEngine";
+import {
+  buildFastSiteSearchPayload,
+  resolveKnownSiteUrl,
+  verifyYouTubeSongMatch,
+} from "./lib/browserAutomationEngine";
+import {
+  YUVAHI_COMMAND_EVENT,
+  type YuvahiCommandDetail,
+  findYuvahiImageByNumber,
+  getAllYuvahiImages,
+  loadYuvahiUserImages,
+} from "./data/yuvahiGallery";
 import {
   attachGlobalAudioUnlockListeners,
   ensureRunningAudioContext,
@@ -64,7 +76,7 @@ import {
   splitSpeechChunks,
   type LockedVoiceConfig,
 } from "./lib/voicePlaybackManager";
-import { Clipboard, Crown, Eye, GitBranch, Maximize2, Megaphone, Monitor, OctagonX, Send, ShieldAlert, X } from "lucide-react";
+import { Clipboard, Crown, Eye, GitBranch, Image as ImageIcon, Maximize2, Megaphone, Monitor, OctagonX, Play, Send, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import {
   ActivityLogItem,
   AiResponseMode,
@@ -160,6 +172,7 @@ import { MobileBottomNav } from "./components/MobileBottomNav";
 import { VoiceModeView } from "./components/VoiceModeView";
 import { PowerDeck50View } from "./components/PowerDeck50View";
 import { JapanDreamView } from "./components/JapanDreamView";
+import { YuvahiView } from "./components/YuvahiView";
 import { SocialMediaModeView } from "./components/SocialMediaModeView";
 import { SubPages } from "./components/SubPages";
 import { AvatarPreviewModal } from "./components/AvatarPreviewModal";
@@ -4730,6 +4743,178 @@ export default function App() {
         return;
       }
       void resumeAfterSoftCancel();
+
+      // Yuvahi, Automation Permissions & Fast DOM-First Browser Voice/Chat Commands
+      const normalizedCmd = lowCmd.replace(/^(?:mayra|hey\s+mayra|maya)[,\s]+/i, "").trim();
+      const pushLocalReply = (text: string, speak = true) => {
+        if (!overrideText) setInputText("");
+        const nowTs = new Date().toISOString();
+        setMessages((prev) => [
+          ...prev,
+          { id: `msg-${Date.now()}-u`, role: "user", content: prompt, timestamp: nowTs },
+          { id: `msg-${Date.now() + 1}-a`, role: "assistant", content: text, timestamp: nowTs },
+        ]);
+        if (speak && (autoSpeak || inVoiceCallRef.current)) void speakText(text);
+      };
+      const dispatchYuvahi = (detail: YuvahiCommandDetail) => {
+        window.dispatchEvent(new CustomEvent(YUVAHI_COMMAND_EVENT, { detail }));
+      };
+
+      // 1. Emergency stop phrase with explicit "MAYRA" prefix
+      if (/^mayra\s+emergency\s+stop$/i.test(lowCmd)) {
+        window.dispatchEvent(new CustomEvent("mayra:live-agent-stop"));
+        emergencyStopDesktopBridge("voice");
+        handleInterruptCall();
+        stopSpeaking();
+        pushLocalReply("Emergency Stop activated. Saare desktop aur browser automation tasks turant rok diye gaye hain.", false);
+        return;
+      }
+
+      // 2. Centralized Automation Permissions ON/OFF
+      if (/^(?:automation\s+permissions?\s+(?:on|enable|chalu)(?:\s+karo)?|turn\s+on\s+automation\s+permissions?|enable\s+automation\s+permissions?|automation\s+on(?:\s+karo)?)$/i.test(normalizedCmd)) {
+        setAutomationPermissionsEnabled(true);
+        pushLocalReply("Automation Permissions ON kar diye gaye hain. Ordinary actions ab bina repeat popup ke chalenge; payments, delete, shell, passwords aur sensitive sends phir bhi confirmation mangenge.");
+        return;
+      }
+      if (/^(?:automation\s+permissions?\s+(?:off|disable|band)(?:\s+karo)?|turn\s+off\s+automation\s+permissions?|disable\s+automation\s+permissions?|automation\s+off(?:\s+karo)?)$/i.test(normalizedCmd)) {
+        setAutomationPermissionsEnabled(false);
+        pushLocalReply("Automation Permissions OFF kar diye gaye hain. Desktop aur browser automation ab blocked hai jab tak aap ON na karein.");
+        return;
+      }
+
+      // 3. Yuvahi Gallery & Live Image commands (never hardcodes a live image number)
+      if (/^(?:yuvahi\s+(?:kholo|open|dikhao)|open\s+yuvahi|show\s+yuvahi)$/i.test(normalizedCmd)) {
+        setActivePage("yuvahi");
+        dispatchYuvahi({ action: "open" });
+        pushLocalReply("Yuvahi gallery open kar di gayi hai. Kisi bhi image par click karke Live motion toggle kar sakte hain.");
+        return;
+      }
+      if (/^(?:live\s+animation\s+band\s+karo|stop\s+live\s+animation|yuvahi\s+live\s+band\s+karo|yuvahi\s+live\s+off)$/i.test(normalizedCmd)) {
+        setActivePage("yuvahi");
+        dispatchYuvahi({ action: "live_off" });
+        pushLocalReply("Live motion animation band kar di gayi hai. Image apni normal original state mein hai.");
+        return;
+      }
+      const yuvahiShowMatch = normalizedCmd.match(/^(?:yuvahi\s+)?image\s+(\d+)\s+(?:dikhao|show|open|kholo)$/i)
+        || normalizedCmd.match(/^(?:show|open)\s+(?:yuvahi\s+)?image\s+(\d+)$/i);
+      if (yuvahiShowMatch) {
+        const num = Number(yuvahiShowMatch[1]);
+        const target = findYuvahiImageByNumber(getAllYuvahiImages(loadYuvahiUserImages()), num);
+        setActivePage("yuvahi");
+        if (!target) {
+          pushLocalReply(`Yuvahi gallery mein image ${num} nahi mili. Kripya available image numbers dekhein.`);
+        } else {
+          window.setTimeout(() => dispatchYuvahi({ action: "show", imageNumber: num }), 60);
+          pushLocalReply(`Yuvahi Image ${num} (${target.title}) open kar di gayi hai.`);
+        }
+        return;
+      }
+      const yuvahiLiveMatch = normalizedCmd.match(/^(?:yuvahi\s+)?image\s+(\d+)\s+(?:ko\s+)?live\s+(?:karo|on|start|chalao)$/i)
+        || normalizedCmd.match(/^(?:make|animate)\s+(?:yuvahi\s+)?image\s+(\d+)\s+live$/i);
+      if (yuvahiLiveMatch) {
+        const num = Number(yuvahiLiveMatch[1]);
+        const target = findYuvahiImageByNumber(getAllYuvahiImages(loadYuvahiUserImages()), num);
+        setActivePage("yuvahi");
+        if (!target) {
+          pushLocalReply(`Yuvahi gallery mein image ${num} nahi mili, isliye live motion ON nahi hua.`);
+        } else {
+          window.setTimeout(() => dispatchYuvahi({ action: "live_on", imageNumber: num }), 60);
+          pushLocalReply(`Image ${num} par subtle CSS motion live preview ON kar diya gaya hai. Note: yeh real AI-generated video nahi hai, browser motion effect hai.`);
+        }
+        return;
+      }
+      const yuvahiResetMatch = normalizedCmd.match(/^(?:yuvahi\s+)?image\s+(\d+)\s+(?:ko\s+)?(?:normal|reset|original)(?:\s+karo)?$/i)
+        || normalizedCmd.match(/^reset\s+(?:yuvahi\s+)?image\s+(\d+)$/i);
+      if (yuvahiResetMatch) {
+        const num = Number(yuvahiResetMatch[1]);
+        const target = findYuvahiImageByNumber(getAllYuvahiImages(loadYuvahiUserImages()), num);
+        setActivePage("yuvahi");
+        if (!target) {
+          pushLocalReply(`Yuvahi gallery mein image ${num} nahi mili.`);
+        } else {
+          window.setTimeout(() => dispatchYuvahi({ action: "reset", imageNumber: num }), 60);
+          pushLocalReply(`Image ${num} ko normal original image par reset kar diya gaya hai.`);
+        }
+        return;
+      }
+
+      // 4. Fast DOM-first browser automation commands (real /browser_task calls, honest failures)
+      const siteSearchMatch =
+        normalizedCmd.match(/^([a-z0-9.\-]+)\s+(?:par|pe|mein|me|on)\s+(.+?)\s+(?:search|dhundho|find|khojo)(?:\s+karo)?$/i) ||
+        normalizedCmd.match(/^search\s+(.+?)\s+on\s+([a-z0-9.\-]+)$/i);
+      if (siteSearchMatch) {
+        const isEnglishForm = /^search\s+/i.test(normalizedCmd);
+        const siteToken = isEnglishForm ? siteSearchMatch[2] : siteSearchMatch[1];
+        const queryText = (isEnglishForm ? siteSearchMatch[1] : siteSearchMatch[2]).trim();
+        const resolvedSite = resolveKnownSiteUrl(siteToken);
+        if (resolvedSite && queryText) {
+          if (!overrideText) setInputText("");
+          const nowTs = new Date().toISOString();
+          setMessages((prev) => [
+            ...prev,
+            { id: `msg-${Date.now()}-u`, role: "user", content: prompt, timestamp: nowTs },
+          ]);
+          const payload = buildFastSiteSearchPayload(siteToken, queryText);
+          const res = await desktopBridge.call("/browser_task", payload, { skipConfirm: true });
+          const resData = (res as { data?: Record<string, unknown> }).data;
+          const ok = Boolean(res.ok && resData?.ok !== false);
+          const reply = ok
+            ? `${siteToken} par "${queryText}" search complete (${String(resData?.elapsed_ms ?? "?")}ms, ${resData?.reused_page ? "reused tab" : "opened"}, DOM-first verified=${String(Boolean(resData?.verified))}).${resData?.title ? `\nPage: ${String(resData.title)}` : ""}`
+            : `Fast browser search fail hua: ${String(resData?.error || res.error || "Desktop helper unavailable ya Automation Permissions OFF.")}`;
+          setMessages((prev) => [
+            ...prev,
+            { id: `msg-${Date.now() + 1}-a`, role: "assistant", content: reply, timestamp: new Date().toISOString() },
+          ]);
+          if (autoSpeak || inVoiceCallRef.current) void speakText(ok ? `${siteToken} par ${queryText} search ho gaya.` : reply);
+          return;
+        }
+      }
+      if (/^(?:browser\s+(?:kholo|open)|open\s+browser)$/i.test(normalizedCmd)) {
+        if (!overrideText) setInputText("");
+        const res = await desktopBridge.call(
+          "/browser_task",
+          { action: "open_url", url: "https://www.google.com", headless: false, fast_mode: true },
+          { skipConfirm: true },
+        );
+        const resData = (res as { data?: Record<string, unknown> }).data;
+        pushLocalReply(
+          res.ok && resData?.ok !== false
+            ? "Playwright browser window open kar di gayi hai (persistent profile)."
+            : `Browser open nahi hua: ${String(resData?.error || res.error || "Desktop helper offline ya Automation Permissions OFF.")}`,
+        );
+        return;
+      }
+      if (/^(?:page\s+ko\s+(?:neeche|niche)\s+scroll\s+karo|scroll\s+down|neeche\s+scroll\s+karo)$/i.test(normalizedCmd)) {
+        if (!overrideText) setInputText("");
+        const res = await desktopBridge.call(
+          "/browser_task",
+          { action: "scroll", direction: "down", fast_mode: true, headless: false },
+          { skipConfirm: true },
+        );
+        const resData = (res as { data?: Record<string, unknown> }).data;
+        pushLocalReply(
+          res.ok && resData?.ok !== false
+            ? "Browser page neeche scroll kar diya gaya hai."
+            : `Page scroll fail hua: ${String(resData?.error || res.error || "Desktop helper offline ya Automation Permissions OFF.")}`,
+        );
+        return;
+      }
+      if (/^(?:is\s+page\s+ka\s+content\s+padho|page\s+padho|read\s+(?:this\s+)?page)$/i.test(normalizedCmd)) {
+        if (!overrideText) setInputText("");
+        const res = await desktopBridge.call(
+          "/browser_task",
+          { action: "read_page", headless: false, fast_mode: true },
+          { skipConfirm: true },
+        );
+        const resData = (res as { data?: Record<string, unknown> }).data;
+        const snippet = String(resData?.text || resData?.untrusted_page_text || "").trim().slice(0, 900);
+        pushLocalReply(
+          res.ok && resData?.ok !== false
+            ? (snippet ? `Page content (untrusted web data):\n${snippet}` : "Page open hai lekin readable text empty mila.")
+            : `Page read fail hua: ${String(resData?.error || res.error || "Desktop helper offline ya Automation Permissions OFF.")}`,
+        );
+        return;
+      }
       if (/^(?:dance\s+band\s+karo|stop\s+dance|stop\s+dancing|band\s+karo\s+dance)$/i.test(lowCmd)) {
         if (!overrideText) setInputText("");
         setActivePage("voice");
@@ -7744,7 +7929,7 @@ export default function App() {
     pushEvent("Downloaded MAYRA AI project ZIP bundle");
   };
 
-  const handleSelectTheme = (theme: ThemeId) => {
+  const handleSelectTheme = (theme: ThemeId, preferredMode?: "dark" | "light") => {
     const def = THEME_DEFINITIONS[theme];
     if (theme === "haunted") {
       if (studio.theme !== "haunted") {
@@ -7769,6 +7954,7 @@ export default function App() {
     setStudio((prev) => ({
       ...prev,
       theme,
+      isLight: preferredMode ? preferredMode === "light" : prev.isLight,
       customAccent: "",
       customGradientEnd: "",
       coverImage:
@@ -9319,6 +9505,24 @@ export default function App() {
         }}
       />
       <OfflineIndicator />
+      {!hauntedMode && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+        >
+          <div
+            className="mayra-ambient-orb absolute -top-[18%] -right-[10%] w-[56vw] h-[56vw] max-w-[780px] max-h-[780px] rounded-full opacity-90"
+            style={{ background: "var(--m-ambient-glow)" }}
+          />
+          <div
+            className="mayra-ambient-orb absolute -bottom-[22%] -left-[12%] w-[48vw] h-[48vw] max-w-[680px] max-h-[680px] rounded-full opacity-60"
+            style={{
+              background: "var(--m-ambient-glow)",
+              animationDelay: "-6s",
+            }}
+          />
+        </div>
+      )}
       <WeatherAtmosphere effect={weather.activeEffect} disabled={hauntedMode} />
       <HauntedAtmosphere
         active={hauntedMode}
@@ -9709,6 +9913,7 @@ export default function App() {
 
         {/* Active Viewport */}
         <div className="flex-1 overflow-hidden">
+          <div key={activePage} className="h-full mayra-page-enter">
           {activePage === "dashboard" && (
             <DashboardView
               profile={profile}
@@ -9962,6 +10167,10 @@ export default function App() {
                 void sendMessage(p);
               }}
             />
+          )}
+
+          {activePage === "yuvahi" && (
+            <YuvahiView onSpeak={(txt) => void speakText(txt)} />
           )}
 
           {activePage === "social_mode" && (
@@ -10670,6 +10879,7 @@ export default function App() {
               onRunVisualCommand={handleRunVisualCommand}
             />
           )}
+          </div>
         </div>
 
         {/* Bottom Audio Waveform + Chat/Voice Input Dock (hidden inside full-workspace Voice Mode) */}
@@ -10721,6 +10931,70 @@ export default function App() {
           />
         )}
       </main>
+      {/* DO.er-inspired floating desktop quick rail (real actions, non-overlapping on xl+) */}
+      <aside
+        aria-label="Quick Studio Actions"
+        className="hidden xl:flex fixed right-3.5 top-1/2 -translate-y-1/2 z-30 flex-col gap-1.5 p-1.5 border shadow-xl backdrop-blur-md"
+        style={{
+          borderRadius: "calc(var(--m-radius) + 4px)",
+          backgroundColor: "var(--m-surface-2)",
+          borderColor: "var(--m-border)",
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => handleNavigatePage("yuvahi")}
+          title="Open Yuvahi Gallery"
+          aria-label="Open Yuvahi Gallery"
+          className="w-9 h-9 flex items-center justify-center cursor-pointer transition-colors"
+          style={{
+            borderRadius: "var(--m-radius)",
+            backgroundColor: activePage === "yuvahi" ? "var(--m-accent-soft)" : "transparent",
+            color: activePage === "yuvahi" ? "var(--m-accent)" : "var(--m-text)",
+          }}
+        >
+          <ImageIcon className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setInitialSettingsTab("permissions");
+            handleNavigatePage("settings");
+          }}
+          title="Automation Permissions"
+          aria-label="Automation Permissions"
+          className="w-9 h-9 flex items-center justify-center cursor-pointer transition-colors hover:opacity-100 opacity-85"
+          style={{
+            borderRadius: "var(--m-radius)",
+            color: "var(--m-text)",
+          }}
+        >
+          <ShieldCheck className="w-4 h-4" />
+        </button>
+        {desktopBridgeSnap.emergencyStopped ? (
+          <button
+            type="button"
+            onClick={() => void desktopBridge.resume()}
+            title="Resume Automation"
+            aria-label="Resume Automation"
+            className="w-9 h-9 flex items-center justify-center cursor-pointer text-emerald-400 hover:bg-emerald-500/15 transition-colors"
+            style={{ borderRadius: "var(--m-radius)" }}
+          >
+            <Play className="w-4 h-4" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => emergencyStopDesktopBridge("button")}
+            title="Emergency Stop Automation"
+            aria-label="Emergency Stop Automation"
+            className="w-9 h-9 flex items-center justify-center cursor-pointer text-rose-400 hover:bg-rose-500/15 transition-colors"
+            style={{ borderRadius: "var(--m-radius)" }}
+          >
+            <OctagonX className="w-4 h-4" />
+          </button>
+        )}
+      </aside>
       <VisualOverlayPreview
         cursorEnabled={visualSettings.visual_cursor}
         cursorAnimation={visualSettings.cursor_animation}

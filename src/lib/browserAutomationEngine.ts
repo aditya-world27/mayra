@@ -10,6 +10,7 @@ export type BrowserStepAction =
   | "open_url"
   | "navigate"
   | "search"
+  | "search_site"
   | "read_page"
   | "analyze_page"
   | "extract_structured"
@@ -683,6 +684,42 @@ export class BrowserRunController {
 // ---------------------------------------------------------------------------
 // 6. Multi-Step Task Planner, Recovery & Execution Engine
 // ---------------------------------------------------------------------------
+
+export const KNOWN_SITE_URLS: Record<string, string> = {
+  flipkart: "https://www.flipkart.com",
+  amazon: "https://www.amazon.in",
+  youtube: "https://www.youtube.com",
+  google: "https://www.google.com",
+  bing: "https://www.bing.com",
+  github: "https://github.com",
+  wikipedia: "https://www.wikipedia.org",
+  reddit: "https://www.reddit.com",
+  myntra: "https://www.myntra.com",
+  meesho: "https://www.meesho.com",
+};
+
+export function resolveKnownSiteUrl(siteNameOrUrl: string): string | null {
+  const clean = String(siteNameOrUrl || "").trim().toLowerCase();
+  if (!clean) return null;
+  if (/^https?:\/\//i.test(clean)) return siteNameOrUrl.trim();
+  if (KNOWN_SITE_URLS[clean]) return KNOWN_SITE_URLS[clean];
+  for (const [key, url] of Object.entries(KNOWN_SITE_URLS)) {
+    if (clean.includes(key)) return url;
+  }
+  if (/^[a-z0-9-]+(\.[a-z]{2,})+$/i.test(clean)) return `https://${clean}`;
+  return null;
+}
+
+export function buildFastSiteSearchPayload(siteNameOrUrl: string, query: string): Record<string, unknown> {
+  const resolved = resolveKnownSiteUrl(siteNameOrUrl);
+  return {
+    action: "search_site",
+    ...(resolved ? { url: resolved } : {}),
+    query: String(query || "").trim(),
+    fast_mode: true,
+    headless: false,
+  };
+}
 
 export function decomposeBrowserGoal(goal: string): BrowserWorkflowStep[] {
   const clean = String(goal || "").trim();

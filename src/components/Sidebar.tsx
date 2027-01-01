@@ -29,6 +29,7 @@ import {
   Globe,
   GraduationCap,
   History,
+  Image as ImageIcon,
   LayoutGrid,
   LogOut,
   MapPin,
@@ -131,6 +132,7 @@ export const SIDEBAR_ICON_REGISTRY: Record<string, IconComp> = {
   Bot,
   BookOpen,
   Cpu,
+  ImageIcon,
 };
 
 // Streamlined Core Navigation (Profile card in footer opens Profile; Workspace Hub lives inside Plugins / Ctrl+K)
@@ -139,6 +141,7 @@ const CORE_NAV_ITEMS: { id: PageId; label: string; icon: IconComp }[] = [
   { id: "chat", label: "Active Chat", icon: MessageSquare },
   { id: "voice", label: "Voice Mode", icon: AudioLines },
   { id: "power_50", label: "500 Voice Features", icon: Zap },
+  { id: "yuvahi", label: "Yuvahi", icon: ImageIcon },
   { id: "japan_dream", label: "My Dream · Japan", icon: Globe },
   { id: "social_mode", label: "Social Media Mode", icon: Sparkles },
   { id: "mission_control", label: "Mission Control", icon: Cpu },
@@ -172,6 +175,7 @@ const CUSTOMIZABLE_PAGE_TARGETS: { id: PageId; label: string }[] = [
   { id: "chat", label: "Active Chat" },
   { id: "voice", label: "Voice Mode" },
   { id: "power_50", label: "500 Voice Features" },
+  { id: "yuvahi", label: "Yuvahi" },
   { id: "japan_dream", label: "My Dream · Japan" },
   { id: "social_mode", label: "Social Media Mode" },
   { id: "plugins", label: "Plugins" },

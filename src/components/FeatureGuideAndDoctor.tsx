@@ -22,9 +22,10 @@ import {
   ALWAYS_ALLOW_CATEGORIES,
   AlwaysAllowCategory,
   loadPermissionPrefs,
+  PERMISSION_PREFS_EVENT,
   PermissionPrefsState,
   savePermissionPrefs,
-  setAlwaysAllowAll,
+  setAutomationPermissionsEnabled,
 } from "../lib/permissionPrefs";
 import { loadMayraBrainConfig, saveMayraBrainConfig } from "../lib/mayraBrain";
 import { playSoftTestTone, unlockSharedAudioContext } from "../lib/audioUnlock";
@@ -122,6 +123,16 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
       void probePermissionHealth();
     }
   }, [open, initialTab, probePermissionHealth]);
+
+  useEffect(() => {
+    const sync = () => setPrefs(loadPermissionPrefs());
+    window.addEventListener(PERMISSION_PREFS_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(PERMISSION_PREFS_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
 
   const runDiagnostics = useCallback(async () => {
     setRunningDoctor(true);
@@ -359,12 +370,12 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
       fixed.push("Speakers unmuted (92%) & TTS cooldown reset");
     } catch {}
 
-    // Fix 3: Enable Always Allow safe permissions
+    // Fix 3: Enable centralized Automation Permissions for safe actions
     const p = loadPermissionPrefs();
-    if (!p.alwaysAllowAll) {
-      const next = setAlwaysAllowAll(true);
+    if (!p.automationEnabled || !p.alwaysAllowAll) {
+      const next = setAutomationPermissionsEnabled(true);
       setPrefs(next);
-      fixed.push("Always Allow enabled for safe actions");
+      fixed.push("Automation Permissions enabled for ordinary actions");
     }
 
     // Fix 4: Unlock shared AudioContext & play soft confirmation chime
@@ -594,11 +605,21 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
 
           {tab === "permissions" && (
             <div className="space-y-3">
-              <div className="rounded-xl border border-emerald-400/35 bg-emerald-950/30 p-3 flex flex-wrap items-center justify-between gap-3">
+              <div
+                className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-3 ${
+                  prefs.automationEnabled
+                    ? "border-emerald-400/35 bg-emerald-950/30"
+                    : "border-rose-400/35 bg-rose-950/30"
+                }`}
+              >
                 <div>
-                  <div className="text-xs font-bold text-emerald-200">Centralized Permission Manager &amp; Always Allow</div>
+                  <div className={`text-xs font-bold ${prefs.automationEnabled ? "text-emerald-200" : "text-rose-200"}`}>
+                    Automation Permissions · {prefs.automationEnabled ? "ON" : "OFF"}
+                  </div>
                   <p className="text-[11px] text-slate-300">
-                    Safe actions can bypass repeat popups. Hard-destructive actions (delete, shell, payments, email/message send) always ask confirmation.
+                    {prefs.automationEnabled
+                      ? "Ordinary actions run without repeat popups. Payments, purchases, delete, shell, passwords, and sensitive sends always ask confirmation."
+                      : "Automation is turned OFF. Desktop and browser automation actions are blocked until enabled."}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -612,22 +633,22 @@ export const FeatureGuideAndDoctor: React.FC<FeatureGuideAndDoctorProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const next = setAlwaysAllowAll(!prefs.alwaysAllowAll);
+                      const next = setAutomationPermissionsEnabled(!prefs.automationEnabled);
                       setPrefs(next);
                     }}
                     className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap ${
-                      prefs.alwaysAllowAll
+                      prefs.automationEnabled
                         ? "bg-emerald-500 text-slate-950"
-                        : "bg-slate-800 border border-white/20 text-slate-200"
+                        : "bg-rose-500/80 text-white"
                     }`}
                   >
-                    {prefs.alwaysAllowAll ? "ON · Safe Always Allowed" : "Enable All Safe"}
+                    {prefs.automationEnabled ? "Automation: ON" : "Automation: OFF"}
                   </button>
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-2">
                 {ALWAYS_ALLOW_CATEGORIES.map((cat) => {
-                  const allowed = prefs.alwaysAllowAll || prefs.categories[cat.key];
+                  const allowed = prefs.automationEnabled && (prefs.alwaysAllowAll || prefs.categories[cat.key]);
                   const isRequired = ["microphone", "screen_capture", "accessibility"].includes(cat.key);
                   const browserState =
                     cat.key === "microphone" || cat.key === "camera" || cat.key === "notifications"
