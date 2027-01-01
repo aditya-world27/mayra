@@ -61,6 +61,7 @@ export interface ThemeDefinition {
 }
 
 export const ALL_THEME_IDS: ThemeId[] = [
+  "velvet-sphere",
   "aurora-glass",
   "ivory-editorial",
   "midnight-obsidian",
@@ -77,6 +78,7 @@ export const ALL_THEME_IDS: ThemeId[] = [
 ];
 
 export const FEATURED_THEME_IDS: ThemeId[] = [
+  "velvet-sphere",
   "aurora-glass",
   "ivory-editorial",
   "midnight-obsidian",
@@ -96,6 +98,16 @@ export const CLASSIC_THEME_IDS: ThemeId[] = [
 ];
 
 export const COVER_GALLERY = [
+  {
+    id: "velvet-cosmic-sphere",
+    label: "Velvet Cosmic Sphere",
+    url: "/src/assets/images/mayra_cosmic_sphere_1798810811668.jpg",
+  },
+  {
+    id: "botnest-mist-ridge",
+    label: "Misty Alpine Ridge",
+    url: "/src/assets/images/mayra_botnest_mist_1798810812195.jpg",
+  },
   {
     id: "obsidian-sanctuary",
     label: "Midnight Rain Command Sanctuary",
@@ -470,6 +482,72 @@ export const THEME_DEFINITIONS: Record<ThemeId, ThemeDefinition> = {
       accentSoft: "rgba(29, 78, 216, 0.1)",
       heroOverlay:
         "linear-gradient(90deg, rgba(15,23,42,0.88) 0%, rgba(15,23,42,0.6) 60%, rgba(15,23,42,0.2) 100%)",
+    },
+  },
+  "velvet-sphere": {
+    id: "velvet-sphere",
+    name: "Velvet Sphere",
+    subtitle: "Obsidian plum canvas, luminous rose-violet horizon, ivory ink & satin controls",
+    badgeColor: "#EC4899",
+    group: "featured",
+    mood: "Signature Flagship",
+    preferredMode: "dark",
+    previewImage: "/src/assets/images/mayra_cosmic_sphere_1798810811668.jpg",
+    inspirationLabel: "Assessor · Stardog · BotNest fusion",
+    defaultCover: "/src/assets/images/mayra_cosmic_sphere_1798810811668.jpg",
+    dark: {
+      bgCanvas: "#07050B",
+      bgPanel: "rgba(15, 11, 21, 0.78)",
+      bgCard: "rgba(21, 16, 29, 0.70)",
+      bgInput: "rgba(11, 8, 16, 0.88)",
+      borderColor: "rgba(255, 255, 255, 0.095)",
+      hoverColor: "rgba(236, 72, 153, 0.10)",
+      textPrimary: "#F8F6FA",
+      textMuted: "#9F96AA",
+      accentPrimary: "#EC4899",
+      accentSecondary: "#A855F7",
+      accentSoft: "rgba(236, 72, 153, 0.14)",
+      heroOverlay:
+        "linear-gradient(180deg, rgba(7,5,11,0.34) 0%, rgba(7,5,11,0.58) 60%, rgba(7,5,11,0.92) 100%)",
+      canvasBackground:
+        "radial-gradient(ellipse 68% 54% at 50% 6%, rgba(168, 85, 247, 0.18), transparent 62%), radial-gradient(ellipse 52% 42% at 88% 82%, rgba(236, 72, 153, 0.11), transparent 65%), radial-gradient(ellipse 46% 38% at 10% 88%, rgba(56, 189, 248, 0.07), transparent 65%), #07050B",
+      surfaceBlur: "22px",
+      cardHighlight: "rgba(255, 255, 255, 0.11)",
+      grainOpacity: 0.028,
+      displayFont: "'Cormorant Garamond', 'Playfair Display', Georgia, serif",
+      btnBg: "linear-gradient(135deg, #EC4899 0%, #C026D3 58%, #7C3AED 100%)",
+      btnText: "#FFFFFF",
+      btnBorder: "rgba(255, 255, 255, 0.24)",
+      btnShadow: "0 10px 26px -10px rgba(236, 72, 153, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.32)",
+      ambientGlow: "rgba(192, 38, 211, 0.14)",
+      cardShadow: "0 20px 52px -28px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
+    },
+    light: {
+      bgCanvas: "#F3F4F8",
+      bgPanel: "rgba(255, 255, 255, 0.86)",
+      bgCard: "rgba(255, 255, 255, 0.94)",
+      bgInput: "#FFFFFF",
+      borderColor: "rgba(15, 13, 22, 0.09)",
+      hoverColor: "rgba(219, 39, 119, 0.06)",
+      textPrimary: "#110E17",
+      textMuted: "#5E586B",
+      accentPrimary: "#DB2777",
+      accentSecondary: "#7C3AED",
+      accentSoft: "rgba(219, 39, 119, 0.09)",
+      heroOverlay:
+        "linear-gradient(180deg, rgba(12,9,18,0.44) 0%, rgba(12,9,18,0.68) 100%)",
+      canvasBackground:
+        "radial-gradient(ellipse 62% 48% at 18% 8%, rgba(196, 181, 253, 0.34), transparent 62%), radial-gradient(ellipse 56% 48% at 86% 18%, rgba(251, 207, 232, 0.36), transparent 62%), radial-gradient(ellipse 60% 48% at 50% 96%, rgba(186, 230, 253, 0.28), transparent 64%), #F3F4F8",
+      surfaceBlur: "20px",
+      cardHighlight: "rgba(255, 255, 255, 0.96)",
+      grainOpacity: 0.015,
+      displayFont: "'Cormorant Garamond', 'Playfair Display', Georgia, serif",
+      btnBg: "#110E17",
+      btnText: "#FAF9FC",
+      btnBorder: "rgba(255, 255, 255, 0.14)",
+      btnShadow: "0 10px 24px -12px rgba(17, 14, 23, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18)",
+      ambientGlow: "rgba(168, 85, 247, 0.10)",
+      cardShadow: "0 14px 36px -22px rgba(17, 14, 23, 0.16), inset 0 1px 0 rgba(255, 255, 255, 1)",
     },
   },
   "aurora-glass": {
@@ -937,19 +1015,19 @@ export const THEME_DEFINITIONS: Record<ThemeId, ThemeDefinition> = {
     preferredMode: "dark",
     defaultCover: "/images/hunter_cinema_backdrop.jpg",
     dark: {
-      bgCanvas: "#07080A",
-      bgPanel: "rgba(13, 15, 19, 0.94)",
-      bgCard: "#101318",
-      bgInput: "#0B0D11",
-      borderColor: "rgba(255, 255, 255, 0.08)",
-      hoverColor: "rgba(255, 255, 255, 0.05)",
-      textPrimary: "#ECEBE9",
-      textMuted: "#94A3B8",
-      accentPrimary: "#9F1239",
+      bgCanvas: "#050406",
+      bgPanel: "rgba(6, 5, 8, 0.24)",
+      bgCard: "rgba(8, 6, 10, 0.38)",
+      bgInput: "rgba(8, 6, 10, 0.48)",
+      borderColor: "rgba(255, 255, 255, 0.14)",
+      hoverColor: "rgba(255, 255, 255, 0.08)",
+      textPrimary: "#F5F3F0",
+      textMuted: "#C2BFC6",
+      accentPrimary: "#BE123C",
       accentSecondary: "#64748B",
-      accentSoft: "rgba(159, 18, 57, 0.16)",
+      accentSoft: "rgba(190, 18, 60, 0.22)",
       heroOverlay:
-        "linear-gradient(90deg, rgba(7,8,10,0.94) 0%, rgba(11,13,17,0.72) 52%, rgba(7,8,10,0.22) 100%)",
+        "linear-gradient(90deg, rgba(6,5,8,0.46) 0%, rgba(6,5,8,0.20) 52%, rgba(6,5,8,0.34) 100%)",
     },
     light: {
       bgCanvas: "#020508",
@@ -970,7 +1048,7 @@ export const THEME_DEFINITIONS: Record<ThemeId, ThemeDefinition> = {
 };
 
 export const DEFAULT_STUDIO_CONFIG: StudioConfig = {
-  theme: "obsidian-luxe",
+  theme: "velvet-sphere",
   isLight: false,
   hackerAccent: "red-green",
   customAccent: "",
@@ -985,10 +1063,10 @@ export const DEFAULT_STUDIO_CONFIG: StudioConfig = {
   customColorPresets: DEFAULT_COLOR_PRESETS,
   backgroundImage: "",
   bgOpacity: 0.22,
-  coverImage: "/images/hero_sanctuary_banner.jpg",
+  coverImage: "/src/assets/images/mayra_cosmic_sphere_1798810811668.jpg",
   borderWidth: 1,
   borderRadius: "rounded",
-  radiusPx: 14,
+  radiusPx: 16,
   shadowDepth: "subtle",
   fontFamily: "Plus Jakarta Sans",
   fontScale: "normal",

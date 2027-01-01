@@ -311,6 +311,7 @@ export interface NotificationSettings {
 }
 
 export type ThemeId =
+  | "velvet-sphere"
   | "aurora-glass"
   | "ivory-editorial"
   | "midnight-obsidian"

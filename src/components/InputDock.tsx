@@ -317,10 +317,11 @@ export const InputDock: React.FC<InputDockProps> = ({
         <button
           type="button"
           onClick={onToggleMic}
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shrink-0 transition-all cursor-pointer border-2 ${
-            isListening ? "bg-rose-600 border-rose-300 text-white animate-pulse" : "mayra-accent-btn"
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+            isListening
+              ? "bg-rose-600 border-2 border-rose-300 text-white animate-pulse shadow-lg"
+              : "mayra-btn-primary"
           }`}
-          style={!isListening ? { borderRadius: "9999px", borderColor: "var(--m-border)" } : undefined}
           title={isListening ? "Stop voice input" : "Speak to MAYRA"}
         >
           {isListening ? <MicOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <Mic className="w-4 h-4 sm:w-5 sm:h-5" />}
@@ -338,22 +339,24 @@ export const InputDock: React.FC<InputDockProps> = ({
             }
             onSend();
           }}
-          className={`mayra-input relative flex-1 min-w-0 flex items-center gap-1 sm:gap-2 px-2.5 sm:px-4 ${
-            inputStyle === "glass" ? "backdrop-blur-xl bg-white/5" : ""
-          }`}
+          className="mayra-input relative flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 backdrop-blur-2xl"
           style={{
-            paddingTop: `${Math.max(4, Math.min(20, composerPaddingPx))}px`,
-            paddingBottom: `${Math.max(4, Math.min(20, composerPaddingPx))}px`,
+            paddingTop: `${Math.max(5, Math.min(18, composerPaddingPx))}px`,
+            paddingBottom: `${Math.max(5, Math.min(18, composerPaddingPx))}px`,
             borderRadius:
-              inputStyle === "pill"
-                ? "9999px"
-                : inputStyle === "underlined"
-                  ? "0px"
-                  : undefined,
+              inputStyle === "underlined"
+                ? "0px"
+                : inputStyle === "pill"
+                  ? "9999px"
+                  : "26px",
             borderTop: inputStyle === "underlined" ? "none" : undefined,
             borderLeft: inputStyle === "underlined" ? "none" : undefined,
             borderRight: inputStyle === "underlined" ? "none" : undefined,
             backgroundColor: inputStyle === "underlined" ? "transparent" : undefined,
+            boxShadow:
+              inputStyle === "underlined"
+                ? "none"
+                : "inset 0 1px 0 rgba(255,255,255,0.08), 0 12px 32px -18px rgba(0,0,0,0.7)",
           }}
         >
           {/* @plugin Autocomplete Popup */}
@@ -566,17 +569,17 @@ export const InputDock: React.FC<InputDockProps> = ({
           <button
             type="button"
             onClick={onStartVoiceOrb}
-            className="w-8 h-8 rounded-full flex items-center justify-center text-white bg-white/12 hover:bg-white/22 ring-1 ring-white/15 transition-all cursor-pointer shrink-0"
+            className="mayra-btn-icon w-9 h-9 flex items-center justify-center cursor-pointer shrink-0"
             title="Start Live Voice Conversation"
           >
-            <AudioWaveform className="w-4 h-4" />
+            <AudioWaveform className="w-4 h-4" style={{ color: "var(--m-accent)" }} />
           </button>
 
           {isThinking && onStopGeneration ? (
             <button
               type="button"
               onClick={onStopGeneration}
-              className="w-9 h-9 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer shrink-0 transition-transform active:scale-95"
+              className="w-9 h-9 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer shrink-0 transition-transform active:scale-95 shadow"
               title="Stop generation"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
@@ -584,11 +587,10 @@ export const InputDock: React.FC<InputDockProps> = ({
           ) : (
             <button
               type="submit"
-              className="w-9 h-9 rounded-full bg-white text-slate-950 hover:bg-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-all active:scale-95 shadow-sm"
-              style={{ borderRadius: "9999px" }}
+              className="mayra-btn-ivory w-9 h-9 flex items-center justify-center cursor-pointer shrink-0"
               title="Send Message"
             >
-              <ArrowUp className="w-[18px] h-[18px] stroke-[2.5]" />
+              <ArrowUp className="w-[18px] h-[18px] stroke-[2.4]" />
             </button>
           )}
         </form>

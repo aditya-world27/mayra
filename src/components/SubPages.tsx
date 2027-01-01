@@ -2160,11 +2160,13 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
     };
 
     return (
-      <div className="h-full flex flex-col gap-4 overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div className="h-full flex flex-col gap-4 overflow-hidden mayra-page-enter">
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0 px-1">
           <div>
-            <h2 className="text-lg font-bold">Settings</h2>
-            <p className="text-xs" style={{ color: "var(--m-muted)" }}>
+            <h2 className="font-editorial text-2xl sm:text-3xl font-medium leading-tight">
+              Settings &amp; Control Centre
+            </h2>
+            <p className="text-xs mt-0.5" style={{ color: "var(--m-muted)" }}>
               All system, AI, voice, appearance, and privacy preferences saved persistently.
             </p>
           </div>
@@ -2172,11 +2174,11 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
 
         <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-4 overflow-hidden">
           {/* Search + Category Rail */}
-          <aside className="md:w-60 shrink-0 flex flex-col gap-2 min-h-0">
+          <aside className="md:w-64 shrink-0 flex flex-col gap-2.5 min-h-0 mayra-panel p-3 rounded-[22px]">
             <div className="relative shrink-0">
               <Search
-                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"
-                style={{ color: "var(--m-muted)" }}
+                className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2"
+                style={{ color: "var(--m-accent)" }}
               />
               <input
                 type="text"
@@ -2184,13 +2186,14 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                 onChange={(e) => setSettingsSearch(e.target.value)}
                 placeholder="Search settings..."
                 aria-label="Search settings"
-                className="mayra-input w-full pl-8 pr-2.5 py-1.5 text-xs"
+                className="mayra-input w-full pl-8 pr-3 py-2 text-xs"
+                style={{ borderRadius: "9999px" }}
               />
             </div>
 
             <nav
               aria-label="Settings Categories"
-              className="flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto pb-1 md:pb-0 md:pr-1"
+              className="flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto pb-1 md:pb-0 md:pr-0.5"
             >
               {filteredSettingsCategories.map((cat) => {
                 const Icon = cat.icon;
@@ -2200,11 +2203,10 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                     key={cat.id}
                     type="button"
                     onClick={() => setSettingsTab(cat.id)}
-                    className="flex items-center gap-2.5 px-3 py-2 text-xs font-semibold whitespace-nowrap cursor-pointer border transition-colors text-left"
+                    className="flex items-center gap-2.5 px-3 py-2 text-xs font-medium whitespace-nowrap cursor-pointer border rounded-xl transition-all text-left"
                     style={{
-                      borderRadius: "var(--m-radius)",
                       backgroundColor: active ? "var(--m-accent-soft)" : "transparent",
-                      borderColor: active ? "var(--m-accent)" : "transparent",
+                      borderColor: active ? "rgba(236, 72, 153, 0.35)" : "transparent",
                       color: active ? "var(--m-text)" : "var(--m-muted)",
                     }}
                   >
@@ -2212,7 +2214,13 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                       className="w-4 h-4 shrink-0"
                       style={{ color: active ? "var(--m-accent)" : "var(--m-muted)" }}
                     />
-                    <span>{cat.label}</span>
+                    <span className="flex-1 truncate">{cat.label}</span>
+                    {active && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0 hidden md:inline-block"
+                        style={{ backgroundColor: "var(--m-accent)" }}
+                      />
+                    )}
                   </button>
                 );
               })}

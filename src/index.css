@@ -2,29 +2,29 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --m-bg: #09090c;
-  --m-canvas-bg: #09090c;
-  --m-panel: rgba(17, 17, 22, 0.92);
-  --m-card: #14141a;
-  --m-input: #0c0c10;
-  --m-border: rgba(212, 175, 55, 0.24);
-  --m-hover: rgba(212, 175, 55, 0.12);
-  --m-text: #faf6eb;
-  --m-muted: #b6aa8e;
-  --m-accent: #d4af37;
-  --m-accent-2: #f3e5ab;
-  --m-accent-soft: rgba(212, 175, 55, 0.14);
-  --m-hero-overlay: linear-gradient(90deg, rgba(9,9,12,0.92) 0%, rgba(9,9,12,0.68) 60%, rgba(9,9,12,0.24) 100%);
-  --m-blur: 16px;
-  --m-card-highlight: rgba(255, 255, 255, 0.07);
-  --m-grain: 0.02;
-  --m-ambient-glow: transparent;
+  --m-bg: #07050b;
+  --m-canvas-bg: radial-gradient(ellipse 68% 54% at 50% 6%, rgba(168, 85, 247, 0.18), transparent 62%), radial-gradient(ellipse 52% 42% at 88% 82%, rgba(236, 72, 153, 0.11), transparent 65%), #07050b;
+  --m-panel: rgba(15, 11, 21, 0.78);
+  --m-card: rgba(21, 16, 29, 0.72);
+  --m-input: rgba(11, 8, 16, 0.88);
+  --m-border: rgba(255, 255, 255, 0.095);
+  --m-hover: rgba(236, 72, 153, 0.10);
+  --m-text: #f8f6fa;
+  --m-muted: #9f96aa;
+  --m-accent: #ec4899;
+  --m-accent-2: #a855f7;
+  --m-accent-soft: rgba(236, 72, 153, 0.14);
+  --m-hero-overlay: linear-gradient(180deg, rgba(7,5,11,0.34) 0%, rgba(7,5,11,0.58) 60%, rgba(7,5,11,0.92) 100%);
+  --m-blur: 22px;
+  --m-card-highlight: rgba(255, 255, 255, 0.11);
+  --m-grain: 0.028;
+  --m-ambient-glow: rgba(192, 38, 211, 0.14);
   --m-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --m-radius: 16px;
   --m-border-w: 1px;
-  --m-shadow: 0 14px 34px -18px rgba(0, 0, 0, 0.45);
+  --m-shadow: 0 20px 52px -28px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --m-font: 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, sans-serif;
-  --m-display-font: 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, sans-serif;
+  --m-display-font: 'Cormorant Garamond', 'Playfair Display', Georgia, serif;
   --m-font-size: 14px;
   --m-font-weight: 500;
   --m-line-height: 1.5;
@@ -33,13 +33,13 @@
   --m-card-opacity: 1;
   --m-card-pad: 16px;
   --m-card-margin: 0px;
-  --m-btn-pad-y: 0.52rem;
+  --m-btn-pad-y: 0.5rem;
   --m-btn-pad-x: 1.05rem;
   --m-btn-font: 12px;
-  --m-btn-bg: linear-gradient(135deg, #d4af37, #f3e5ab);
-  --m-btn-text: #09090c;
-  --m-btn-border: transparent;
-  --m-btn-shadow: 0 8px 22px -12px rgba(212, 175, 55, 0.38);
+  --m-btn-bg: linear-gradient(135deg, #ec4899 0%, #c026d3 58%, #7c3aed 100%);
+  --m-btn-text: #ffffff;
+  --m-btn-border: rgba(255, 255, 255, 0.24);
+  --m-btn-shadow: 0 10px 26px -10px rgba(236, 72, 153, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.32);
   --m-composer-pad: 8px;
   --m-sep-style: solid;
   --font-mono: 'JetBrains Mono', monospace;
@@ -80,9 +80,14 @@ body::before {
 }
 
 h1, h2, h3 {
-  font-family: var(--m-display-font);
+  font-family: var(--m-font);
   letter-spacing: -0.02em;
   text-wrap: balance;
+}
+
+.font-editorial {
+  font-family: var(--m-display-font);
+  letter-spacing: -0.015em;
 }
 
 h2 {
@@ -98,10 +103,11 @@ h3 {
   font-variant-numeric: tabular-nums;
 }
 
+/* Single-elevation refined glass surfaces */
 .mayra-panel {
   background: var(--m-panel);
-  backdrop-filter: blur(var(--m-blur)) saturate(1.16);
-  -webkit-backdrop-filter: blur(var(--m-blur)) saturate(1.16);
+  backdrop-filter: blur(var(--m-blur)) saturate(1.22);
+  -webkit-backdrop-filter: blur(var(--m-blur)) saturate(1.22);
   border-width: var(--m-border-w);
   border-style: var(--m-sep-style);
   border-color: var(--m-border);
@@ -113,16 +119,16 @@ h3 {
 
 .mayra-card {
   background: var(--m-card);
-  backdrop-filter: blur(calc(var(--m-blur) * 0.72)) saturate(1.1);
-  -webkit-backdrop-filter: blur(calc(var(--m-blur) * 0.72)) saturate(1.1);
+  backdrop-filter: blur(calc(var(--m-blur) * 0.72)) saturate(1.14);
+  -webkit-backdrop-filter: blur(calc(var(--m-blur) * 0.72)) saturate(1.14);
   border-width: var(--m-border-w);
   border-style: var(--m-sep-style);
   border-color: var(--m-border);
   border-radius: var(--m-radius);
-  box-shadow: var(--m-shadow);
+  box-shadow: inset 0 1px 0 var(--m-card-highlight);
   color: var(--m-text);
   opacity: var(--m-card-opacity);
-  transition: border-color 0.2s var(--m-ease), background-color 0.22s var(--m-ease), transform 0.22s var(--m-ease), box-shadow 0.22s var(--m-ease);
+  transition: border-color 0.2s var(--m-ease), background-color 0.22s var(--m-ease), transform 0.2s var(--m-ease), box-shadow 0.2s var(--m-ease);
 }
 
 .mayra-card-interactive:hover {
@@ -131,31 +137,180 @@ h3 {
   transform: translateY(-1px);
 }
 
-.mayra-accent-btn {
+/* ---- Signature Stylish & Aesthetic Button System ---- */
+.mayra-accent-btn,
+.mayra-btn-primary {
+  position: relative;
+  overflow: hidden;
   background: var(--m-btn-bg);
   color: var(--m-btn-text);
   border: var(--m-border-w) solid var(--m-btn-border);
-  border-radius: var(--m-radius);
+  border-radius: 9999px;
   font-size: var(--m-btn-font);
   font-weight: 600;
   letter-spacing: -0.005em;
   box-shadow: var(--m-btn-shadow);
-  transition: transform 0.18s var(--m-ease), filter 0.18s var(--m-ease), box-shadow 0.2s var(--m-ease);
+  transition: transform 0.18s var(--m-ease), filter 0.18s var(--m-ease), box-shadow 0.22s var(--m-ease);
+  white-space: nowrap;
 }
 
-.mayra-accent-btn:hover:not(:disabled) {
-  filter: brightness(1.05);
+.mayra-accent-btn::after,
+.mayra-btn-primary::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(120deg, transparent 20%, rgba(255, 255, 255, 0.22) 50%, transparent 80%);
+  transform: translateX(-120%);
+  transition: transform 0.55s var(--m-ease);
+  pointer-events: none;
+}
+
+.mayra-accent-btn:hover:not(:disabled),
+.mayra-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.07);
   transform: translateY(-1px);
 }
 
-.mayra-accent-btn:active:not(:disabled) {
-  transform: scale(0.985) translateY(0);
+.mayra-accent-btn:hover:not(:disabled)::after,
+.mayra-btn-primary:hover:not(:disabled)::after {
+  transform: translateX(120%);
 }
 
-.mayra-accent-btn:disabled {
+.mayra-accent-btn:active:not(:disabled),
+.mayra-btn-primary:active:not(:disabled) {
+  transform: scale(0.975) translateY(0);
+}
+
+.mayra-accent-btn:disabled,
+.mayra-btn-primary:disabled {
   opacity: 0.45;
   cursor: not-allowed;
   box-shadow: none;
+}
+
+/* Crisp Ivory Spotlight Button (Assessor Explore / BotNest Talk to us) */
+.mayra-btn-ivory {
+  background: #faf8fc;
+  color: #0b0812;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  border-radius: 9999px;
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: -0.005em;
+  box-shadow: 0 8px 24px -10px rgba(255, 255, 255, 0.32), inset 0 -1px 0 rgba(0, 0, 0, 0.08);
+  transition: transform 0.18s var(--m-ease), box-shadow 0.2s var(--m-ease), background-color 0.18s var(--m-ease);
+  white-space: nowrap;
+}
+
+.mayra-btn-ivory:hover:not(:disabled) {
+  background: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px -10px rgba(255, 255, 255, 0.42);
+}
+
+.mayra-btn-ivory:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* Frosted Glass Secondary Button */
+.mayra-btn-glass {
+  background: var(--m-card);
+  color: var(--m-text);
+  border: 1px solid var(--m-border);
+  border-radius: 9999px;
+  font-weight: 500;
+  font-size: 12px;
+  box-shadow: inset 0 1px 0 var(--m-card-highlight);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: transform 0.18s var(--m-ease), border-color 0.2s var(--m-ease), background-color 0.2s var(--m-ease);
+  white-space: nowrap;
+}
+
+.mayra-btn-glass:hover:not(:disabled) {
+  border-color: var(--m-accent);
+  background: var(--m-hover);
+  transform: translateY(-1px);
+}
+
+.mayra-btn-glass:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* Tactile Circular / Squircle Icon Button */
+.mayra-btn-icon {
+  background: var(--m-card);
+  color: var(--m-text);
+  border: 1px solid var(--m-border);
+  border-radius: 9999px;
+  box-shadow: inset 0 1px 0 var(--m-card-highlight);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: transform 0.16s var(--m-ease), border-color 0.18s var(--m-ease), background-color 0.18s var(--m-ease), color 0.18s var(--m-ease);
+}
+
+.mayra-btn-icon:hover:not(:disabled) {
+  border-color: var(--m-accent);
+  background: var(--m-hover);
+  transform: translateY(-1px);
+}
+
+.mayra-btn-icon:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+/* Refined Emergency Stop / Danger Button */
+.mayra-btn-danger {
+  background: rgba(225, 29, 72, 0.14);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.38);
+  border-radius: 9999px;
+  font-weight: 600;
+  font-size: 11px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition: transform 0.16s var(--m-ease), background-color 0.18s var(--m-ease), border-color 0.18s var(--m-ease), color 0.18s var(--m-ease);
+  white-space: nowrap;
+}
+
+.mayra-btn-danger:hover:not(:disabled) {
+  background: rgba(225, 29, 72, 0.28);
+  border-color: rgba(244, 63, 94, 0.65);
+  color: #ffe4e6;
+  transform: translateY(-1px);
+}
+
+.mayra-btn-danger:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+html[data-mode="light"] .mayra-btn-danger {
+  background: rgba(225, 29, 72, 0.09);
+  color: #be123c;
+  border-color: rgba(190, 18, 60, 0.28);
+}
+
+html[data-mode="light"] .mayra-btn-ivory {
+  background: #110e17;
+  color: #faf9fc;
+  border-color: transparent;
+  box-shadow: 0 8px 20px -10px rgba(17, 14, 23, 0.45);
+}
+
+/* Segmented Switcher */
+.mayra-seg-wrap {
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid var(--m-border);
+  border-radius: 9999px;
+  padding: 3px;
+}
+
+html[data-mode="light"] .mayra-seg-wrap {
+  background: rgba(17, 14, 23, 0.05);
+}
+
+.mayra-seg-btn {
+  border-radius: 9999px;
+  transition: background-color 0.18s var(--m-ease), color 0.18s var(--m-ease), box-shadow 0.18s var(--m-ease);
 }
 
 .mayra-btn-sized {
@@ -182,11 +337,11 @@ h3 {
   border-style: var(--m-sep-style);
 }
 
-/* Smooth page/card entrance motion */
+/* Smooth page, message, sphere & particle entrance motion (compositor-only) */
 @keyframes mayraPageEnter {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    transform: translate3d(0, 8px, 0);
   }
   to {
     opacity: 1;
@@ -196,6 +351,21 @@ h3 {
 
 .mayra-page-enter {
   animation: mayraPageEnter 0.34s var(--m-ease) both;
+}
+
+@keyframes mayraMessageEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.mayra-msg-enter {
+  animation: mayraMessageEnter 0.26s var(--m-ease) both;
 }
 
 @keyframes mayraAmbientFloat {
@@ -214,18 +384,44 @@ h3 {
   will-change: transform, opacity;
 }
 
+@keyframes mayraSphereBreathe {
+  0%, 100% {
+    transform: scale(1.02) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: scale(1.06) translate3d(0, -1%, 0);
+  }
+}
+
+.mayra-sphere-breathe {
+  animation: mayraSphereBreathe 14s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes mayraSpectrumSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mayra-spectrum-spin {
+  animation: mayraSpectrumSpin 44s linear infinite;
+  will-change: transform;
+}
+
 /* Editorial theme micro-polish */
 html[data-theme="ivory-editorial"][data-mode="light"] h1,
-html[data-theme="ivory-editorial"][data-mode="light"] h2 {
-  letter-spacing: -0.025em;
-  font-weight: 600;
+html[data-theme="ivory-editorial"][data-mode="light"] h2,
+html[data-theme="velvet-sphere"] .font-editorial {
+  letter-spacing: -0.02em;
 }
 
+html[data-theme="velvet-sphere"] .mayra-panel,
 html[data-theme="ivory-editorial"][data-mode="light"] .mayra-card,
-html[data-theme="serenya-botanical"][data-mode="light"] .mayra-card {
-  border-width: 1px;
-}
-
+html[data-theme="serenya-botanical"][data-mode="light"] .mayra-card,
 html[data-theme="noola-sanctuary"][data-mode="light"] .mayra-panel,
 html[data-theme="aurora-glass"] .mayra-panel,
 html[data-theme="oceanic-studio"] .mayra-panel,
@@ -344,7 +540,7 @@ textarea {
 }
 
 .haunted-mode body {
-  background-color: #07080a;
+  background-color: #050406;
 }
 
 .haunted-mode h1,
@@ -352,35 +548,57 @@ textarea {
 .haunted-mode h3 {
   font-family: var(--m-display-font);
   letter-spacing: 0.03em;
-  text-shadow: none;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72);
 }
 
+/* Smoked glass surfaces so the full-bleed Hunter scene shines clearly across the whole page */
 .haunted-mode .mayra-panel {
-  background: rgba(13, 15, 19, 0.94);
-  border-color: rgba(255, 255, 255, 0.08) !important;
-  box-shadow: 0 10px 28px -14px rgba(0, 0, 0, 0.85);
+  background: rgba(6, 5, 8, 0.22) !important;
+  backdrop-filter: blur(2px) saturate(1.06);
+  -webkit-backdrop-filter: blur(2px) saturate(1.06);
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 10px 28px -16px rgba(0, 0, 0, 0.7);
 }
 
 .haunted-mode .mayra-card {
-  background: rgba(16, 19, 24, 0.92);
-  border-color: rgba(255, 255, 255, 0.08);
-  box-shadow: 0 6px 20px -12px rgba(0, 0, 0, 0.8);
+  background: rgba(8, 6, 10, 0.36) !important;
+  backdrop-filter: blur(6px) saturate(1.08);
+  -webkit-backdrop-filter: blur(6px) saturate(1.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 6px 20px -12px rgba(0, 0, 0, 0.75);
   transition: border-color 0.2s ease, background-color 0.2s ease;
 }
 
 .haunted-mode .mayra-card:hover {
-  border-color: rgba(190, 24, 60, 0.38);
+  background: rgba(14, 8, 12, 0.46) !important;
+  border-color: rgba(225, 29, 72, 0.44);
+}
+
+.haunted-mode main {
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+}
+
+.haunted-mode.hunter-cinema-only main,
+.haunted-mode.hunter-cinema-only aside {
+  opacity: 0.04;
+  pointer-events: none;
+  transition: opacity 380ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.haunted-mode main,
+.haunted-mode aside {
+  transition: opacity 380ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .haunted-mode .mayra-accent-btn {
-  background: linear-gradient(135deg, #9f1239 0%, #6b0f2a 100%) !important;
+  background: linear-gradient(135deg, #be123c 0%, #6b0f2a 100%) !important;
   color: #f4f4f5 !important;
-  border-color: rgba(244, 63, 94, 0.28) !important;
-  box-shadow: 0 4px 16px -6px rgba(159, 18, 57, 0.5) !important;
+  border-color: rgba(244, 63, 94, 0.35) !important;
+  box-shadow: 0 4px 16px -6px rgba(159, 18, 57, 0.55) !important;
 }
 
 .haunted-mode .haunted-btn-active {
-  box-shadow: 0 0 0 1px rgba(190, 24, 60, 0.45);
+  box-shadow: 0 0 0 1px rgba(225, 29, 72, 0.5);
 }
 
 @keyframes hunterCinematicDrift {
@@ -422,6 +640,59 @@ textarea {
   box-shadow: 0 0 4px rgba(226, 232, 240, 0.25);
   animation: hunterDustMote 18s linear infinite;
   will-change: transform, opacity;
+}
+
+@keyframes hunterSceneKenBurns {
+  0% {
+    transform: scale(1.02) translate3d(0%, 0%, 0);
+  }
+  50% {
+    transform: scale(1.09) translate3d(-0.8%, -0.5%, 0);
+  }
+  100% {
+    transform: scale(1.02) translate3d(0%, 0%, 0);
+  }
+}
+
+.hunter-scene-kenburns {
+  animation: hunterSceneKenBurns 22s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes hunterFogDrift {
+  0%, 100% {
+    transform: translate3d(-3%, 0, 0) scale(1.06);
+    opacity: 0.34;
+  }
+  50% {
+    transform: translate3d(3%, -1.5%, 0) scale(1.12);
+    opacity: 0.52;
+  }
+}
+
+.hunter-fog-drift {
+  animation: hunterFogDrift 26s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes hunterFilmFlicker {
+  0%, 92%, 96%, 100% {
+    opacity: 0;
+  }
+  93% {
+    opacity: 0.08;
+  }
+  94.5% {
+    opacity: 0.02;
+  }
+  95% {
+    opacity: 0.11;
+  }
+}
+
+.hunter-film-flicker {
+  animation: hunterFilmFlicker 13s steps(1, end) infinite;
+  will-change: opacity;
 }
 
 /* ChatGPT-style fluid voice orb gentle breathing */
@@ -688,6 +959,9 @@ textarea {
 
 @media (prefers-reduced-motion: reduce) {
   .hunter-cinematic-drift,
+  .hunter-scene-kenburns,
+  .hunter-fog-drift,
+  .hunter-film-flicker,
   .hunter-dust-mote,
   .chatgpt-orb-breathe,
   .hunter-orb-pulse,
@@ -703,6 +977,9 @@ textarea {
   .yuvahi-live-breath,
   .yuvahi-live-drift,
   .mayra-page-enter,
+  .mayra-msg-enter,
+  .mayra-sphere-breathe,
+  .mayra-spectrum-spin,
   .mayra-ambient-orb {
     animation: none !important;
   }

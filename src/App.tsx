@@ -64,10 +64,10 @@ import {
   setHunterFxPausedForSpeech,
   setHunterVolumeLimit,
   spookifySpeechText,
-  startHauntedAmbient,
   stopAllHunterEffects,
   stopHauntedAmbient,
 } from "./lib/hauntedAudio";
+import { hunterCinematicEngine } from "./lib/hunterCinematicEngine";
 import {
   VoicePlaybackManager,
   evaluateTtsFallbackPolicy,
@@ -8016,8 +8016,21 @@ export default function App() {
     setHunterEffectsEnabled(hunterEffectsEnabledState);
     playbackManagerRef.current?.clearSessionVoicePin(voiceSessionIdRef.current);
     if (!voiceSpeakerMuted && hunterEffectsEnabledState) {
-      playHauntedActivationSting(Math.min(0.42, 0.4 * hunterVolumeLimitState));
-      startHauntedAmbient(0.08 * hunterVolumeLimitState);
+      let autoRotate = true;
+      let localMuted = false;
+      try {
+        const savedAuto = localStorage.getItem("mayra_hunter_autorotate_v1");
+        if (savedAuto !== null) autoRotate = savedAuto === "1";
+        localMuted = localStorage.getItem("mayra_hunter_local_mute_v1") === "1";
+      } catch {}
+      hunterCinematicEngine.start({
+        volume: hunterVolumeLimitState,
+        muted: localMuted,
+        autoRotate,
+      });
+      if (!localMuted) {
+        hunterCinematicEngine.unlockFromGesture();
+      }
     }
     pushEvent("Hunter Mode activated (Esc exits immediately).");
     void speakText(
@@ -8394,17 +8407,17 @@ export default function App() {
     };
   }, [desktopBridgeSnap.status]);
 
-  // Keep dark ambient horror drone synced with Hunter Mode & duck/pause automatically during speech
+  // Keep Hunter Mode state strictly isolated — immediately halt all Hunter audio when OFF or muted
   useEffect(() => {
     setHunterVolumeLimit(hunterVolumeLimitState);
     setHunterEffectsEnabled(hauntedMode && hunterEffectsEnabledState);
-    if (hauntedMode && hunterEffectsEnabledState && !voiceSpeakerMuted) {
-      startHauntedAmbient(0.08 * hunterVolumeLimitState);
-    } else {
+    if (!hauntedMode || !hunterEffectsEnabledState || voiceSpeakerMuted) {
       stopAllHunterEffects();
     }
     return () => {
-      stopAllHunterEffects();
+      if (!hauntedMode) {
+        stopAllHunterEffects();
+      }
     };
   }, [hauntedMode, hunterEffectsEnabledState, voiceSpeakerMuted, hunterVolumeLimitState]);
 
@@ -9589,7 +9602,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-rose-100/85 leading-relaxed">
-              Hunter Mode applies a dark cinematic obsidian atmosphere with subtle ambient audio that pauses automatically while MAYRA speaks, and switches to the deep cinematic Hunter voice. Browser robotic voice fallback stays off by default. Press <strong className="text-white">Esc</strong> or say <strong className="text-white">&quot;Hunter mode band karo&quot;</strong> anytime to exit and silence all effects immediately.
+              Hunter Mode enables rotating dark horror scenes, atmospheric voices, and ducked ambient audio that quiets automatically while MAYRA speaks. All effects stay strictly isolated to Hunter Mode. Press <strong className="text-white">Esc</strong> or say <strong className="text-white">&quot;Hunter mode band karo&quot;</strong> anytime to exit and silence everything immediately.
             </p>
             <div className="space-y-3 rounded-xl border border-white/10 bg-black/40 p-3 text-xs">
               <label className="flex items-center justify-between gap-2">
@@ -9778,6 +9791,7 @@ export default function App() {
 
         <TopBar
           studio={studio}
+          activePage={activePage}
           hauntedMode={hauntedMode}
           onToggleHauntedMode={handleToggleHauntedMode}
           onSelectTheme={handleSelectTheme}

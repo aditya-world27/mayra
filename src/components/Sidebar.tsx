@@ -492,21 +492,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onSelectPage(item.id);
           onCloseMobile?.();
         }}
-        className={`w-full flex items-center gap-2.5 px-2.5 ${
-          compact ? "py-2 lg:py-1" : "py-2.5 lg:py-1.5"
-        } text-xs font-medium transition-all whitespace-nowrap cursor-pointer border`}
+        className={`w-full flex items-center gap-2.5 px-3 ${
+          compact ? "py-2 lg:py-1.5" : "py-2.5 lg:py-1.5"
+        } text-xs font-medium transition-all whitespace-nowrap cursor-pointer border rounded-xl`}
         style={{
-          borderRadius: "var(--m-radius)",
           backgroundColor: isActive ? "var(--m-accent-soft)" : "transparent",
-          borderColor: isActive ? "var(--m-accent)" : "transparent",
+          borderColor: isActive ? "rgba(236, 72, 153, 0.35)" : "transparent",
           color: isActive ? "var(--m-text)" : "var(--m-muted)",
+          boxShadow: isActive ? "inset 0 1px 0 rgba(255,255,255,0.08)" : "none",
         }}
       >
         <Icon
           className="w-3.5 h-3.5 shrink-0"
           style={{ color: isActive ? "var(--m-accent)" : "var(--m-muted)" }}
         />
-        <span className="truncate">{label}</span>
+        <span className="truncate flex-1 text-left">{label}</span>
+        {isActive && (
+          <span
+            className="w-1.5 h-1.5 rounded-full shrink-0"
+            style={{ backgroundColor: "var(--m-accent)" }}
+          />
+        )}
       </button>
     );
   };
@@ -582,21 +588,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onNewChat();
               onCloseMobile?.();
             }}
-            className="w-full py-2 px-3 mayra-accent-btn font-semibold text-xs flex items-center justify-between cursor-pointer shrink-0"
+            className="w-full py-2.5 px-4 mayra-btn-primary flex items-center justify-between cursor-pointer shrink-0"
           >
-            <span className="flex items-center gap-2 whitespace-nowrap">
-              <Plus className="w-4 h-4" />
+            <span className="flex items-center gap-2 whitespace-nowrap font-semibold">
+              <Plus className="w-4 h-4 shrink-0" />
               New Chat
             </span>
-            <span className="text-[10px] bg-black/25 px-1.5 py-0.5 rounded font-mono-tabular">
-              Ctrl + N
-            </span>
+            <kbd className="text-[10px] bg-black/25 px-1.5 py-0.5 rounded-full font-mono-tabular">
+              ⌘N
+            </kbd>
           </button>
 
           {/* Sidebar Mode Switcher: Workspace Nav vs ChatGPT-Style Conversations */}
           <div
-            className="grid grid-cols-2 gap-1 p-1 rounded-lg border shrink-0"
-            style={{ borderColor: "var(--m-border)", backgroundColor: "rgba(0,0,0,0.18)" }}
+            className="mayra-seg-wrap grid grid-cols-2 gap-1 shrink-0"
             role="tablist"
             aria-label="Sidebar view mode"
           >
@@ -605,12 +610,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               role="tab"
               aria-selected={sidebarTab === "nav"}
               onClick={() => setSidebarTab("nav")}
-              className={`py-1 px-2 rounded-md text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                sidebarTab === "nav" ? "mayra-card" : "opacity-70 hover:opacity-100"
+              className={`mayra-seg-btn py-1.5 px-2 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                sidebarTab === "nav" ? "mayra-card" : "opacity-65 hover:opacity-100"
               }`}
-              style={sidebarTab === "nav" ? { color: "var(--m-accent)" } : undefined}
+              style={
+                sidebarTab === "nav"
+                  ? { color: "var(--m-text)", borderRadius: "9999px" }
+                  : undefined
+              }
             >
-              <LayoutGrid className="w-3 h-3" />
+              <LayoutGrid className="w-3 h-3" style={sidebarTab === "nav" ? { color: "var(--m-accent)" } : undefined} />
               <span>Workspace</span>
             </button>
             <button
@@ -618,15 +627,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
               role="tab"
               aria-selected={sidebarTab === "chats"}
               onClick={() => setSidebarTab("chats")}
-              className={`py-1 px-2 rounded-md text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                sidebarTab === "chats" ? "mayra-card" : "opacity-70 hover:opacity-100"
+              className={`mayra-seg-btn py-1.5 px-2 text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                sidebarTab === "chats" ? "mayra-card" : "opacity-65 hover:opacity-100"
               }`}
-              style={sidebarTab === "chats" ? { color: "var(--m-accent)" } : undefined}
+              style={
+                sidebarTab === "chats"
+                  ? { color: "var(--m-text)", borderRadius: "9999px" }
+                  : undefined
+              }
             >
-              <MessageSquare className="w-3 h-3" />
+              <MessageSquare className="w-3 h-3" style={sidebarTab === "chats" ? { color: "var(--m-accent)" } : undefined} />
               <span>Chats</span>
-              <span className="text-[10px] font-mono-tabular opacity-75">
-                ({sessions.filter((s) => !s.deletedAt).length})
+              <span className="text-[10px] font-mono-tabular opacity-70">
+                {sessions.filter((s) => !s.deletedAt).length}
               </span>
             </button>
           </div>
@@ -1246,9 +1259,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {/* Clean Profile Summary Footer */}
-        <div className="pt-2 border-t shrink-0" style={{ borderColor: "var(--m-border)" }}>
+        <div className="pt-2.5 border-t shrink-0" style={{ borderColor: "var(--m-border)" }}>
           <div
-            className="mayra-card p-2 flex items-center gap-2.5 cursor-pointer hover:opacity-95"
+            className="mayra-card mayra-card-interactive p-2.5 flex items-center gap-2.5 cursor-pointer"
+            style={{ borderRadius: "16px" }}
             onClick={() => {
               onSelectPage("profile");
               onCloseMobile?.();

@@ -26,49 +26,58 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   onOpenDrawer,
 }) => {
   return (
-    <nav
-      aria-label="Mobile Navigation"
-      className="lg:hidden grid grid-cols-5 items-center border-t pt-1 pb-safe shrink-0 z-30"
-      style={{
-        borderColor: "var(--m-border)",
-        backgroundColor: "var(--m-card)",
-      }}
-    >
-      {TABS.map((tab) => {
-        const Icon = tab.icon;
-        const active = activePage === tab.id;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => {
-              void triggerHapticTap();
-              onSelectPage(tab.id);
-            }}
-            className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 cursor-pointer transition-opacity active:scale-95 whitespace-nowrap"
-            style={{
-              color: active ? "var(--m-accent)" : "var(--m-muted)",
-            }}
-          >
-            <Icon className="w-4 h-4 shrink-0" />
-            <span className="text-[10px] font-semibold tracking-tight leading-none">
-              {tab.label}
-            </span>
-          </button>
-        );
-      })}
-      <button
-        type="button"
-        onClick={() => {
-          void triggerHapticTap();
-          onOpenDrawer();
-        }}
-        className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 cursor-pointer transition-opacity active:scale-95 whitespace-nowrap"
-        style={{ color: "var(--m-muted)" }}
+    <div className="lg:hidden px-3 pb-2 pt-1 shrink-0 z-30">
+      <nav
+        aria-label="Mobile Navigation"
+        className="mayra-panel grid grid-cols-5 items-center px-1.5 py-1.5"
+        style={{ borderRadius: "24px" }}
       >
-        <Menu className="w-4 h-4 shrink-0" />
-        <span className="text-[10px] font-semibold tracking-tight leading-none">More</span>
-      </button>
-    </nav>
+        {TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = activePage === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                void triggerHapticTap();
+                onSelectPage(tab.id);
+              }}
+              className="relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 rounded-2xl cursor-pointer transition-all active:scale-95 whitespace-nowrap"
+              style={{
+                color: active ? "var(--m-text)" : "var(--m-muted)",
+                backgroundColor: active ? "var(--m-accent-soft)" : "transparent",
+              }}
+            >
+              <Icon
+                className="w-4 h-4 shrink-0"
+                style={{ color: active ? "var(--m-accent)" : undefined }}
+              />
+              <span className="text-[10px] font-semibold tracking-tight leading-none">
+                {tab.label}
+              </span>
+              {active && (
+                <span
+                  className="absolute bottom-1 w-4 h-0.5 rounded-full"
+                  style={{ backgroundColor: "var(--m-accent)" }}
+                />
+              )}
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => {
+            void triggerHapticTap();
+            onOpenDrawer();
+          }}
+          className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 rounded-2xl cursor-pointer transition-all active:scale-95 whitespace-nowrap"
+          style={{ color: "var(--m-muted)" }}
+        >
+          <Menu className="w-4 h-4 shrink-0" />
+          <span className="text-[10px] font-semibold tracking-tight leading-none">More</span>
+        </button>
+      </nav>
+    </div>
   );
 };

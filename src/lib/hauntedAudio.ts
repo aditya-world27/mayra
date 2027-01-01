@@ -1,4 +1,5 @@
 // Web Audio API horror soundscape, activation sting, and real-time voice DSP for Ghost Mode
+import { hunterCinematicEngine } from "./hunterCinematicEngine";
 
 let ambientCtx: AudioContext | null = null;
 let ambientMasterGain: GainNode | null = null;
@@ -23,6 +24,7 @@ export function isHunterEffectsEnabled(): boolean {
 
 export function setHunterFxPausedForSpeech(paused: boolean): void {
   hunterFxPausedForSpeech = Boolean(paused);
+  hunterCinematicEngine.setDuckForSpeech(hunterFxPausedForSpeech);
   if (ambientCtx && ambientMasterGain && ambientCtx.state !== "closed") {
     try {
       // Gently duck ambient drone underneath active speech so words stay crystal clear
@@ -947,6 +949,7 @@ function stopHunterScareSchedulerOnly(): void {
  * stops ambient drone, and closes every active horror AudioContext immediately.
  */
 export function stopAllHunterEffects(): void {
+  hunterCinematicEngine.stop();
   stopHunterScareSchedulerOnly();
   hunterFxPausedForSpeech = false;
   const ctx = ambientCtx;
