@@ -11,29 +11,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: npm
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Node dependencies
-        run: npm ci
+      - name: Install dependencies (frozen bun.lock)
+        run: bun install --frozen-lockfile
 
       - name: TypeScript typecheck
-        run: npm run lint
+        run: bun run lint
 
       - name: Production build
-        run: npm run build
+        run: bun run build
 
       - name: Run TypeScript verification suites
         run: |
-          npx tsx scripts/test-audit-upgrades.ts
-          npx tsx scripts/verify-system.ts
-          npx tsx scripts/test-browser-automation.ts
+          bunx tsx scripts/test-audit-upgrades.ts
+          bunx tsx scripts/verify-system.ts
+          bunx tsx scripts/test-browser-automation.ts
+          bunx tsx scripts/test-hunter-mode.ts
+          bunx tsx scripts/test-backend-upgrade.ts
 
       - name: Compile & unit-test Python desktop helper
         run: |

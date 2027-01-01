@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "level2DefaultDecision": "confirm",
+  "emergencyStop": {
+    "active": false,
+    "reason": null,
+    "updatedAt": "2027-01-01T16:01:56.047Z"
+  },
+  "rules": {},
+  "updatedAt": "2027-01-01T16:01:56.047Z"
+}

@@ -315,18 +315,37 @@ export class TaskPlanner {
   }
 
   /**
+   * High-speed deterministic fast-path check: skips a 3.5s LLM planner call when
+   * the request is already cleanly covered by deterministic heuristic steps and
+   * does not contain ambiguous open-ended instructions.
+   */
+  static shouldSkipLlmPlanning(message: string, heuristic: ExecutionPlan): boolean {
+    const trimmed = message.trim();
+    if (!trimmed) return true;
+    // Simple 0/1-step commands with no explicit chaining connectors never need LLM decomposition
+    const hasChaining = /\b(then|after that|step by step|first|finally|aur phir|->|→)\b/i.test(trimmed);
+    if (heuristic.steps.length <= 1 && !hasChaining) return true;
+    // If heuristic already parsed 2+ concrete tool steps and prompt is concise/predictable, skip LLM round-trip
+    const hasAmbiguousReasoning =
+      /\b(analyze|compare|research|summarize|plan a trip|write a detailed|figure out|decide|strategy|debug why)\b/i.test(
+        trimmed
+      );
+    if (heuristic.steps.length >= 2 && trimmed.length <= 140 && !hasAmbiguousReasoning) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Builds a verified sequential ExecutionPlan.
-   * Runs fast heuristic analysis first; if multi-step complexity is detected and an AI key
-   * is available, optionally refines complex ambiguous steps via Gemini or Groq JSON planner.
+   * Runs fast heuristic analysis first; skips LLM planning for predictable deterministic commands,
+   * and invokes Gemini/Groq JSON planner only when open-ended multi-step reasoning is needed.
    */
   static async buildPlan(options: PlanBuildOptions): Promise<ExecutionPlan> {
     const trimmed = options.message.trim();
     const heuristic = TaskPlanner.decomposeHeuristically(trimmed);
-    const looksMultiStep =
-      heuristic.steps.length >= 2 ||
-      /\b(then|after that|step by step|first|finally|aur phir|->|→)\b/i.test(trimmed);
 
-    if (!looksMultiStep) {
+    if (TaskPlanner.shouldSkipLlmPlanning(trimmed, heuristic)) {
       return heuristic;
     }
 

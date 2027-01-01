@@ -380,8 +380,32 @@ export async function autoPairLocalDesktopToken(): Promise<string | null> {
   return null;
 }
 
+let inflightHealthCheck: Promise<DesktopBridgeSnapshot> | null = null;
+let consecutiveHealthFailures = 0;
+let nextHealthRetryAt = 0;
+const HEALTH_CONNECTED_TTL_MS = 2500;
+const HEALTH_BACKOFF_BASE_MS = 1500;
+const HEALTH_BACKOFF_MAX_MS = 15000;
+
+export function getDesktopHelperBackoffState(): {
+  consecutiveFailures: number;
+  nextRetryAt: number;
+} {
+  return {
+    consecutiveFailures: consecutiveHealthFailures,
+    nextRetryAt: nextHealthRetryAt,
+  };
+}
+
+export function resetDesktopHelperHealthCache(): void {
+  nextHealthRetryAt = 0;
+  consecutiveHealthFailures = 0;
+  inflightHealthCheck = null;
+}
+
 export async function checkDesktopHelperHealth(
-  timeoutMs = 1200
+  timeoutMs = 1200,
+  options?: { force?: boolean }
 ): Promise<DesktopBridgeSnapshot> {
   const baseUrl = readUrl();
   let token = readToken();
@@ -399,87 +423,181 @@ export async function checkDesktopHelperHealth(
     return currentSnapshot;
   }
 
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const fetchHealth = async (tok: string) => {
-      const headers: Record<string, string> = {};
-      if (tok) headers["X-Mayra-Token"] = tok;
-      return fetch(`${baseUrl}/health`, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
+  const now = Date.now();
+  if (!options?.force) {
+    if (inflightHealthCheck) return inflightHealthCheck;
+    if (
+      currentSnapshot.status === "connected" &&
+      currentSnapshot.baseUrl === baseUrl &&
+      currentSnapshot.checkedAt &&
+      now - currentSnapshot.checkedAt < HEALTH_CONNECTED_TTL_MS
+    ) {
+      return currentSnapshot;
+    }
+    if (currentSnapshot.status === "offline" && now < nextHealthRetryAt) {
+      return currentSnapshot;
+    }
+  }
+
+  const runProbe = (async (): Promise<DesktopBridgeSnapshot> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const fetchHealth = async (tok: string) => {
+        const headers: Record<string, string> = {};
+        if (tok) headers["X-Mayra-Token"] = tok;
+        return fetch(`${baseUrl}/health`, {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        });
+      };
+
+      let res = await fetchHealth(token);
+      window.clearTimeout(timer);
+
+      if (!res.ok) {
+        consecutiveHealthFailures += 1;
+        const delay = Math.min(
+          HEALTH_BACKOFF_MAX_MS,
+          HEALTH_BACKOFF_BASE_MS * Math.pow(2, Math.min(4, consecutiveHealthFailures - 1))
+        );
+        nextHealthRetryAt = Date.now() + delay;
+        updateSnapshot({
+          baseUrl,
+          token,
+          emergencyStopped: false,
+          status: "offline",
+          health: null,
+          lastError: `Helper HTTP ${res.status}`,
+          checkedAt: Date.now(),
+        });
+        return currentSnapshot;
+      }
+
+      let health = (await res.json()) as DesktopHealthInfo;
+      if ((!token || health.token_valid !== true) && !autoPairAttempted) {
+        autoPairAttempted = true;
+        const paired = await autoPairLocalDesktopToken();
+        if (paired && paired !== token) {
+          token = paired;
+          res = await fetchHealth(token);
+          if (res.ok) {
+            health = (await res.json()) as DesktopHealthInfo;
+          }
+        }
+      }
+
+      consecutiveHealthFailures = 0;
+      nextHealthRetryAt = 0;
+
+      const tokenOk = Boolean(token) && health.token_valid === true;
+      const nextStatus: DesktopHelperConnectionStatus = tokenOk
+        ? "connected"
+        : "unauthorized";
+      const lastError = !token
+        ? "Helper reachable, but Desktop Helper token is empty. Run: cat ~/.config/mayra/token"
+        : health.token_valid === false
+          ? "Token rejected by helper. Check cat ~/.config/mayra/token"
+          : null;
+
+      updateSnapshot({
+        baseUrl,
+        token,
+        emergencyStopped: false,
+        status: nextStatus,
+        health,
+        lastError,
+        checkedAt: Date.now(),
       });
-    };
-
-    let res = await fetchHealth(token);
-    window.clearTimeout(timer);
-
-    if (!res.ok) {
+      return currentSnapshot;
+    } catch (err: unknown) {
+      window.clearTimeout(timer);
+      consecutiveHealthFailures += 1;
+      const delay = Math.min(
+        HEALTH_BACKOFF_MAX_MS,
+        HEALTH_BACKOFF_BASE_MS * Math.pow(2, Math.min(4, consecutiveHealthFailures - 1))
+      );
+      nextHealthRetryAt = Date.now() + delay;
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? "Timed out connecting to 127.0.0.1:8765"
+          : err instanceof Error
+            ? err.message
+            : "Desktop helper unreachable";
       updateSnapshot({
         baseUrl,
         token,
         emergencyStopped: false,
         status: "offline",
         health: null,
-        lastError: `Helper HTTP ${res.status}`,
+        lastError: msg,
         checkedAt: Date.now(),
       });
       return currentSnapshot;
     }
+  })();
 
-    let health = (await res.json()) as DesktopHealthInfo;
-    if ((!token || health.token_valid !== true) && !autoPairAttempted) {
-      autoPairAttempted = true;
-      const paired = await autoPairLocalDesktopToken();
-      if (paired && paired !== token) {
-        token = paired;
-        res = await fetchHealth(token);
-        if (res.ok) {
-          health = (await res.json()) as DesktopHealthInfo;
-        }
-      }
+  inflightHealthCheck = runProbe;
+  try {
+    return await runProbe;
+  } finally {
+    if (inflightHealthCheck === runProbe) {
+      inflightHealthCheck = null;
     }
-
-    const tokenOk = Boolean(token) && health.token_valid === true;
-    const nextStatus: DesktopHelperConnectionStatus = tokenOk
-      ? "connected"
-      : "unauthorized";
-    const lastError = !token
-      ? "Helper reachable, but Desktop Helper token is empty. Run: cat ~/.config/mayra/token"
-      : health.token_valid === false
-        ? "Token rejected by helper. Check cat ~/.config/mayra/token"
-        : null;
-
-    updateSnapshot({
-      baseUrl,
-      token,
-      emergencyStopped: false,
-      status: nextStatus,
-      health,
-      lastError,
-      checkedAt: Date.now(),
-    });
-    return currentSnapshot;
-  } catch (err: unknown) {
-    window.clearTimeout(timer);
-    const msg =
-      err instanceof Error && err.name === "AbortError"
-        ? "Timed out connecting to 127.0.0.1:8765"
-        : err instanceof Error
-          ? err.message
-          : "Desktop helper unreachable";
-    updateSnapshot({
-      baseUrl,
-      token,
-      emergencyStopped: false,
-      status: "offline",
-      health: null,
-      lastError: msg,
-      checkedAt: Date.now(),
-    });
-    return currentSnapshot;
   }
+}
+
+export async function fetchDesktopSystemTelemetry(): Promise<{
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}> {
+  return callDesktopHelper<Record<string, unknown>>("/system/telemetry", {}, {
+    skipConfirm: true,
+    silent: true,
+    timeoutMs: 3000,
+    allowDuplicate: true,
+  });
+}
+
+export async function fetchDesktopSystemProcesses(): Promise<{
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}> {
+  return callDesktopHelper<Record<string, unknown>>("/system/processes", {}, {
+    skipConfirm: true,
+    silent: true,
+    timeoutMs: 3000,
+    allowDuplicate: true,
+  });
+}
+
+export async function fetchDesktopNetworkDiagnostics(): Promise<{
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}> {
+  return callDesktopHelper<Record<string, unknown>>("/system/network", {}, {
+    skipConfirm: true,
+    silent: true,
+    timeoutMs: 3500,
+    allowDuplicate: true,
+  });
+}
+
+export async function fetchDesktopDisplayInfo(): Promise<{
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}> {
+  return callDesktopHelper<Record<string, unknown>>("/system/display", {}, {
+    skipConfirm: true,
+    silent: true,
+    timeoutMs: 3000,
+    allowDuplicate: true,
+  });
 }
 
 function sendHelperStopSignal(source: "button" | "voice" | "hotkey"): void {
@@ -627,7 +745,8 @@ export async function resumeDesktopBridge(): Promise<DesktopBridgeSnapshot> {
     "Re-enabling Kali desktop helper connection.",
     "ok"
   );
-  return checkDesktopHelperHealth();
+  resetDesktopHelperHealthCache();
+  return checkDesktopHelperHealth(1200, { force: true });
 }
 
 function isDestructiveOrOverwriteAction(path: string, body: Record<string, unknown>): {

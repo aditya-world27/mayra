@@ -312,3 +312,26 @@ export function shouldBypassDesktopEndpointConfirm(endpoint: string, riskLevel?:
   return false;
 }
 
+export type PermissionPolicyLevel = 1 | 2 | 3;
+
+export function classifyToolPermissionLevel(toolName: string): PermissionPolicyLevel {
+  if (!toolName) return 2;
+  if (isHardDestructiveTool(toolName)) return 3;
+  const norm = toolName.toLowerCase();
+  if (
+    /restart|reboot|shutdown|poweroff|apt_|dpkg|package_|system_config|sigkill|firewall|iptables|ufw/.test(
+      norm
+    )
+  ) {
+    return 3;
+  }
+  if (SAFE_DESKTOP_INTERACTION_TOOLS.has(toolName)) return 1;
+  if (
+    /telemetry|stats|network_diagnostics|list_processes|list_displays|health|read_status|search_apps|list_windows/.test(
+      norm
+    )
+  ) {
+    return 1;
+  }
+  return 2;
+}

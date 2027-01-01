@@ -793,8 +793,23 @@ class ComputerUseEngine {
       )
       .join("\n");
 
+    const lastStep = opts.history[opts.history.length - 1];
+    const ocrLen = (opts.ocrText || "").trim().length;
+    const lastStepStalled = Boolean(
+      lastStep &&
+        (lastStep.phase === "error" ||
+          lastStep.phase === "retry" ||
+          lastStep.phase === "blocked" ||
+          (typeof lastStep.visualChangePct === "number" && lastStep.visualChangePct < 1.5))
+    );
+    // DOM/OCR-first optimization: invoke expensive visual AI ONLY when OCR/DOM context is sparse,
+    // no OCR text is available, or the previous action failed/stalled visually.
+    const needsVisualFallback = Boolean(
+      opts.frameBase64 && (ocrLen < 80 || lastStepStalled || Boolean(lastStep?.recoveryHint))
+    );
+
     let visionContext = "";
-    if (opts.frameBase64) {
+    if (needsVisualFallback && opts.frameBase64) {
       try {
         const vRes = await fetch("/api/vision/analyze", {
           method: "POST",

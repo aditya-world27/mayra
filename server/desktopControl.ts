@@ -220,14 +220,26 @@ export function resolveAllowedPath(
   return { ok: true, resolved: realResolved };
 }
 
-export function searchInstalledApplications(query: string): Array<{ name: string; exec: string; desktopFile: string }> {
+const INSTALLED_APPS_CACHE_TTL_MS = 60_000;
+let cachedDesktopApps: {
+  items: Array<{ name: string; exec: string; desktopFile: string }>;
+  expiresAt: number;
+} | null = null;
+
+export function invalidateInstalledAppsCache(): void {
+  cachedDesktopApps = null;
+}
+
+function loadInstalledAppsIndex(): Array<{ name: string; exec: string; desktopFile: string }> {
+  const now = Date.now();
+  if (cachedDesktopApps && cachedDesktopApps.expiresAt > now) {
+    return cachedDesktopApps.items;
+  }
   const dirs = [
     "/usr/share/applications",
     path.join(HOME_DIR, ".local/share/applications"),
   ];
-  const matches: Array<{ name: string; exec: string; desktopFile: string }> = [];
-  const q = query.trim().toLowerCase();
-
+  const items: Array<{ name: string; exec: string; desktopFile: string }> = [];
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
     try {
@@ -241,16 +253,27 @@ export function searchInstalledApplications(query: string): Array<{ name: string
           const appName = nameM?.[1]?.trim() || f.replace(/\.desktop$/, "");
           const execBin = (execM?.[1]?.trim() || "").split(/\s+/)[0].replace(/^"|"$/g, "");
           if (!execBin) continue;
-          if (!q || appName.toLowerCase().includes(q) || f.toLowerCase().includes(q)) {
-            matches.push({ name: appName, exec: execBin, desktopFile: full });
-            if (matches.length >= 15) return matches;
-          }
+          items.push({ name: appName, exec: execBin, desktopFile: full });
         } catch {
           // Skip unreadable .desktop
         }
       }
     } catch {
       // Skip unreadable dir
+    }
+  }
+  cachedDesktopApps = { items, expiresAt: now + INSTALLED_APPS_CACHE_TTL_MS };
+  return items;
+}
+
+export function searchInstalledApplications(query: string): Array<{ name: string; exec: string; desktopFile: string }> {
+  const all = loadInstalledAppsIndex();
+  const q = query.trim().toLowerCase();
+  const matches: Array<{ name: string; exec: string; desktopFile: string }> = [];
+  for (const item of all) {
+    if (!q || item.name.toLowerCase().includes(q) || path.basename(item.desktopFile).toLowerCase().includes(q)) {
+      matches.push(item);
+      if (matches.length >= 15) break;
     }
   }
   return matches;
@@ -771,6 +794,19 @@ export async function executeAuthorizedTerminalCommand(
 
   const trimmed = commandLine.trim();
   const classification = classifyTerminalCommand(trimmed);
+  const policyAuth = permissionManager.authorizeAction("terminal_exec", {
+    command: trimmed,
+    confirmed: options?.confirmed,
+    source: "desktopControl:terminal",
+  });
+  if (policyAuth.emergencyStopped) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: policyAuth.reason,
+      data: { risk: "blocked", emergencyStopped: true, command: trimmed },
+    };
+  }
   if (classification.risk === "blocked") {
     return {
       ok: false,
@@ -779,7 +815,7 @@ export async function executeAuthorizedTerminalCommand(
       data: { risk: "blocked", command: trimmed },
     };
   }
-  if (classification.risk === "confirm" && !options?.confirmed) {
+  if ((classification.risk === "confirm" || policyAuth.requiresConfirmation) && !options?.confirmed) {
     const terminal = await detectLinuxTerminalEmulator();
     return {
       ok: false,
@@ -787,10 +823,19 @@ export async function executeAuthorizedTerminalCommand(
       detail: `Confirmation required before executing: \`${trimmed}\`. ${classification.reason}`,
       data: {
         risk: "confirm",
+        level: policyAuth.level,
         needsConfirmation: true,
         command: trimmed,
         detectedTerminal: terminal,
       },
+    };
+  }
+  if (!policyAuth.allowed && !options?.confirmed) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: policyAuth.reason,
+      data: { risk: "blocked", level: policyAuth.level, command: trimmed },
     };
   }
 
@@ -1009,3 +1054,635 @@ export async function scopedFileOperation(params: {
     };
   }
 }
+
+// =========================================================================
+// Lightweight Kali Linux / XFCE System Telemetry, Process, Network, Display,
+// Power & Helper Supervision APIs (TTL-cached, argv-only, zero heavy deps)
+// =========================================================================
+
+export interface SystemTelemetrySnapshot {
+  collectedAt: string;
+  hostname: string;
+  platform: string;
+  release: string;
+  uptimeSec: number;
+  cpuModel: string;
+  cpuCores: number;
+  loadAvg: [number, number, number];
+  memory: { totalBytes: number; usedBytes: number; freeBytes: number; usedPct: number };
+  disk: { totalKB: number; usedKB: number; availKB: number; usePct: string; mount: string };
+  battery: Array<{ name: string; capacityPct: number | null; status: string }>;
+  temperaturesC: Array<{ zone: string; type: string; tempC: number }>;
+  nodeRssMB: number;
+  nodeHeapUsedMB: number;
+  cached: boolean;
+}
+
+const TELEMETRY_CACHE_TTL_MS = 3_000;
+let cachedTelemetry: { data: SystemTelemetrySnapshot; expiresAt: number } | null = null;
+
+function readBatteryStats(): Array<{ name: string; capacityPct: number | null; status: string }> {
+  const base = "/sys/class/power_supply";
+  if (!fs.existsSync(base)) return [];
+  const out: Array<{ name: string; capacityPct: number | null; status: string }> = [];
+  try {
+    for (const name of fs.readdirSync(base)) {
+      if (!/^(BAT|CMB|battery)/i.test(name)) continue;
+      const dir = path.join(base, name);
+      const capRaw = fs.existsSync(path.join(dir, "capacity"))
+        ? fs.readFileSync(path.join(dir, "capacity"), "utf-8").trim()
+        : "";
+      const statusRaw = fs.existsSync(path.join(dir, "status"))
+        ? fs.readFileSync(path.join(dir, "status"), "utf-8").trim()
+        : "unknown";
+      const parsedCap = capRaw && Number.isFinite(Number(capRaw)) ? Number(capRaw) : null;
+      out.push({ name, capacityPct: parsedCap, status: statusRaw });
+    }
+  } catch {
+    // Ignore restricted sysfs
+  }
+  return out;
+}
+
+function readThermalStats(): Array<{ zone: string; type: string; tempC: number }> {
+  const base = "/sys/class/thermal";
+  if (!fs.existsSync(base)) return [];
+  const out: Array<{ zone: string; type: string; tempC: number }> = [];
+  try {
+    for (const name of fs.readdirSync(base)) {
+      if (!name.startsWith("thermal_zone")) continue;
+      const dir = path.join(base, name);
+      const tempFile = path.join(dir, "temp");
+      if (!fs.existsSync(tempFile)) continue;
+      const milli = Number(fs.readFileSync(tempFile, "utf-8").trim());
+      if (!Number.isFinite(milli) || milli <= 0 || milli > 200_000) continue;
+      const typeFile = path.join(dir, "type");
+      const type = fs.existsSync(typeFile) ? fs.readFileSync(typeFile, "utf-8").trim() : name;
+      out.push({ zone: name, type, tempC: Math.round((milli / 1000) * 10) / 10 });
+      if (out.length >= 8) break;
+    }
+  } catch {
+    // Ignore restricted thermal sensors
+  }
+  return out;
+}
+
+export async function getCachedSystemTelemetry(forceRefresh = false): Promise<SystemTelemetrySnapshot> {
+  const now = Date.now();
+  if (!forceRefresh && cachedTelemetry && cachedTelemetry.expiresAt > now) {
+    return { ...cachedTelemetry.data, cached: true };
+  }
+
+  const cpus = os.cpus() || [];
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const usedMem = Math.max(0, totalMem - freeMem);
+  const load = os.loadavg();
+  const memInfo = process.memoryUsage();
+
+  let disk = { totalKB: 0, usedKB: 0, availKB: 0, usePct: "0%", mount: "/" };
+  try {
+    const { stdout } = await execFileAsync("df", ["-k", "/"], { timeout: 1500 });
+    const line = stdout.trim().split("\n")[1];
+    if (line) {
+      const parts = line.trim().split(/\s+/);
+      disk = {
+        totalKB: Number(parts[1] || 0),
+        usedKB: Number(parts[2] || 0),
+        availKB: Number(parts[3] || 0),
+        usePct: parts[4] || "0%",
+        mount: parts[5] || "/",
+      };
+    }
+  } catch {
+    // Keep zeroed disk fallback
+  }
+
+  const data: SystemTelemetrySnapshot = {
+    collectedAt: new Date().toISOString(),
+    hostname: os.hostname(),
+    platform: os.platform(),
+    release: os.release(),
+    uptimeSec: Math.round(os.uptime()),
+    cpuModel: cpus[0]?.model || "unknown",
+    cpuCores: cpus.length || 1,
+    loadAvg: [
+      Math.round((load[0] || 0) * 100) / 100,
+      Math.round((load[1] || 0) * 100) / 100,
+      Math.round((load[2] || 0) * 100) / 100,
+    ],
+    memory: {
+      totalBytes: totalMem,
+      usedBytes: usedMem,
+      freeBytes: freeMem,
+      usedPct: totalMem > 0 ? Math.round((usedMem / totalMem) * 1000) / 10 : 0,
+    },
+    disk,
+    battery: readBatteryStats(),
+    temperaturesC: readThermalStats(),
+    nodeRssMB: Math.round((memInfo.rss / (1024 * 1024)) * 10) / 10,
+    nodeHeapUsedMB: Math.round((memInfo.heapUsed / (1024 * 1024)) * 10) / 10,
+    cached: false,
+  };
+  cachedTelemetry = { data, expiresAt: Date.now() + TELEMETRY_CACHE_TTL_MS };
+  return data;
+}
+
+export interface ProcessListEntry {
+  pid: number;
+  uid: number;
+  user: string;
+  command: string;
+  cpuPct: number;
+  memPct: number;
+  elapsed: string;
+  ownedByCurrentUser: boolean;
+  isProtected: boolean;
+}
+
+const PROTECTED_PROCESS_NAMES = new Set([
+  "systemd",
+  "init",
+  "kthreadd",
+  "xorg",
+  "xfce4-session",
+  "dbus-daemon",
+  "networkmanager",
+  "sshd",
+]);
+
+export async function listProcesses(opts?: {
+  sortBy?: "cpu" | "mem" | "pid";
+  limit?: number;
+  filter?: string;
+}): Promise<DesktopResult> {
+  const sortKey = opts?.sortBy === "mem" ? "-%mem" : opts?.sortBy === "pid" ? "pid" : "-%cpu";
+  const limit = Math.max(1, Math.min(100, Math.floor(opts?.limit || 30)));
+  const filter = String(opts?.filter || "").trim().toLowerCase();
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : -1;
+
+  try {
+    const { stdout } = await execFileAsync(
+      "ps",
+      ["-eo", "pid,uid,user,comm,%cpu,%mem,etime", `--sort=${sortKey}`],
+      { timeout: 2000, maxBuffer: 256 * 1024 }
+    );
+    const lines = stdout.trim().split("\n").slice(1);
+    const items: ProcessListEntry[] = [];
+    for (const rawLine of lines) {
+      const parts = rawLine.trim().split(/\s+/);
+      if (parts.length < 7) continue;
+      const pid = Number(parts[0]);
+      const uid = Number(parts[1]);
+      const user = parts[2];
+      const command = parts[3];
+      const cpuPct = Number(parts[4]) || 0;
+      const memPct = Number(parts[5]) || 0;
+      const elapsed = parts[6];
+      if (!Number.isFinite(pid)) continue;
+      if (filter && !command.toLowerCase().includes(filter) && !String(pid).includes(filter)) continue;
+      items.push({
+        pid,
+        uid,
+        user,
+        command,
+        cpuPct,
+        memPct,
+        elapsed,
+        ownedByCurrentUser: currentUid >= 0 ? uid === currentUid : false,
+        isProtected: pid <= 2 || PROTECTED_PROCESS_NAMES.has(command.toLowerCase()),
+      });
+      if (items.length >= limit) break;
+    }
+    return {
+      ok: true,
+      status: "verified",
+      detail: `Listed ${items.length} process(es) sorted by ${sortKey}.`,
+      data: { count: items.length, processes: items },
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: "error",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function terminateProcess(opts: {
+  pid: number;
+  signal?: "SIGTERM" | "SIGKILL";
+  confirmed?: boolean;
+  userId?: number | null;
+}): Promise<DesktopResult> {
+  const pid = Math.floor(Number(opts.pid));
+  const sig: "SIGTERM" | "SIGKILL" = opts.signal === "SIGKILL" ? "SIGKILL" : "SIGTERM";
+  if (!Number.isFinite(pid) || pid <= 0) {
+    return { ok: false, status: "invalid_input", detail: "A valid positive PID is required." };
+  }
+  if (pid <= 2 || pid === process.pid) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: `Refused to terminate protected PID ${pid}.`,
+    };
+  }
+
+  // Inspect owner & name before authorization
+  let ownedByCurrentUser = false;
+  let comm = "";
+  try {
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "uid=,comm="], {
+      timeout: 1500,
+    });
+    const parts = stdout.trim().split(/\s+/);
+    if (parts.length >= 2) {
+      const uid = Number(parts[0]);
+      comm = parts[1];
+      const currentUid = typeof process.getuid === "function" ? process.getuid() : -1;
+      ownedByCurrentUser = currentUid >= 0 && uid === currentUid;
+    }
+  } catch {
+    return { ok: false, status: "invalid_input", detail: `Process PID ${pid} not found.` };
+  }
+
+  if (PROTECTED_PROCESS_NAMES.has(comm.toLowerCase()) && !opts.confirmed) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: `Process "${comm}" (PID ${pid}) is protected and requires explicit confirmation.`,
+      data: { requiresConfirmation: true, level: 3, pid, command: comm },
+    };
+  }
+
+  const auth = permissionManager.authorizeAction("process_terminate", {
+    pid,
+    signal: sig,
+    ownedByCurrentUser,
+    confirmed: opts.confirmed,
+    source: "desktopControl",
+    userId: opts.userId,
+  });
+  if (!auth.allowed) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: auth.reason,
+      data: { requiresConfirmation: auth.requiresConfirmation, level: auth.level, pid, command: comm },
+    };
+  }
+
+  try {
+    process.kill(pid, sig);
+    return {
+      ok: true,
+      status: "verified",
+      detail: `Sent ${sig} to process "${comm || "unknown"}" (PID ${pid}).`,
+      data: { pid, signal: sig, command: comm },
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: "error",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export interface NetworkDiagnosticsSnapshot {
+  collectedAt: string;
+  interfaces: Array<{ name: string; address: string; family: string; internal: boolean; mac: string }>;
+  defaultRoute: string | null;
+  dnsServers: string[];
+  internetReachable: boolean | null;
+  latencyMs: number | null;
+  cached: boolean;
+}
+
+const NETWORK_CACHE_TTL_MS = 5_000;
+let cachedNetwork: { data: NetworkDiagnosticsSnapshot; expiresAt: number } | null = null;
+
+export async function getNetworkDiagnostics(opts?: {
+  checkConnectivity?: boolean;
+  forceRefresh?: boolean;
+}): Promise<NetworkDiagnosticsSnapshot> {
+  const now = Date.now();
+  if (!opts?.forceRefresh && cachedNetwork && cachedNetwork.expiresAt > now) {
+    return { ...cachedNetwork.data, cached: true };
+  }
+
+  const nets = os.networkInterfaces();
+  const interfaces: NetworkDiagnosticsSnapshot["interfaces"] = [];
+  for (const [name, addrs] of Object.entries(nets)) {
+    for (const a of addrs || []) {
+      interfaces.push({
+        name,
+        address: a.address,
+        family: String(a.family),
+        internal: a.internal,
+        mac: a.mac || "",
+      });
+    }
+  }
+
+  let defaultRoute: string | null = null;
+  try {
+    const { stdout } = await execFileAsync("ip", ["route", "show", "default"], { timeout: 1500 });
+    defaultRoute = stdout.trim().split("\n")[0] || null;
+  } catch {
+    defaultRoute = null;
+  }
+
+  let dnsServers: string[] = [];
+  try {
+    if (fs.existsSync("/etc/resolv.conf")) {
+      dnsServers = fs
+        .readFileSync("/etc/resolv.conf", "utf-8")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith("nameserver "))
+        .map((l) => l.replace(/^nameserver\s+/, "").trim())
+        .slice(0, 6);
+    }
+  } catch {
+    dnsServers = [];
+  }
+
+  let internetReachable: boolean | null = null;
+  let latencyMs: number | null = null;
+  if (opts?.checkConnectivity) {
+    const start = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    try {
+      const resp = await fetch("https://dns.google/resolve?name=example.com&type=A", {
+        method: "GET",
+        signal: ctrl.signal,
+      });
+      internetReachable = resp.ok;
+      latencyMs = Date.now() - start;
+    } catch {
+      internetReachable = false;
+      latencyMs = null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const data: NetworkDiagnosticsSnapshot = {
+    collectedAt: new Date().toISOString(),
+    interfaces,
+    defaultRoute,
+    dnsServers,
+    internetReachable,
+    latencyMs,
+    cached: false,
+  };
+  cachedNetwork = { data, expiresAt: Date.now() + NETWORK_CACHE_TTL_MS };
+  return data;
+}
+
+export async function listDisplays(): Promise<DesktopResult> {
+  const caps = await detectOsCapabilities();
+  const backlights: Array<{ device: string; brightness: number; maxBrightness: number; percent: number }> = [];
+  const blDir = "/sys/class/backlight";
+  if (fs.existsSync(blDir)) {
+    try {
+      for (const dev of fs.readdirSync(blDir)) {
+        const curF = path.join(blDir, dev, "brightness");
+        const maxF = path.join(blDir, dev, "max_brightness");
+        if (!fs.existsSync(curF) || !fs.existsSync(maxF)) continue;
+        const cur = Number(fs.readFileSync(curF, "utf-8").trim());
+        const max = Number(fs.readFileSync(maxF, "utf-8").trim());
+        if (Number.isFinite(cur) && Number.isFinite(max) && max > 0) {
+          backlights.push({
+            device: dev,
+            brightness: cur,
+            maxBrightness: max,
+            percent: Math.round((cur / max) * 100),
+          });
+        }
+      }
+    } catch {
+      // Ignore sysfs read errors
+    }
+  }
+
+  const outputs: Array<{ name: string; connected: boolean; mode?: string }> = [];
+  if (caps.hasGuiDisplay && caps.tools["xrandr"]) {
+    try {
+      const { stdout } = await execFileAsync("xrandr", ["--query"], { timeout: 2000 });
+      for (const line of stdout.split("\n")) {
+        const m = line.match(/^(\S+)\s+(connected|disconnected)\b(?:\s+primary)?\s*(\d+x\d+\+\d+\+\d+)?/);
+        if (m) {
+          outputs.push({ name: m[1], connected: m[2] === "connected", mode: m[3] });
+        }
+      }
+    } catch {
+      // Ignore xrandr failure in headless context
+    }
+  }
+
+  return {
+    ok: true,
+    status: "verified",
+    detail: `Found ${outputs.length} display output(s) and ${backlights.length} backlight device(s).`,
+    data: { hasGuiDisplay: caps.hasGuiDisplay, outputs, backlights },
+  };
+}
+
+export async function controlDisplayBrightness(opts: {
+  percent: number;
+  confirmed?: boolean;
+  userId?: number | null;
+}): Promise<DesktopResult> {
+  const auth = permissionManager.authorizeAction("display_brightness", {
+    confirmed: opts.confirmed,
+    source: "desktopControl",
+    userId: opts.userId,
+  });
+  if (!auth.allowed) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: auth.reason,
+      data: { requiresConfirmation: auth.requiresConfirmation, level: auth.level },
+    };
+  }
+  const pct = Math.max(5, Math.min(100, Math.round(Number(opts.percent) || 80)));
+  const caps = await detectOsCapabilities();
+
+  if (caps.tools["brightnessctl"]) {
+    try {
+      await execFileAsync("brightnessctl", ["set", `${pct}%`], { timeout: 2000 });
+      return {
+        ok: true,
+        status: "verified",
+        detail: `Display brightness set to ${pct}% via brightnessctl.`,
+        data: { percent: pct, backend: "brightnessctl" },
+      };
+    } catch {
+      // Fall through to xrandr software brightness
+    }
+  }
+
+  if (caps.hasGuiDisplay && caps.tools["xrandr"]) {
+    const info = await listDisplays();
+    const outputs = (info.data?.outputs as Array<{ name: string; connected: boolean }>) || [];
+    const primary = outputs.find((o) => o.connected);
+    if (primary) {
+      const val = (pct / 100).toFixed(2);
+      try {
+        await execFileAsync("xrandr", ["--output", primary.name, "--brightness", val], { timeout: 2000 });
+        return {
+          ok: true,
+          status: "verified",
+          detail: `Software brightness on ${primary.name} set to ${pct}%.`,
+          data: { percent: pct, output: primary.name, backend: "xrandr" },
+        };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          status: "error",
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: "environment_restricted",
+    detail: "No adjustable display backlight or active X11 display found in this environment.",
+  };
+}
+
+export async function controlPowerOrSession(opts: {
+  action: "lock" | "sleep" | "restart" | "shutdown";
+  confirmed?: boolean;
+  userId?: number | null;
+}): Promise<DesktopResult> {
+  const actionMap = {
+    lock: "screen_lock",
+    sleep: "system_sleep",
+    restart: "restart",
+    shutdown: "shutdown",
+  } as const;
+  const actionKey = actionMap[opts.action];
+  if (!actionKey) {
+    return { ok: false, status: "invalid_input", detail: "Unsupported power/session action." };
+  }
+
+  // Strictly enforce Level 3 confirmation for restart/shutdown
+  const auth = permissionManager.authorizeAction(actionKey, {
+    confirmed: opts.confirmed,
+    source: "desktopControl",
+    userId: opts.userId,
+  });
+  if (!auth.allowed) {
+    return {
+      ok: false,
+      status: "permission_denied",
+      detail: auth.reason,
+      data: { requiresConfirmation: auth.requiresConfirmation, level: auth.level, action: opts.action },
+    };
+  }
+
+  const caps = await detectOsCapabilities();
+  try {
+    if (opts.action === "lock") {
+      if (caps.tools["xfce4-screensaver-command"]) {
+        await execFileAsync("xfce4-screensaver-command", ["-l"], { timeout: 2000 });
+      } else if (caps.tools["xflock4"]) {
+        await execFileAsync("xflock4", [], { timeout: 2000 });
+      } else if (caps.tools["loginctl"]) {
+        await execFileAsync("loginctl", ["lock-session"], { timeout: 2000 });
+      } else {
+        return {
+          ok: false,
+          status: "environment_restricted",
+          detail: "No screen lock utility (xfce4-screensaver-command, xflock4, loginctl) found.",
+        };
+      }
+      return { ok: true, status: "verified", detail: "Screen lock command issued." };
+    }
+
+    if (opts.action === "sleep") {
+      await execFileAsync("systemctl", ["suspend"], { timeout: 2500 });
+      return { ok: true, status: "verified", detail: "System suspend requested." };
+    }
+
+    if (opts.action === "restart") {
+      await execFileAsync("systemctl", ["reboot"], { timeout: 2500 });
+      return { ok: true, status: "verified", detail: "Confirmed system restart requested." };
+    }
+
+    await execFileAsync("systemctl", ["poweroff"], { timeout: 2500 });
+    return { ok: true, status: "verified", detail: "Confirmed system shutdown requested." };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: "error",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function getDesktopHelperServiceStatus(helperUrl = "http://127.0.0.1:8765"): Promise<{
+  reachable: boolean;
+  loopbackOnly: boolean;
+  latencyMs: number | null;
+  url: string;
+  version?: string;
+  platform?: string;
+  error?: string;
+}> {
+  const raw = String(helperUrl || "http://127.0.0.1:8765").trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { reachable: false, loopbackOnly: false, latencyMs: null, url: raw, error: "Invalid helper URL." };
+  }
+  const loopbackOnly =
+    parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  if (!loopbackOnly) {
+    return {
+      reachable: false,
+      loopbackOnly: false,
+      latencyMs: null,
+      url: raw,
+      error: "Security policy: desktop helper probes are restricted to 127.0.0.1/localhost only.",
+    };
+  }
+  const start = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
+  try {
+    const res = await fetch(`${raw}/health`, { method: "GET", signal: ctrl.signal });
+    const latencyMs = Date.now() - start;
+    if (!res.ok) {
+      return { reachable: false, loopbackOnly: true, latencyMs, url: raw, error: `HTTP ${res.status}` };
+    }
+    const body = (await res.json()) as { version?: string; platform?: string };
+    return {
+      reachable: true,
+      loopbackOnly: true,
+      latencyMs,
+      url: raw,
+      version: body.version,
+      platform: body.platform,
+    };
+  } catch (err: unknown) {
+    return {
+      reachable: false,
+      loopbackOnly: true,
+      latencyMs: null,
+      url: raw,
+      error: err instanceof Error ? err.message : "Helper unreachable",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+

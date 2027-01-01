@@ -7196,6 +7196,10 @@ ENDPOINT_TIERS: Dict[str, int] = {
     "/focus/emergency_exit": 0,
     "/repair/scan": 0,
     "/repair/run": 1,
+    "/system/telemetry": 0,
+    "/system/processes": 0,
+    "/system/network": 0,
+    "/system/display": 0,
 }
 
 FILE_TYPE_CATEGORIES: Dict[str, List[str]] = {
@@ -8789,6 +8793,236 @@ def action_files_watch_snapshot(body: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_SYS_CACHE_LOCK = threading.Lock()
+_TELEMETRY_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_NETWORK_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def action_system_telemetry(_body: Dict[str, Any]) -> Dict[str, Any]:
+    now = time.monotonic()
+    with _SYS_CACHE_LOCK:
+        if _TELEMETRY_CACHE["data"] is not None and (now - _TELEMETRY_CACHE["ts"]) < 3.0:
+            cached = dict(_TELEMETRY_CACHE["data"])
+            cached["cached"] = True
+            return cached
+
+    mem_total = 0
+    mem_avail = 0
+    try:
+        if Path("/proc/meminfo").exists():
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = int(line.split()[1]) * 1024
+    except Exception:
+        pass
+
+    uptime_sec = 0.0
+    try:
+        if Path("/proc/uptime").exists():
+            uptime_sec = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        pass
+
+    disk_total = disk_used = disk_free = 0
+    try:
+        du = shutil.disk_usage("/")
+        disk_total, disk_used, disk_free = du.total, du.used, du.free
+    except Exception:
+        pass
+
+    load_avg = [0.0, 0.0, 0.0]
+    try:
+        if hasattr(os, "getloadavg"):
+            load_avg = [round(x, 2) for x in os.getloadavg()]
+    except Exception:
+        pass
+
+    batteries: List[Dict[str, Any]] = []
+    ps_dir = Path("/sys/class/power_supply")
+    if ps_dir.exists():
+        try:
+            for item in ps_dir.iterdir():
+                if not item.name.upper().startswith(("BAT", "CMB")):
+                    continue
+                cap = None
+                if (item / "capacity").exists():
+                    try:
+                        cap = int((item / "capacity").read_text(encoding="utf-8").strip())
+                    except Exception:
+                        cap = None
+                st = (item / "status").read_text(encoding="utf-8").strip() if (item / "status").exists() else "unknown"
+                batteries.append({"name": item.name, "capacity_pct": cap, "status": st})
+        except Exception:
+            pass
+
+    temps: List[Dict[str, Any]] = []
+    th_dir = Path("/sys/class/thermal")
+    if th_dir.exists():
+        try:
+            for item in sorted(th_dir.glob("thermal_zone*"))[:8]:
+                tf = item / "temp"
+                if not tf.exists():
+                    continue
+                milli = int(tf.read_text(encoding="utf-8").strip())
+                if 0 < milli < 200000:
+                    ztype = (item / "type").read_text(encoding="utf-8").strip() if (item / "type").exists() else item.name
+                    temps.append({"zone": item.name, "type": ztype, "temp_c": round(milli / 1000.0, 1)})
+        except Exception:
+            pass
+
+    mem_used = max(0, mem_total - mem_avail) if mem_total else 0
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "platform": "windows" if IS_WINDOWS else "linux",
+        "cpu_cores": os.cpu_count() or 1,
+        "load_avg": load_avg,
+        "uptime_sec": round(uptime_sec),
+        "memory": {
+            "total_bytes": mem_total,
+            "used_bytes": mem_used,
+            "available_bytes": mem_avail,
+            "used_pct": round((mem_used / mem_total) * 100.0, 1) if mem_total else 0.0,
+        },
+        "disk": {
+            "total_bytes": disk_total,
+            "used_bytes": disk_used,
+            "free_bytes": disk_free,
+            "used_pct": round((disk_used / disk_total) * 100.0, 1) if disk_total else 0.0,
+        },
+        "battery": batteries,
+        "temperatures_c": temps,
+        "cached": False,
+    }
+    with _SYS_CACHE_LOCK:
+        _TELEMETRY_CACHE["ts"] = now
+        _TELEMETRY_CACHE["data"] = dict(payload)
+    return payload
+
+
+def action_system_processes(body: Dict[str, Any]) -> Dict[str, Any]:
+    limit = max(1, min(100, int(body.get("limit") or 30)))
+    sort_by = str(body.get("sort_by") or "cpu").lower()
+    sort_flag = "-%mem" if sort_by == "mem" else "pid" if sort_by == "pid" else "-%cpu"
+    procs: List[Dict[str, Any]] = []
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid,user,comm,%cpu,%mem", f"--sort={sort_flag}"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        for line in res.stdout.splitlines()[1 : limit + 1]:
+            parts = line.split(None, 4)
+            if len(parts) < 5:
+                continue
+            procs.append({
+                "pid": int(parts[0]),
+                "user": parts[1],
+                "command": parts[2],
+                "cpu_pct": float(parts[3]),
+                "mem_pct": float(parts[4]),
+            })
+        return {"ok": True, "count": len(procs), "processes": procs}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def action_system_network(_body: Dict[str, Any]) -> Dict[str, Any]:
+    now = time.monotonic()
+    with _SYS_CACHE_LOCK:
+        if _NETWORK_CACHE["data"] is not None and (now - _NETWORK_CACHE["ts"]) < 5.0:
+            cached = dict(_NETWORK_CACHE["data"])
+            cached["cached"] = True
+            return cached
+
+    default_route = None
+    try:
+        r = subprocess.run(
+            ["ip", "route", "show", "default"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        default_route = lines[0] if lines else None
+    except Exception:
+        default_route = None
+
+    dns: List[str] = []
+    try:
+        if Path("/etc/resolv.conf").exists():
+            for line in Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s.startswith("nameserver "):
+                    dns.append(s.split(None, 1)[1].strip())
+                    if len(dns) >= 6:
+                        break
+    except Exception:
+        pass
+
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "default_route": default_route,
+        "dns_servers": dns,
+        "cached": False,
+    }
+    with _SYS_CACHE_LOCK:
+        _NETWORK_CACHE["ts"] = now
+        _NETWORK_CACHE["data"] = dict(payload)
+    return payload
+
+
+def action_system_display(_body: Dict[str, Any]) -> Dict[str, Any]:
+    backlights: List[Dict[str, Any]] = []
+    bl_dir = Path("/sys/class/backlight")
+    if bl_dir.exists():
+        try:
+            for item in bl_dir.iterdir():
+                bf = item / "brightness"
+                mf = item / "max_brightness"
+                if bf.exists() and mf.exists():
+                    cur = int(bf.read_text(encoding="utf-8").strip())
+                    mx = int(mf.read_text(encoding="utf-8").strip())
+                    if mx > 0:
+                        backlights.append({
+                            "device": item.name,
+                            "brightness": cur,
+                            "max_brightness": mx,
+                            "percent": round((cur / mx) * 100),
+                        })
+        except Exception:
+            pass
+
+    outputs: List[Dict[str, Any]] = []
+    cfg = ensure_config()
+    if not IS_WINDOWS and gui_env(cfg).get("DISPLAY") and shutil.which("xrandr"):
+        try:
+            r = subprocess.run(
+                ["xrandr", "--query"],
+                capture_output=True,
+                text=True,
+                env=gui_env(cfg),
+                timeout=2.0,
+                check=False,
+            )
+            for line in r.stdout.splitlines():
+                m = re.match(r"^(\S+)\s+(connected|disconnected)\b(?:\s+primary)?\s*(\d+x\d+\+\d+\+\d+)?", line)
+                if m:
+                    outputs.append({
+                        "name": m.group(1),
+                        "connected": m.group(2) == "connected",
+                        "mode": m.group(3),
+                    })
+        except Exception:
+            pass
+
+    return {"ok": True, "backlights": backlights, "outputs": outputs}
+
+
 ACTION_HANDLERS = {
     "/open_app": action_open_app,
     "/search_apps": action_search_apps,
@@ -8846,6 +9080,10 @@ ACTION_HANDLERS = {
     "/focus/emergency_exit": action_focus_emergency_exit,
     "/repair/scan": action_repair_scan,
     "/repair/run": action_repair_run,
+    "/system/telemetry": action_system_telemetry,
+    "/system/processes": action_system_processes,
+    "/system/network": action_system_network,
+    "/system/display": action_system_display,
 }
 
 
@@ -9053,6 +9291,18 @@ def make_handler(
                     return
                 try:
                     res = action_list_windows({})
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            if path in ("/system/telemetry", "/system/processes", "/system/network", "/system/display"):
+                if self._check_token() is not True:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized: invalid or missing X-Mayra-Token"})
+                    return
+                try:
+                    handler = ACTION_HANDLERS[path]
+                    res = handler({})
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})

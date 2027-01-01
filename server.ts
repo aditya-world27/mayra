@@ -38,8 +38,10 @@ import {
   isDesktopToolName,
 } from "./src/lib/desktopTools.ts";
 import {
+  classifyActionPermissionLevel,
   detectOsCapabilities,
   type PermissionChecker,
+  type PermissionDecision,
   permissionManager,
   resolveUserPermissionChecker,
 } from "./server/permissions.ts";
@@ -47,11 +49,19 @@ import { analyzeScreenImageWithAi, locateElementOnScreen } from "./server/vision
 import { searchYouTubeQueue } from "./server/browserAgent.ts";
 import {
   closeApplication,
+  controlDisplayBrightness,
+  controlPowerOrSession,
   controlSystemVolumeOrMedia,
   executeAuthorizedTerminalCommand,
+  getCachedSystemTelemetry,
+  getDesktopHelperServiceStatus,
+  getNetworkDiagnostics,
+  listDisplays,
+  listProcesses,
   openInstalledApp,
   scopedFileOperation,
   searchInstalledApplications,
+  terminateProcess,
   validateAndNormalizeAllowedDirs,
 } from "./server/desktopControl.ts";
 
@@ -1521,11 +1531,177 @@ async function startServer() {
   });
 
   app.get("/api/system/capabilities", requireAuth, async (req: AuthRequest, res: Response) => {
-    const capabilities = await detectOsCapabilities();
+    const force = req.query.refresh === "1" || req.query.refresh === "true";
+    const capabilities = await detectOsCapabilities(force);
     res.json({
       ...capabilities,
       companionConnected: hasConnectedCompanion(req.dbUserId),
     });
+  });
+
+  // 3-Level Persistent Permission Policy, Audit Log & Emergency Stop (backward-compatible)
+  app.get("/api/permissions/policy", requireAuth, async (_req: AuthRequest, res: Response) => {
+    res.json({
+      ok: true,
+      policy: permissionManager.getPolicySnapshot(),
+      auditCount: permissionManager.listAuditLog(500).length,
+    });
+  });
+
+  app.post("/api/permissions/policy", requireAuth, async (req: AuthRequest, res: Response) => {
+    const { actionKey, decision, note, level2DefaultDecision } = (req.body || {}) as {
+      actionKey?: string;
+      decision?: PermissionDecision;
+      note?: string;
+      level2DefaultDecision?: PermissionDecision;
+    };
+
+    if (level2DefaultDecision) {
+      if (
+        level2DefaultDecision !== "allow" &&
+        level2DefaultDecision !== "confirm" &&
+        level2DefaultDecision !== "deny"
+      ) {
+        return res.status(400).json({ ok: false, error: "Invalid level2DefaultDecision." });
+      }
+      const policy = permissionManager.setLevel2Default(level2DefaultDecision, req.dbUserId);
+      return res.json({ ok: true, policy });
+    }
+
+    if (!actionKey || !decision || !["allow", "confirm", "deny"].includes(decision)) {
+      return res.status(400).json({
+        ok: false,
+        error: "Provide actionKey and decision (allow|confirm|deny), or level2DefaultDecision.",
+      });
+    }
+
+    const result = permissionManager.setPolicyRuleDecision(actionKey, decision, note, req.dbUserId);
+    if (!result.ok) {
+      return res.status(403).json({
+        ok: false,
+        error: result.error,
+        classification: classifyActionPermissionLevel(actionKey),
+      });
+    }
+    return res.json({ ok: true, rule: result.rule, policy: permissionManager.getPolicySnapshot() });
+  });
+
+  app.post("/api/permissions/revoke", requireAuth, async (req: AuthRequest, res: Response) => {
+    const { actionKey } = (req.body || {}) as { actionKey?: string };
+    if (!actionKey || typeof actionKey !== "string") {
+      return res.status(400).json({ ok: false, error: "actionKey is required." });
+    }
+    const result = permissionManager.revokePolicyRule(actionKey, req.dbUserId);
+    return res.json({ ...result, policy: permissionManager.getPolicySnapshot() });
+  });
+
+  app.get("/api/permissions/audit", requireAuth, async (req: AuthRequest, res: Response) => {
+    const limit = Number(req.query.limit || 100);
+    const entries = permissionManager.listAuditLog(Number.isFinite(limit) ? limit : 100);
+    res.json({ ok: true, count: entries.length, entries });
+  });
+
+  app.post("/api/permissions/emergency-stop", requireAuth, async (req: AuthRequest, res: Response) => {
+    const { active = true, reason } = (req.body || {}) as { active?: boolean; reason?: string };
+    const state = permissionManager.setEmergencyStop(Boolean(active), reason, req.dbUserId);
+    res.json({ ok: true, emergencyStop: state });
+  });
+
+  // Lightweight Kali Linux / XFCE Monitoring & Control APIs (admin or loopback-only host ops)
+  app.get("/api/system/telemetry", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for host telemetry." });
+    }
+    const force = req.query.refresh === "1" || req.query.refresh === "true";
+    const telemetry = await getCachedSystemTelemetry(force);
+    res.json({ ok: true, telemetry });
+  });
+
+  app.get("/api/system/processes", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for process list." });
+    }
+    const sortBy = req.query.sortBy === "mem" ? "mem" : req.query.sortBy === "pid" ? "pid" : "cpu";
+    const limit = Number(req.query.limit || 30);
+    const filter = typeof req.query.filter === "string" ? req.query.filter : undefined;
+    const result = await listProcesses({ sortBy, limit, filter });
+    res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  app.post("/api/system/processes/terminate", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for process control." });
+    }
+    const { pid, signal = "SIGTERM", confirmed = false } = (req.body || {}) as {
+      pid?: number;
+      signal?: "SIGTERM" | "SIGKILL";
+      confirmed?: boolean;
+    };
+    const result = await terminateProcess({
+      pid: Number(pid),
+      signal: signal === "SIGKILL" ? "SIGKILL" : "SIGTERM",
+      confirmed: Boolean(confirmed),
+      userId: req.dbUserId,
+    });
+    res.status(result.status === "permission_denied" ? 403 : result.ok ? 200 : 400).json(result);
+  });
+
+  app.get("/api/system/network", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for network diagnostics." });
+    }
+    const checkConnectivity = req.query.probe === "1" || req.query.probe === "true";
+    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+    const diagnostics = await getNetworkDiagnostics({ checkConnectivity, forceRefresh });
+    res.json({ ok: true, diagnostics });
+  });
+
+  app.get("/api/system/display", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for display info." });
+    }
+    const result = await listDisplays();
+    res.json(result);
+  });
+
+  app.post("/api/system/display/brightness", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for display control." });
+    }
+    const { percent, confirmed = false } = (req.body || {}) as { percent?: number; confirmed?: boolean };
+    const result = await controlDisplayBrightness({
+      percent: Number(percent),
+      confirmed: Boolean(confirmed),
+      userId: req.dbUserId,
+    });
+    res.status(result.status === "permission_denied" ? 403 : result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/system/power", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required for power actions." });
+    }
+    const { action, confirmed = false } = (req.body || {}) as {
+      action?: "lock" | "sleep" | "restart" | "shutdown";
+      confirmed?: boolean;
+    };
+    if (!action || !["lock", "sleep", "restart", "shutdown"].includes(action)) {
+      return res.status(400).json({ ok: false, error: "action must be lock, sleep, restart, or shutdown." });
+    }
+    const result = await controlPowerOrSession({
+      action,
+      confirmed: Boolean(confirmed),
+      userId: req.dbUserId,
+    });
+    res.status(result.status === "permission_denied" ? 403 : result.ok ? 200 : 400).json(result);
+  });
+
+  app.get("/api/system/helper-status", requireAuth, async (req: AuthRequest, res: Response) => {
+    if (req.dbUser?.role !== "admin" && !isLocalSocketRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Admin or local session required." });
+    }
+    const status = await getDesktopHelperServiceStatus(process.env.DESKTOP_AGENT_URL || "http://127.0.0.1:8765");
+    res.json({ ok: true, helper: status });
   });
 
   const isLocalSocketRequest = (req: Request): boolean => {
@@ -5807,14 +5983,35 @@ export class ErrorOverlay extends HTMLElement {}
   try {
     activePort = await listenWithPortFallback(PORT, 20);
     persistActivePort(activePort);
-    process.once("SIGINT", () => {
+    let shuttingDown = false;
+    const shutdownGracefully = (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[MAYRA] Received ${signal} — shutting down HTTP and WebSocket servers cleanly...`);
       cleanupPortFile();
-      process.exit(0);
-    });
-    process.once("SIGTERM", () => {
-      cleanupPortFile();
-      process.exit(0);
-    });
+      const forceExit = setTimeout(() => process.exit(0), 3500);
+      forceExit.unref?.();
+      for (const wss of [liveWss, companionWss, uiSyncWss]) {
+        try {
+          for (const client of wss.clients) {
+            try {
+              client.close(1001, "Server shutting down");
+            } catch {
+              // Ignore broken socket close
+            }
+          }
+          wss.close();
+        } catch {
+          // Ignore WSS close failure
+        }
+      }
+      httpServer.close(() => {
+        clearTimeout(forceExit);
+        process.exit(0);
+      });
+    };
+    process.once("SIGINT", () => shutdownGracefully("SIGINT"));
+    process.once("SIGTERM", () => shutdownGracefully("SIGTERM"));
     console.log(`MAYRA AI server listening on http://127.0.0.1:${activePort}`);
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code || "UNKNOWN";
