@@ -81,6 +81,19 @@ const SAFE_DESKTOP_INTERACTION_TOOLS = new Set<string>([
   "desktop_screen_context",
   "desktop_screen_region",
   "desktop_automation_routines",
+  "browser_open",
+  "browser_click",
+  "browser_type",
+  "browser_press",
+  "browser_scroll",
+  "browser_extract_text",
+  "browser_get_page_info",
+  "browser_get_accessibility_tree",
+  "browser_get_tabs",
+  "browser_switch_tab",
+  "browser_close_tab",
+  "browser_wait",
+  "browser_screenshot",
 ]);
 
 export function isHardDestructiveTool(toolName: string): boolean {

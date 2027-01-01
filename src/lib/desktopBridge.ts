@@ -3,6 +3,13 @@ import { ClientActionPayload } from "../types/mayra";
 import { isCapacitorAndroid, resolveApiUrl } from "./mobileRuntime";
 import { logMayraIssue } from "./mayraIssuesLog";
 import { checkAutomationAllowed } from "./permissionPrefs";
+import {
+  BROWSER_INTELLIGENCE_TOOLS,
+  BrowserIntelligenceToolName,
+  mapBrowserToolToPayload,
+} from "./browserAutomationEngine";
+
+const BROWSER_TOOL_SET = new Set<string>(BROWSER_INTELLIGENCE_TOOLS);
 
 const STORAGE_URL_KEY = "mayra_desktop_helper_url_v1";
 const STORAGE_TOKEN_KEY = "mayra_desktop_helper_token_v1";
@@ -1318,6 +1325,20 @@ export const AGENT_TOOL_TIERS: Record<string, AgentTier> = {
   desktop_click: 2,
   desktop_scroll: 1,
   desktop_browser_task: 1,
+  browser_open: 1,
+  browser_click: 1,
+  browser_type: 1,
+  browser_press: 1,
+  browser_scroll: 1,
+  browser_extract_text: 0,
+  browser_get_page_info: 0,
+  browser_get_accessibility_tree: 0,
+  browser_get_tabs: 0,
+  browser_switch_tab: 1,
+  browser_close_tab: 1,
+  browser_wait: 0,
+  browser_screenshot: 0,
+  browser_execute_task: 2,
   desktop_automation_routines: 2,
   desktop_clipboard_write: 2,
   desktop_move_path: 2,
@@ -1394,6 +1415,20 @@ const TOOL_TO_ENDPOINT: Record<string, string> = {
   desktop_click: "/mouse_click",
   desktop_scroll: "/scroll",
   desktop_browser_task: "/browser_task",
+  browser_open: "/browser_task",
+  browser_click: "/browser_task",
+  browser_type: "/browser_task",
+  browser_press: "/browser_task",
+  browser_scroll: "/browser_task",
+  browser_extract_text: "/browser_task",
+  browser_get_page_info: "/browser_task",
+  browser_get_accessibility_tree: "/browser_task",
+  browser_get_tabs: "/browser_task",
+  browser_switch_tab: "/browser_task",
+  browser_close_tab: "/browser_task",
+  browser_wait: "/browser_task",
+  browser_screenshot: "/browser_task",
+  browser_execute_task: "/browser_task",
   desktop_automation_routines: "/automation/routines",
   desktop_list_windows: "/list_windows",
   desktop_focus_window: "/focus_window",
@@ -1432,7 +1467,9 @@ export async function executeDesktopToolCall(
     };
   }
 
-  const payload: Record<string, unknown> = { ...(args || {}) };
+  const payload: Record<string, unknown> = BROWSER_TOOL_SET.has(toolName)
+    ? mapBrowserToolToPayload(toolName as BrowserIntelligenceToolName, args || {})
+    : { ...(args || {}) };
   if (agentMeta?.taskId) payload._agent_task_id = agentMeta.taskId;
   if (typeof agentMeta?.stepIndex === "number") payload._agent_step = agentMeta.stepIndex;
   if (

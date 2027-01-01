@@ -3964,6 +3964,192 @@ _OTP_PAGE_RE = re.compile(
 )
 
 _MAX_CONSECUTIVE_BROWSER_FAILURES = 3
+BROWSER_PERMISSIONS_FILE = CONFIG_DIR / "browser_permissions.json"
+
+_SENSITIVE_ORIGIN_PERMISSIONS = {
+    "camera",
+    "microphone",
+    "geolocation",
+    "clipboard-read",
+    "clipboard-write",
+    "midi",
+    "midi-sysex",
+    "notifications",
+    "payment-handler",
+    "background-sync",
+    "accessibility-events",
+    "ambient-light-sensor",
+    "accelerometer",
+    "gyroscope",
+    "magnetometer",
+}
+
+_LOW_RISK_ORIGIN_PERMISSIONS = {
+    "clipboard-sanitized-write",
+}
+
+_ALLOWED_ORIGIN_PERMISSIONS = _SENSITIVE_ORIGIN_PERMISSIONS | _LOW_RISK_ORIGIN_PERMISSIONS
+
+
+def _default_browser_permissions_policy() -> Dict[str, Any]:
+    return {
+        "allowlist_mode": "all_public",  # "all_public" | "allowlist_only"
+        "allowed_domains": [],
+        "blocked_domains": [],
+        "origin_permissions": {},  # {"https://example.com": ["notifications"]}
+    }
+
+
+def _normalize_domain(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = urllib.parse.urlparse(s).hostname or ""
+    s = s.split("/")[0].split(":")[0].strip(".").lstrip("www.")
+    if not re.match(r"^[a-z0-9.-]+$", s):
+        return ""
+    return s
+
+
+def _normalize_origin(raw: str) -> Optional[str]:
+    s = str(raw or "").strip()
+    if not s or "*" in s:
+        return None
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    safe_ok, _ = _is_safe_public_url(s)
+    if not safe_ok:
+        return None
+    port = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
+    return f"{parsed.scheme}://{parsed.hostname.lower()}{port}"
+
+
+def _load_browser_permissions_policy(policy_file: Optional[Path] = None) -> Dict[str, Any]:
+    target = policy_file or BROWSER_PERMISSIONS_FILE
+    base = _default_browser_permissions_policy()
+    if not target.exists():
+        return base
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            mode = str(loaded.get("allowlist_mode") or "all_public").strip().lower()
+            base["allowlist_mode"] = mode if mode in ("all_public", "allowlist_only") else "all_public"
+            base["allowed_domains"] = sorted({_normalize_domain(d) for d in (loaded.get("allowed_domains") or []) if _normalize_domain(d)})
+            base["blocked_domains"] = sorted({_normalize_domain(d) for d in (loaded.get("blocked_domains") or []) if _normalize_domain(d)})
+            origin_map: Dict[str, List[str]] = {}
+            raw_origins = loaded.get("origin_permissions")
+            if isinstance(raw_origins, dict):
+                for orig, perms in raw_origins.items():
+                    norm_orig = _normalize_origin(str(orig))
+                    if not norm_orig or not isinstance(perms, list):
+                        continue
+                    clean_perms = sorted({str(p).strip().lower() for p in perms if str(p).strip().lower() in _ALLOWED_ORIGIN_PERMISSIONS})
+                    if clean_perms:
+                        origin_map[norm_orig] = clean_perms
+            base["origin_permissions"] = origin_map
+    except Exception:
+        pass
+    return base
+
+
+def _save_browser_permissions_policy(policy: Dict[str, Any], policy_file: Optional[Path] = None) -> None:
+    target = policy_file or BROWSER_PERMISSIONS_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(policy, indent=2), encoding="utf-8")
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
+def _domain_matches(host: str, rule: str) -> bool:
+    h = host.lower().strip(".").lstrip("www.")
+    r = rule.lower().strip(".").lstrip("www.")
+    if not h or not r:
+        return False
+    return h == r or h.endswith("." + r)
+
+
+def _check_domain_policy(url: str, policy: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+    if not url or url == "about:blank":
+        return True, ""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False, "Invalid URL hostname."
+    pol = policy if policy is not None else _load_browser_permissions_policy()
+    for blocked in pol.get("blocked_domains") or []:
+        if _domain_matches(host, blocked):
+            return False, f"Domain '{host}' is blocked by browser access policy."
+    if pol.get("allowlist_mode") == "allowlist_only":
+        allowed = pol.get("allowed_domains") or []
+        if not any(_domain_matches(host, dom) for dom in allowed):
+            return False, f"Domain '{host}' is not in the configured browser allowlist."
+    return True, ""
+
+
+def _is_closed_browser_error(exc: BaseException) -> bool:
+    msg = str(exc or "").lower()
+    return any(
+        needle in msg
+        for needle in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "context has been closed",
+            "target closed",
+            "page has been closed",
+            "connection closed",
+        )
+    )
+
+
+def _readable_browser_activity(action: str, body: Dict[str, Any], phase: str = "start") -> str:
+    url = str(body.get("url") or "").strip()
+    query = str(body.get("query") or "").strip()
+    target = str(body.get("selector_or_text") or body.get("selector") or body.get("target") or "").strip()
+    host = urllib.parse.urlparse(url).hostname if url else ""
+    site_label = (host or url or "page").replace("www.", "")
+    if phase == "done":
+        if action in ("search", "search_site"):
+            return f"Myra: Search completed."
+        if action == "open_url":
+            return f"Myra: Opened {site_label}."
+        if action in ("click", "click_text", "click_element", "dblclick"):
+            return f"Myra: Clicked '{target[:48] or 'element'}'."
+        if action in ("fill", "type"):
+            return "Myra: Entered text successfully."
+        if action == "press":
+            return f"Myra: Pressed {str(body.get('key') or 'key')}."
+        if action == "scroll":
+            return f"Myra: Scrolled {str(body.get('direction') or 'down')}."
+        if action == "extract_text":
+            return "Myra: Extracted page text."
+        if action == "accessibility_tree":
+            return "Myra: Read page accessibility structure."
+        if action == "get_page_info":
+            return "Myra: Inspected page state."
+        if action == "reconnect":
+            return "Myra: Browser reconnected cleanly."
+        if action == "set_mode":
+            return f"Myra: Switched browser to {'headless' if body.get('headless') else 'headed'} mode."
+        return f"Myra: Completed {action}."
+    if action == "open_url":
+        return f"Myra: Opening {site_label}."
+    if action in ("search", "search_site"):
+        return f"Myra: Searching for '{query[:48]}'." if query else "Myra: Finding the search field."
+    if action in ("click", "click_text", "click_element"):
+        return f"Myra: Locating '{target[:48] or 'element'}'."
+    if action in ("fill", "type"):
+        return f"Myra: Entering text into '{target[:40] or 'field'}'."
+    if action == "scroll":
+        return f"Myra: Scrolling {str(body.get('direction') or 'down')}."
+    if action == "wait":
+        return "Myra: Waiting for page state."
+    if action == "reconnect":
+        return "Myra: Reconnecting persistent browser session."
+    return f"Myra: Running {action}."
 
 
 class _PlaywrightBrowserSession:
@@ -3975,8 +4161,14 @@ class _PlaywrightBrowserSession:
     daemon worker thread through a FIFO queue.
     """
 
-    def __init__(self, profile_dir: Optional[Path] = None, playwright_factory: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        profile_dir: Optional[Path] = None,
+        playwright_factory: Optional[Any] = None,
+        permissions_file: Optional[Path] = None,
+    ) -> None:
         self._profile_dir: Path = Path(profile_dir) if profile_dir is not None else BROWSER_PROFILE_DIR
+        self._permissions_file: Path = Path(permissions_file) if permissions_file is not None else BROWSER_PERMISSIONS_FILE
         self._playwright_factory: Optional[Any] = playwright_factory
         self._start_lock = threading.Lock()
         self._queue: "queue.Queue[Optional[Tuple[Any, Future[Any]]]]" = queue.Queue()
@@ -3996,6 +4188,82 @@ class _PlaywrightBrowserSession:
         self._last_action_observe_id: int = -1
         self._consecutive_failures: int = 0
         self._last_failure_reason: str = ""
+        # Upgrade state: activity log, metrics, connection state & popup tracking
+        self._activity_log: List[Dict[str, Any]] = []
+        self._log_lock = threading.Lock()
+        self._dom_action_count: int = 0
+        self._screenshot_count: int = 0
+        self._total_dom_latency_ms: int = 0
+        self._connection_state: str = "disconnected"
+        self._paused: bool = False
+        self._popup_urls: List[str] = []
+
+    def log_activity(
+        self,
+        action: str,
+        message: str,
+        ok: bool = True,
+        elapsed_ms: int = 0,
+        strategy: str = "",
+        is_screenshot: bool = False,
+    ) -> None:
+        safe_msg = str(message or "")[:240]
+        entry: Dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "action": str(action or ""),
+            "message": safe_msg,
+            "ok": bool(ok),
+            "elapsed_ms": max(0, int(elapsed_ms or 0)),
+        }
+        if strategy:
+            entry["strategy"] = str(strategy)[:80]
+        with self._log_lock:
+            self._activity_log.append(entry)
+            if len(self._activity_log) > 60:
+                self._activity_log = self._activity_log[-60:]
+            if is_screenshot:
+                self._screenshot_count += 1
+            elif elapsed_ms >= 0 and action not in ("status", "get_activity_log", "get_permissions"):
+                self._dom_action_count += 1
+                self._total_dom_latency_ms += max(0, int(elapsed_ms))
+
+    def get_activity_log(self, limit: int = 25) -> List[Dict[str, Any]]:
+        with self._log_lock:
+            return list(self._activity_log[-max(1, min(60, int(limit))):])
+
+    def _apply_saved_permissions_on_worker(self) -> None:
+        if self._context is None or not hasattr(self._context, "grant_permissions"):
+            return
+        pol = _load_browser_permissions_policy(self._permissions_file)
+        origin_map = pol.get("origin_permissions") or {}
+        for origin, perms in origin_map.items():
+            if not origin or "*" in origin or not perms:
+                continue
+            try:
+                self._context.grant_permissions(list(perms), origin=origin)
+            except Exception:
+                # Some Chromium versions reject unsupported permission names gracefully.
+                continue
+
+    def _attach_popup_listener_on_worker(self) -> None:
+        if self._context is None or not hasattr(self._context, "on"):
+            return
+        try:
+            def _on_new_page(new_page: Any) -> None:
+                try:
+                    pages = list(self._context.pages)
+                    if new_page in pages:
+                        self._active_index = pages.index(new_page)
+                    p_url = str(getattr(new_page, "url", "") or "")
+                    if p_url:
+                        self._popup_urls.append(p_url)
+                        self._popup_urls = self._popup_urls[-20:]
+                    self.log_activity("new_tab", f"Myra: Detected new tab/popup ({p_url or 'about:blank'}).", ok=True, elapsed_ms=0)
+                except Exception:
+                    pass
+            self._context.on("page", _on_new_page)
+        except Exception:
+            pass
 
     def is_available(self) -> bool:
         if self._playwright_factory is not None:
@@ -4109,8 +4377,11 @@ class _PlaywrightBrowserSession:
             self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
             self._current_headless = use_headless
             self._active_index = 0
+            self._connection_state = "connected"
             # Invalidate old DOM snapshot ids because context restarted
             self._observed_elements = {}
+            self._attach_popup_listener_on_worker()
+            self._apply_saved_permissions_on_worker()
 
         pages = list(self._context.pages)
         if not pages:
@@ -4118,6 +4389,7 @@ class _PlaywrightBrowserSession:
             self._active_index = 0
         if self._active_index >= len(pages):
             self._active_index = len(pages) - 1
+        self._connection_state = "connected"
         return pages[self._active_index], pages
 
     def _close_on_worker(self) -> None:
@@ -4135,6 +4407,30 @@ class _PlaywrightBrowserSession:
             self._pw = None
         self._current_headless = None
         self._observed_elements = {}
+        self._connection_state = "disconnected"
+
+    def _reconnect_on_worker(self, headless: Optional[bool] = None) -> Dict[str, Any]:
+        target_headless = self._current_headless if headless is None else bool(headless)
+        if target_headless is None:
+            target_headless = False
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        self._observed_elements = {}
+        self._consecutive_failures = 0
+        self._last_failure_reason = ""
+        page, pages = self._ensure_open(headless=target_headless)
+        return {
+            "ok": True,
+            "reconnected": True,
+            "headless": bool(self._current_headless),
+            "url": getattr(page, "url", "about:blank"),
+            "tab_count": len(pages),
+            "profile_dir": str(self._profile_dir),
+        }
 
     def close(self, timeout: float = 10.0) -> None:
         """Cleanly closes the persistent context (flushing logins) and stops the worker thread."""
@@ -4142,6 +4438,7 @@ class _PlaywrightBrowserSession:
             worker = self._worker_thread
             if worker is None or not worker.is_alive():
                 self._worker_thread = None
+                self._connection_state = "disconnected"
                 return
         if self._worker_thread_id is not None and threading.get_ident() == self._worker_thread_id:
             self._close_on_worker()
@@ -4151,20 +4448,45 @@ class _PlaywrightBrowserSession:
         with self._start_lock:
             if not worker.is_alive():
                 self._worker_thread = None
+        self._connection_state = "disconnected"
 
     def status(self) -> Dict[str, Any]:
+        ctx_open = self._context_is_alive()
+        tab_count = 0
+        if ctx_open and self._context is not None:
+            try:
+                tab_count = len(self._context.pages)
+            except Exception:
+                tab_count = 0
+        with self._log_lock:
+            avg_ms = (
+                int(round(self._total_dom_latency_ms / self._dom_action_count))
+                if self._dom_action_count > 0
+                else 0
+            )
+            dom_actions = self._dom_action_count
+            shots = self._screenshot_count
+            recent_log = list(self._activity_log[-20:])
         return {
             "available": self.is_available(),
             "worker_alive": bool(self._worker_thread is not None and self._worker_thread.is_alive()),
             "worker_thread_name": self._worker_thread.name if self._worker_thread else "",
             "worker_thread_id": self._worker_thread_id,
-            "context_open": self._context_is_alive(),
+            "context_open": ctx_open,
+            "connection_state": self._connection_state if ctx_open else "disconnected",
             "headless": self._current_headless,
+            "tab_count": tab_count,
+            "paused": self._paused,
             "profile_dir": str(self._profile_dir),
             "observe_id": self._observe_seq,
             "observed_count": len(self._observed_elements),
             "consecutive_failures": self._consecutive_failures,
             "last_failure_reason": self._last_failure_reason,
+            "total_dom_actions": dom_actions,
+            "total_screenshots": shots,
+            "avg_latency_ms": avg_ms,
+            "recent_activity": recent_log,
+            "popup_urls": list(self._popup_urls[-10:]),
         }
 
 
@@ -4374,11 +4696,11 @@ def _playwright_act_on_worker(
         op = "type"
     elif op in ("enter", "return"):
         op = "press_enter"
-    if op not in ("click", "type", "select", "scroll", "press_enter"):
+    if op not in ("click", "dblclick", "type", "select", "scroll", "press_enter", "press", "hover", "check", "uncheck"):
         return {
             "ok": False,
             "action": "act",
-            "error": "act 'op' must be one of: click, type, select, scroll, press_enter",
+            "error": "act 'op' must be one of: click, dblclick, type, select, scroll, press, press_enter, hover, check, uncheck",
         }
 
     if body.get("reset_failures"):
@@ -4414,7 +4736,7 @@ def _playwright_act_on_worker(
     delta_y = int(body.get("delta_y") or (600 if direction == "down" else -600 if direction == "up" else 0))
 
     # Require observe before targeting any element by number
-    if op in ("click", "type", "select") and target_index is None:
+    if op in ("click", "dblclick", "type", "select", "hover", "check", "uncheck") and target_index is None:
         return {"ok": False, "action": "act", "error": f"'{op}' requires an element 'index' from the latest 'observe'."}
 
     if session._observe_seq == 0:
@@ -4526,6 +4848,12 @@ def _playwright_act_on_worker(
                 page.mouse.wheel(0, delta_y)
             if not fast_mode:
                 page.wait_for_timeout(120)
+        elif op == "press":
+            key = str(body.get("key") or input_text or "Enter").strip()
+            if element_meta is not None:
+                loc = page.locator(element_meta["selector"]).first
+                loc.focus(timeout=min(timeout_ms, 6000))
+            page.keyboard.press(key)
         elif op == "press_enter":
             if element_meta is not None:
                 loc = page.locator(element_meta["selector"]).first
@@ -4542,6 +4870,34 @@ def _playwright_act_on_worker(
             loc.click(timeout=min(timeout_ms, 6000))
             if not fast_mode:
                 page.wait_for_timeout(120)
+        elif op == "dblclick" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
+            loc.dblclick(timeout=min(timeout_ms, 6000))
+        elif op == "hover" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
+            loc.hover(timeout=min(timeout_ms, 6000))
+        elif op == "check" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
+            loc.check(timeout=min(timeout_ms, 6000))
+        elif op == "uncheck" and element_meta is not None:
+            loc = page.locator(element_meta["selector"]).first
+            try:
+                loc.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
+            loc.uncheck(timeout=min(timeout_ms, 6000))
         elif op == "type" and element_meta is not None:
             loc = page.locator(element_meta["selector"]).first
             try:
@@ -4797,30 +5153,69 @@ def _playwright_search_site_on_worker(
 
 
 def _playwright_resolve_locator(page: Any, target: str, role: str = "") -> Tuple[Any, str]:
-    """Tries semantic & resilient Playwright locators in priority order."""
+    """7-layer element detection priority (DOM/accessibility first; visual only as fallback):
+    1. Accessibility roles & accessible names
+    2. Labels & placeholders
+    3. Text-based locators
+    4. Stable IDs (#id)
+    5. CSS selectors
+    6. XPath (last DOM resort)
+    7. Returns (None, 'visual_fallback') when no visible/enabled DOM match exists.
+    """
     t = (target or "").strip()
+    if not t:
+        return None, "visual_fallback"
+
     candidates: List[Tuple[str, Any]] = []
-    if role and t:
+    # 1. Accessibility role & accessible name
+    if role:
         candidates.append((f"role:{role}[name={t}]", lambda: page.get_by_role(role, name=t)))
-    if t.startswith(("#", ".", "[", "input", "button", "a[", "textarea", "select", "form")):
+    else:
+        for r in ("button", "link", "searchbox", "textbox", "combobox", "checkbox", "radio", "tab"):
+            candidates.append((f"role:{r}[name={t}]", lambda r_name=r: page.get_by_role(r_name, name=t)))
+    # 2. Labels & placeholders
+    candidates.append((f"label:{t}", lambda: page.get_by_label(t, exact=False)))
+    candidates.append((f"placeholder:{t}", lambda: page.get_by_placeholder(t, exact=False)))
+    # 3. Text-based locator
+    if not t.startswith(("#", ".", "[", "//", "xpath=")):
+        candidates.append((f"text:{t}", lambda: page.get_by_text(t, exact=False)))
+    # 4. Stable ID
+    if t.startswith("#") and " " not in t:
+        candidates.append((f"id:{t}", lambda: page.locator(t)))
+    elif re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,60}$", t):
+        candidates.append((f"id:#{t}", lambda: page.locator(f"#{t}")))
+    # 5. CSS selector
+    if t.startswith(("#", ".", "[", "input", "button", "a[", "textarea", "select", "form", "div", "span")):
         candidates.append((f"css:{t}", lambda: page.locator(t)))
-    candidates.extend([
-        (f"label:{t}", lambda: page.get_by_label(t, exact=False)),
-        (f"placeholder:{t}", lambda: page.get_by_placeholder(t, exact=False)),
-        (f"role:button[{t}]", lambda: page.get_by_role("button", name=t)),
-        (f"role:link[{t}]", lambda: page.get_by_role("link", name=t)),
-        (f"role:textbox[{t}]", lambda: page.get_by_role("textbox", name=t)),
-        (f"text:{t}", lambda: page.get_by_text(t, exact=False)),
-        (f"css:{t}", lambda: page.locator(t)),
-    ])
+    elif not t.startswith(("//", "xpath=", "(")):
+        candidates.append((f"css:{t}", lambda: page.locator(t)))
+    # 6. XPath (last resort)
+    if t.startswith(("xpath=", "//", "(//")):
+        xp = t if t.startswith("xpath=") else f"xpath={t}"
+        candidates.append((f"xpath:{t}", lambda: page.locator(xp)))
+
     for strategy, fn in candidates:
         try:
             loc = fn().first
-            if loc.count() > 0:
-                return loc, strategy
+            if loc.count() <= 0:
+                continue
+            if hasattr(loc, "is_visible"):
+                try:
+                    if not loc.is_visible():
+                        continue
+                except Exception:
+                    pass
+            if hasattr(loc, "is_enabled"):
+                try:
+                    if not loc.is_enabled():
+                        continue
+                except Exception:
+                    pass
+            return loc, strategy
         except Exception:
             continue
-    return page.locator(t).first, f"css_fallback:{t}"
+    # 7. Signal screenshot/visual recognition fallback explicitly
+    return None, "visual_fallback"
 
 
 def _check_browser_security_guard(
@@ -4848,8 +5243,11 @@ def _check_browser_security_guard(
         safe_ok, safe_err = _is_safe_public_url(url)
         if not safe_ok:
             return {"ok": False, "security_blocked": True, "error": safe_err}
+        dom_ok, dom_err = _check_domain_policy(url, _load_browser_permissions_policy(BROWSER_SESSION._permissions_file))
+        if not dom_ok:
+            return {"ok": False, "security_blocked": True, "error": dom_err}
 
-    if action == "fill" and _SENSITIVE_FIELD_RE.search(selector_or_text):
+    if action in ("fill", "type") and _SENSITIVE_FIELD_RE.search(selector_or_text):
         return {
             "ok": False,
             "security_blocked": True,
@@ -4857,7 +5255,7 @@ def _check_browser_security_guard(
         }
 
     is_sensitive_action = action in ("submit_form", "upload_file", "download_file") or (
-        action in ("click_text", "click_element", "submit_form")
+        action in ("click_text", "click_element", "click", "dblclick", "submit_form")
         and bool(_SENSITIVE_ACTION_ELEMENT_RE.search(selector_or_text))
     ) or bool(
         re.search(r"\b(pay|checkout|purchase|order|delete account|confirm payment|transfer money|send money|add to cart|buy now)\b", f"{action} {selector_or_text}".lower())
@@ -4876,19 +5274,139 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
     url = str(body.get("url") or "").strip()
     query = str(body.get("query") or "").strip()
     engine = str(body.get("engine") or "google").strip().lower()
-    selector_or_text = str(body.get("selector_or_text") or body.get("selector") or "").strip()
-    input_text = str(body.get("input_text") or body.get("text") or "").strip()
+    selector_or_text = str(body.get("selector_or_text") or body.get("selector") or body.get("target") or "").strip()
+    input_text = str(body.get("input_text") if body.get("input_text") is not None else (body.get("text") or "")).strip()
     timeout_ms = max(3000, min(30000, int(body.get("timeout_ms") or 15000)))
     # Show the browser window (not headless) by default for user tasks, including read_page.
     headless = body.get("headless") is True
     worker_timeout = max(15.0, (timeout_ms / 1000.0) + 15.0)
 
     if action == "status":
-        return {"ok": True, "action": "status", **BROWSER_SESSION.status()}
+        return {"ok": True, "action": "status", **BROWSER_SESSION.status(), "permissions_policy": _load_browser_permissions_policy(BROWSER_SESSION._permissions_file)}
+
+    if action == "get_activity_log":
+        limit = int(body.get("limit") or 25)
+        return {"ok": True, "action": "get_activity_log", "activity_log": BROWSER_SESSION.get_activity_log(limit)}
+
+    if action == "pause":
+        BROWSER_SESSION._paused = True
+        BROWSER_SESSION.log_activity("pause", "Myra: Browser automation paused.", ok=True, elapsed_ms=0)
+        return {"ok": True, "action": "pause", "paused": True}
+
+    if action == "resume":
+        BROWSER_SESSION._paused = False
+        BROWSER_SESSION.log_activity("resume", "Myra: Browser automation resumed.", ok=True, elapsed_ms=0)
+        return {"ok": True, "action": "resume", "paused": False}
+
+    if action == "stop":
+        BROWSER_SESSION._paused = False
+        BROWSER_SESSION._connection_state = "disconnected"
+        BROWSER_SESSION.log_activity("stop", "Myra: Browser automation stopped by user.", ok=True, elapsed_ms=0)
+        return {"ok": True, "action": "stop", "stopped": True}
+
+    if action == "get_permissions":
+        return {
+            "ok": True,
+            "action": "get_permissions",
+            "policy": _load_browser_permissions_policy(BROWSER_SESSION._permissions_file),
+            "sensitive_permissions": sorted(_SENSITIVE_ORIGIN_PERMISSIONS),
+            "low_risk_permissions": sorted(_LOW_RISK_ORIGIN_PERMISSIONS),
+        }
+
+    if action == "set_policy":
+        pol = _load_browser_permissions_policy(BROWSER_SESSION._permissions_file)
+        if "allowlist_mode" in body:
+            mode = str(body.get("allowlist_mode") or "all_public").strip().lower()
+            if mode not in ("all_public", "allowlist_only"):
+                return {"ok": False, "action": "set_policy", "error": "allowlist_mode must be 'all_public' or 'allowlist_only'"}
+            pol["allowlist_mode"] = mode
+        if isinstance(body.get("allowed_domains"), list):
+            pol["allowed_domains"] = sorted({_normalize_domain(str(d)) for d in body["allowed_domains"] if _normalize_domain(str(d))})
+        if isinstance(body.get("blocked_domains"), list):
+            pol["blocked_domains"] = sorted({_normalize_domain(str(d)) for d in body["blocked_domains"] if _normalize_domain(str(d))})
+        _save_browser_permissions_policy(pol, BROWSER_SESSION._permissions_file)
+        return {"ok": True, "action": "set_policy", "policy": pol}
+
+    if action == "grant_origin_permission":
+        raw_origin = str(body.get("origin") or url or "").strip()
+        origin = _normalize_origin(raw_origin)
+        if not origin:
+            return {
+                "ok": False,
+                "action": "grant_origin_permission",
+                "security_blocked": True,
+                "error": "A specific public http(s) origin is required. Wildcards ('*') and private hosts are never allowed.",
+            }
+        raw_perms = body.get("permissions")
+        if isinstance(raw_perms, str):
+            raw_perms = [raw_perms]
+        if not isinstance(raw_perms, list) or not raw_perms:
+            return {"ok": False, "action": "grant_origin_permission", "error": "permissions list is required."}
+        clean_perms = sorted({str(p).strip().lower() for p in raw_perms if str(p).strip().lower() in _ALLOWED_ORIGIN_PERMISSIONS})
+        if not clean_perms:
+            return {"ok": False, "action": "grant_origin_permission", "error": f"No supported permission names provided. Allowed: {sorted(_ALLOWED_ORIGIN_PERMISSIONS)}"}
+        sensitive_req = [p for p in clean_perms if p in _SENSITIVE_ORIGIN_PERMISSIONS]
+        if sensitive_req and not bool(body.get("user_approved", False)):
+            return {
+                "ok": False,
+                "action": "grant_origin_permission",
+                "needs_confirmation": True,
+                "sensitive_permissions": sensitive_req,
+                "error": f"Sensitive browser permission(s) ({', '.join(sensitive_req)}) require explicit user_approved=true authorization.",
+            }
+        pol = _load_browser_permissions_policy(BROWSER_SESSION._permissions_file)
+        existing = set(pol.get("origin_permissions", {}).get(origin) or [])
+        pol.setdefault("origin_permissions", {})[origin] = sorted(existing | set(clean_perms))
+        _save_browser_permissions_policy(pol, BROWSER_SESSION._permissions_file)
+        if BROWSER_SESSION._context_is_alive():
+            try:
+                BROWSER_SESSION.run(lambda s: s._apply_saved_permissions_on_worker(), timeout=10.0)
+            except Exception:
+                pass
+        return {"ok": True, "action": "grant_origin_permission", "origin": origin, "granted": clean_perms, "policy": pol}
+
+    if action == "revoke_origin_permission":
+        origin = _normalize_origin(str(body.get("origin") or url or "").strip())
+        if not origin:
+            return {"ok": False, "action": "revoke_origin_permission", "error": "Valid origin is required."}
+        pol = _load_browser_permissions_policy(BROWSER_SESSION._permissions_file)
+        raw_perms = body.get("permissions")
+        if raw_perms:
+            drop = {str(p).strip().lower() for p in (raw_perms if isinstance(raw_perms, list) else [raw_perms])}
+            kept = [p for p in (pol.get("origin_permissions", {}).get(origin) or []) if p not in drop]
+            if kept:
+                pol["origin_permissions"][origin] = kept
+            else:
+                pol.get("origin_permissions", {}).pop(origin, None)
+        else:
+            pol.get("origin_permissions", {}).pop(origin, None)
+        _save_browser_permissions_policy(pol, BROWSER_SESSION._permissions_file)
+        return {"ok": True, "action": "revoke_origin_permission", "origin": origin, "policy": pol}
+
+    if action == "clear_origin_permissions":
+        pol = _load_browser_permissions_policy(BROWSER_SESSION._permissions_file)
+        pol["origin_permissions"] = {}
+        _save_browser_permissions_policy(pol, BROWSER_SESSION._permissions_file)
+        if BROWSER_SESSION._context_is_alive():
+            try:
+                BROWSER_SESSION.run(lambda s: s._context.clear_permissions() if hasattr(s._context, "clear_permissions") else None, timeout=10.0)
+            except Exception:
+                pass
+        return {"ok": True, "action": "clear_origin_permissions", "policy": pol}
 
     if action == "close":
         BROWSER_SESSION.close()
         return {"ok": True, "action": "close", "closed": True, "profile_dir": str(BROWSER_SESSION._profile_dir)}
+
+    if action in ("reconnect", "set_mode"):
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": action, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            target_hl = headless if action == "set_mode" or ("headless" in body) else None
+            res = BROWSER_SESSION.run(lambda s: s._reconnect_on_worker(headless=target_hl), timeout=worker_timeout)
+            return {"action": action, "engine": "playwright", **res}
+        except Exception as exc:
+            return {"ok": False, "action": action, "engine": "playwright", "error": f"Playwright {action} failed: {exc}"}
 
     guard_err = _check_browser_security_guard(action, url, selector_or_text, input_text, body)
     if guard_err is not None:
@@ -5290,7 +5808,10 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
                         "active_index": s._active_index,
                         "tabs": [{"index": i, "url": p.url, "title": p.title()} for i, p in enumerate(pages)],
                     }
-                idx = int(body.get("tab_index") if body.get("tab_index") is not None else 0)
+                raw_idx = body.get("tab_index")
+                if raw_idx is None:
+                    raw_idx = body.get("tab_id")
+                idx = int(raw_idx if raw_idx is not None else 0)
                 if idx < 0 or idx >= len(pages):
                     return {"ok": False, "error": f"Invalid tab_index {idx}; open tabs: 0..{len(pages) - 1}"}
                 if action == "switch_tab":
@@ -5309,7 +5830,14 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
 
     if action == "scroll":
         direction = str(body.get("direction") or "down").lower()
-        delta_y = int(body.get("delta_y") or (600 if direction == "down" else -600 if direction == "up" else 0))
+        raw_amount = body.get("delta_y")
+        if raw_amount is None:
+            raw_amount = body.get("amount")
+        mag = abs(int(raw_amount)) if raw_amount is not None else 600
+        if raw_amount is not None and int(raw_amount) < 0:
+            delta_y = int(raw_amount)
+        else:
+            delta_y = mag if direction == "down" else -mag if direction == "up" else 0
         if not BROWSER_SESSION.is_available():
             return {"ok": False, "action": "scroll", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
         try:
@@ -5397,7 +5925,180 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as exc:
             return {"ok": False, "action": "upload_file", "engine": "playwright", "error": f"Playwright upload_file failed: {exc}"}
 
-    if action in ("click_text", "click_element", "fill", "select_option", "submit_form"):
+    if action == "get_page_info":
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "get_page_info", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_info(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, pages = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                info = page.evaluate("""() => ({
+                  url: location.href || '',
+                  title: document.title || '',
+                  ready_state: document.readyState || '',
+                  scroll_y: Math.round(window.scrollY || 0),
+                  scroll_height: Math.round((document.body && document.body.scrollHeight) || 0),
+                  viewport_width: window.innerWidth || 0,
+                  viewport_height: window.innerHeight || 0,
+                  forms_count: document.querySelectorAll('form').length,
+                  inputs_count: document.querySelectorAll('input:not([type=hidden]),textarea,select').length,
+                  buttons_count: document.querySelectorAll('button,[role=button],input[type=submit]').length,
+                  links_count: document.querySelectorAll('a[href]').length,
+                })""")
+                try:
+                    sample = (page.inner_text("body") or "")[:4000]
+                except Exception:
+                    sample = ""
+                cap, otp = _detect_challenge_flags(str(info.get("title") or ""), sample)
+                return {
+                    "ok": True,
+                    "action": "get_page_info",
+                    "engine": "playwright",
+                    "active_tab_index": s._active_index,
+                    "tab_count": len(pages),
+                    "headless": bool(s._current_headless),
+                    "captcha_detected": cap,
+                    "otp_detected": otp,
+                    "profile_dir": str(s._profile_dir),
+                    **info,
+                }
+            return BROWSER_SESSION.run(_do_info, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "get_page_info", "engine": "playwright", "error": f"Playwright get_page_info failed: {exc}"}
+
+    if action == "extract_text":
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "extract_text", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_extract(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                target_sel = selector_or_text or "body"
+                if selector_or_text:
+                    loc, strat = _playwright_resolve_locator(page, selector_or_text)
+                    if loc is None:
+                        return {"ok": False, "action": "extract_text", "engine": "playwright", "selector": selector_or_text, "error": f"No visible element found for '{selector_or_text}'."}
+                    extracted = str(loc.inner_text(timeout=min(timeout_ms, 8000)) or "")[:12000]
+                else:
+                    strat = "body"
+                    extracted = str(page.inner_text("body") or "")[:12000]
+                return _wrap_untrusted_web_data({
+                    "ok": True,
+                    "action": "extract_text",
+                    "engine": "playwright",
+                    "url": page.url,
+                    "title": page.title(),
+                    "selector": target_sel,
+                    "locator_strategy": strat,
+                    "text": extracted,
+                    "char_count": len(extracted),
+                }, extracted)
+            return BROWSER_SESSION.run(_do_extract, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "extract_text", "engine": "playwright", "error": f"Playwright extract_text failed: {exc}"}
+
+    if action == "accessibility_tree":
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "accessibility_tree", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_ax(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if url:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                tree: Any = None
+                source = "aria_dom_fallback"
+                ax_api = getattr(page, "accessibility", None)
+                if ax_api is not None and hasattr(ax_api, "snapshot"):
+                    try:
+                        tree = ax_api.snapshot(interesting_only=True)
+                        source = "playwright_accessibility"
+                    except Exception:
+                        tree = None
+                if tree is None:
+                    tree = page.evaluate("""() => {
+                      const nodes = Array.from(document.querySelectorAll(
+                        'h1,h2,h3,nav,main,header,footer,form,button,a[href],input:not([type=hidden]),textarea,select,[role]'
+                      )).slice(0, 120);
+                      return nodes.map((el, i) => {
+                        const tag = el.tagName.toLowerCase();
+                        const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'select' ? 'combobox' : tag === 'textarea' ? 'textbox' : tag);
+                        const name = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                        return { index: i + 1, role, tag, name, disabled: Boolean(el.disabled) };
+                      }).filter(n => n.name || ['textbox', 'combobox', 'form', 'main'].includes(n.role));
+                    }""")
+                return _wrap_untrusted_web_data({
+                    "ok": True,
+                    "action": "accessibility_tree",
+                    "engine": "playwright",
+                    "source": source,
+                    "url": page.url,
+                    "title": page.title(),
+                    "tree": tree,
+                }, json.dumps(tree)[:4000] if tree is not None else "")
+            return BROWSER_SESSION.run(_do_ax, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "accessibility_tree", "engine": "playwright", "error": f"Playwright accessibility_tree failed: {exc}"}
+
+    if action == "wait":
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "wait", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        cond = str(body.get("condition") or selector_or_text or "load").strip()
+        wait_ms = max(500, min(20000, int(body.get("wait_ms") or body.get("timeout_ms") or 8000)))
+        try:
+            def _do_wait(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                cond_lower = cond.lower()
+                if cond_lower in ("load", "domcontentloaded", "networkidle"):
+                    page.wait_for_load_state(cond_lower, timeout=wait_ms)
+                elif cond_lower.startswith("url:"):
+                    needle = cond[4:].strip()
+                    page.wait_for_function("(n) => location.href.toLowerCase().includes(n.toLowerCase())", arg=needle, timeout=wait_ms)
+                elif cond_lower.startswith("text:"):
+                    needle = cond[5:].strip()
+                    page.wait_for_function("(n) => ((document.body && document.body.innerText) || '').toLowerCase().includes(n.toLowerCase())", arg=needle, timeout=wait_ms)
+                else:
+                    loc = page.locator(cond).first
+                    loc.wait_for(state="visible", timeout=wait_ms)
+                return {"ok": True, "action": "wait", "engine": "playwright", "condition": cond, "url": page.url, "title": page.title()}
+            return BROWSER_SESSION.run(_do_wait, timeout=max(worker_timeout, (wait_ms / 1000.0) + 10.0))
+        except Exception as exc:
+            return {"ok": False, "action": "wait", "engine": "playwright", "condition": cond, "error": f"Wait condition '{cond}' timed out or failed: {exc}"}
+
+    if action == "press":
+        key = str(body.get("key") or input_text or "").strip()
+        if not key:
+            return {"ok": False, "action": "press", "error": "key is required for press"}
+        if not BROWSER_SESSION.is_available():
+            return {"ok": False, "action": "press", "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
+        try:
+            def _do_press(s: _PlaywrightBrowserSession) -> Dict[str, Any]:
+                page, _ = s._ensure_open(headless=headless)
+                if selector_or_text:
+                    loc, strat = _playwright_resolve_locator(page, selector_or_text)
+                    if loc is not None:
+                        loc.focus(timeout=min(timeout_ms, 5000))
+                else:
+                    strat = "page_keyboard"
+                prev_url = page.url
+                page.keyboard.press(key)
+                return {
+                    "ok": True,
+                    "action": "press",
+                    "engine": "playwright",
+                    "key": key,
+                    "locator_strategy": strat,
+                    "previous_url": prev_url,
+                    "url": page.url,
+                    "title": page.title(),
+                    "page_changed": page.url != prev_url,
+                }
+            return BROWSER_SESSION.run(_do_press, timeout=worker_timeout)
+        except Exception as exc:
+            return {"ok": False, "action": "press", "engine": "playwright", "error": f"Playwright press failed: {exc}"}
+
+    if action in ("click", "click_text", "click_element", "dblclick", "hover", "check", "uncheck", "fill", "type", "select_option", "submit_form"):
         if not BROWSER_SESSION.is_available():
             return {"ok": False, "action": action, "engine": "playwright", "error": _PLAYWRIGHT_MISSING_ERROR}
         try:
@@ -5407,27 +6108,72 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                 prev_url = page.url
                 strategy = "direct"
-                if action == "click_element" and selector_or_text:
+                verified: Dict[str, Any] = {}
+                if action in ("click", "click_element", "click_text", "dblclick", "hover", "check", "uncheck"):
+                    if not selector_or_text:
+                        return {"ok": False, "action": action, "error": f"selector_or_text/target is required for {action}"}
                     loc, strategy = _playwright_resolve_locator(page, selector_or_text, str(body.get("role") or ""))
-                    loc.click(timeout=min(timeout_ms, 8000))
-                elif action == "click_text" and selector_or_text:
-                    loc, strategy = _playwright_resolve_locator(page, selector_or_text, str(body.get("role") or ""))
-                    loc.click(timeout=min(timeout_ms, 8000))
+                    if loc is None:
+                        return {
+                            "ok": False,
+                            "action": action,
+                            "engine": "playwright",
+                            "target": selector_or_text,
+                            "needs_visual_fallback": True,
+                            "locator_strategy": "visual_fallback",
+                            "error": f"No visible/enabled DOM element matched '{selector_or_text}'. Use visual fallback only if needed.",
+                        }
+                    if action == "dblclick":
+                        loc.dblclick(timeout=min(timeout_ms, 8000))
+                    elif action == "hover":
+                        loc.hover(timeout=min(timeout_ms, 8000))
+                    elif action == "check":
+                        loc.check(timeout=min(timeout_ms, 8000))
+                        if hasattr(loc, "is_checked"):
+                            try:
+                                verified["checked"] = bool(loc.is_checked())
+                            except Exception:
+                                pass
+                    elif action == "uncheck":
+                        loc.uncheck(timeout=min(timeout_ms, 8000))
+                        if hasattr(loc, "is_checked"):
+                            try:
+                                verified["checked"] = bool(loc.is_checked())
+                            except Exception:
+                                pass
+                    else:
+                        loc.click(timeout=min(timeout_ms, 8000))
                 elif action == "select_option" and selector_or_text:
                     loc, strategy = _playwright_resolve_locator(page, selector_or_text, "combobox")
+                    if loc is None:
+                        return {"ok": False, "action": action, "engine": "playwright", "needs_visual_fallback": True, "error": f"Dropdown '{selector_or_text}' not found via DOM."}
                     loc.select_option(input_text, timeout=min(timeout_ms, 8000))
-                elif action == "fill" and input_text:
+                elif action in ("fill", "type") and input_text:
                     if selector_or_text:
                         loc, strategy = _playwright_resolve_locator(page, selector_or_text, "textbox")
-                        loc.fill(input_text, timeout=min(timeout_ms, 8000))
+                        if loc is None:
+                            return {"ok": False, "action": action, "engine": "playwright", "needs_visual_fallback": True, "error": f"Input '{selector_or_text}' not found via DOM."}
+                        if action == "type" and bool(body.get("keystroke_mode", False)) and hasattr(loc, "type"):
+                            loc.type(input_text, timeout=min(timeout_ms, 8000))
+                        else:
+                            loc.fill(input_text, timeout=min(timeout_ms, 8000))
+                        if hasattr(loc, "input_value"):
+                            try:
+                                verified["value_matched"] = loc.input_value(timeout=1500) == input_text
+                            except Exception:
+                                pass
                     else:
                         page.keyboard.type(input_text)
+                        strategy = "focused_keyboard"
                 elif action == "submit_form":
                     if selector_or_text:
                         loc, strategy = _playwright_resolve_locator(page, selector_or_text, "button")
+                        if loc is None:
+                            return {"ok": False, "action": action, "engine": "playwright", "needs_visual_fallback": True, "error": f"Submit button '{selector_or_text}' not found via DOM."}
                         loc.click(timeout=5000)
                     else:
                         page.keyboard.press("Enter")
+                        strategy = "enter_key"
                 return {
                     "ok": True,
                     "action": action,
@@ -5437,6 +6183,7 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
                     "url": page.url,
                     "page_changed": page.url != prev_url,
                     "title": page.title(),
+                    **verified,
                 }
             return BROWSER_SESSION.run(_do_interact, timeout=worker_timeout)
         except Exception as exc:
@@ -5448,7 +6195,8 @@ def _execute_single_browser_step(body: Dict[str, Any]) -> Dict[str, Any]:
 
 _RETRYABLE_BROWSER_ACTIONS = {
     "open_url", "navigate", "read_page", "analyze_page", "extract_structured",
-    "detect_forms", "inspect_dom", "list_tabs", "scroll", "search", "search_site", "observe",
+    "detect_forms", "inspect_dom", "list_tabs", "scroll", "search", "search_site",
+    "observe", "extract_text", "get_page_info", "accessibility_tree", "wait",
 }
 
 
@@ -5589,7 +6337,57 @@ def action_browser_task(body: Dict[str, Any]) -> Dict[str, Any]:
             "step_results": step_results,
         }
 
-    return _execute_single_browser_step(body)
+    _started = time.monotonic()
+    _quiet_actions = {"status", "get_activity_log", "get_permissions"}
+    if action not in _quiet_actions:
+        BROWSER_SESSION._connection_state = "running"
+        BROWSER_SESSION.log_activity(action, _readable_browser_activity(action, body, "start"), ok=True, elapsed_ms=-1)
+    res = _execute_single_browser_step(body)
+    # Automatic single-attempt crash recovery if browser/context died unexpectedly
+    if (
+        not res.get("ok")
+        and action in _RETRYABLE_BROWSER_ACTIONS
+        and not res.get("security_blocked")
+        and not res.get("needs_confirmation")
+        and _is_closed_browser_error(res.get("error") or "")
+        and BROWSER_SESSION.is_available()
+    ):
+        try:
+            BROWSER_SESSION.log_activity("reconnect", "Myra: Browser window closed unexpectedly — reconnecting persistent session.", ok=True, elapsed_ms=-1)
+            rec = BROWSER_SESSION.run(lambda s: s._reconnect_on_worker(headless=body.get("headless") is True), timeout=20.0)
+            if rec.get("ok"):
+                res = _execute_single_browser_step(body)
+                if isinstance(res, dict):
+                    res["auto_recovered"] = True
+        except Exception as rec_exc:
+            res["recovery_error"] = str(rec_exc)
+    elapsed_ms = int((time.monotonic() - _started) * 1000)
+    if action not in _quiet_actions:
+        if res.get("needs_confirmation"):
+            BROWSER_SESSION._connection_state = "waiting_approval"
+            BROWSER_SESSION.log_activity(action, f"Myra: Waiting for user approval before '{action}'.", ok=False, elapsed_ms=elapsed_ms)
+        elif res.get("ok"):
+            BROWSER_SESSION._connection_state = "completed" if action != "close" else "disconnected"
+            BROWSER_SESSION.log_activity(
+                action,
+                _readable_browser_activity(action, body, "done"),
+                ok=True,
+                elapsed_ms=elapsed_ms,
+                strategy=str(res.get("locator_strategy") or res.get("strategy") or ""),
+                is_screenshot=(action == "screenshot"),
+            )
+        else:
+            BROWSER_SESSION._connection_state = "failed"
+            BROWSER_SESSION.log_activity(
+                action,
+                f"Myra: {action} failed — {str(res.get('error') or 'unknown error')[:140]}",
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                is_screenshot=(action == "screenshot"),
+            )
+    if isinstance(res, dict) and "elapsed_ms" not in res:
+        res["elapsed_ms"] = elapsed_ms
+    return res
 
 
 def _load_saved_routines() -> List[Dict[str, Any]]:

@@ -1,13 +1,16 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   ClipboardCopy,
+  Eye,
+  EyeOff,
   FileCode2,
   Globe,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Square,
@@ -41,22 +44,32 @@ interface BrowserAutomationPanelProps {
 }
 
 const PRESET_GOALS = [
+  "Open YouTube and search for cybersecurity tutorials",
   "Open https://en.wikipedia.org/wiki/Kali_Linux and summarize headings",
-  "Search Google for mechanical keyboard comparison and extract structured lists",
   "Open https://httpbin.org/forms/post and detect form fields and required rules",
 ];
 
 const STEP_ACTION_OPTIONS: BrowserStepAction[] = [
   "open_url",
   "navigate",
+  "search_site",
   "search",
   "read_page",
+  "extract_text",
+  "get_page_info",
+  "accessibility_tree",
   "analyze_page",
   "extract_structured",
   "detect_forms",
   "click_text",
   "click_element",
+  "dblclick",
+  "hover",
+  "check",
+  "uncheck",
   "fill",
+  "press",
+  "wait",
   "select_option",
   "submit_form",
   "scroll",
@@ -81,6 +94,17 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingConfirmStep, setPendingConfirmStep] = useState<BrowserWorkflowStep | null>(null);
   const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null);
+  const [headlessMode, setHeadlessMode] = useState(false);
+  const [helperMetrics, setHelperMetrics] = useState<{
+    domActions: number;
+    screenshots: number;
+    avgLatencyMs: number;
+    tabCount: number;
+    recentActivity: Array<{ ts: string; message: string; ok: boolean; elapsed_ms: number }>;
+  }>({ domActions: 0, screenshots: 0, avgLatencyMs: 0, tabCount: 0, recentActivity: [] });
+  const [allowlistMode, setAllowlistMode] = useState<"all_public" | "allowlist_only">("all_public");
+  const [allowedDomainsInput, setAllowedDomainsInput] = useState("");
+  const [blockedDomainsInput, setBlockedDomainsInput] = useState("");
 
   // Smart Form Assistant state
   const [sampleHtml, setSampleHtml] = useState(
@@ -109,10 +133,14 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
   );
 
   const realExecutor: BrowserStepExecutor = async (payload) => {
-    const res = await callDesktopHelper<Record<string, unknown>>("/browser_task", payload, {
-      skipConfirm: true,
-      timeoutMs: 30000,
-    });
+    const res = await callDesktopHelper<Record<string, unknown>>(
+      "/browser_task",
+      { ...payload, headless: headlessMode },
+      {
+        skipConfirm: true,
+        timeoutMs: 30000,
+      }
+    );
     if (!res.ok) {
       return {
         ok: false,
@@ -126,6 +154,102 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
       ...(res.data || {}),
     };
   };
+
+  const refreshBrowserStatus = async () => {
+    const res = await callDesktopHelper<Record<string, unknown>>(
+      "/browser_task",
+      { action: "status" },
+      { skipConfirm: true, silent: true, timeoutMs: 8000 }
+    );
+    if (res.ok && res.data) {
+      const d = res.data;
+      setHelperMetrics({
+        domActions: Number(d.total_dom_actions || 0),
+        screenshots: Number(d.total_screenshots || 0),
+        avgLatencyMs: Number(d.avg_latency_ms || 0),
+        tabCount: Number(d.tab_count || 0),
+        recentActivity: Array.isArray(d.recent_activity)
+          ? (d.recent_activity as Array<{ ts: string; message: string; ok: boolean; elapsed_ms: number }>)
+          : [],
+      });
+      if (typeof d.headless === "boolean") setHeadlessMode(d.headless);
+      const pol = d.permissions_policy as Record<string, unknown> | undefined;
+      if (pol) {
+        if (pol.allowlist_mode === "allowlist_only" || pol.allowlist_mode === "all_public") {
+          setAllowlistMode(pol.allowlist_mode);
+        }
+        if (Array.isArray(pol.allowed_domains)) setAllowedDomainsInput((pol.allowed_domains as string[]).join(", "));
+        if (Array.isArray(pol.blocked_domains)) setBlockedDomainsInput((pol.blocked_domains as string[]).join(", "));
+      }
+    }
+  };
+
+  const handleToggleHeadless = async () => {
+    const next = !headlessMode;
+    setHeadlessMode(next);
+    if (!helperConnected) {
+      setNotice(`Mode set to ${next ? "Headless (background)" : "Headed (visible Chromium)"} for next task.`);
+      return;
+    }
+    const res = await callDesktopHelper<Record<string, unknown>>(
+      "/browser_task",
+      { action: "set_mode", headless: next },
+      { skipConfirm: true, timeoutMs: 20000 }
+    );
+    if (res.ok) {
+      setNotice(`Myra: Switched browser to ${next ? "Headless" : "Headed"} mode (persistent profile preserved).`);
+      void refreshBrowserStatus();
+    } else {
+      setNotice(res.error || "Could not switch browser mode.");
+    }
+  };
+
+  const handleReconnectBrowser = async () => {
+    const res = await callDesktopHelper<Record<string, unknown>>(
+      "/browser_task",
+      { action: "reconnect", headless: headlessMode },
+      { skipConfirm: true, timeoutMs: 20000 }
+    );
+    if (res.ok) {
+      setNotice("Myra: Persistent Chromium session reconnected cleanly.");
+      void refreshBrowserStatus();
+    } else {
+      setNotice(res.error || "Browser reconnect failed.");
+    }
+  };
+
+  const handleSaveDomainPolicy = async () => {
+    const allowed = allowedDomainsInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const blocked = blockedDomainsInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await callDesktopHelper<Record<string, unknown>>(
+      "/browser_task",
+      {
+        action: "set_policy",
+        allowlist_mode: allowlistMode,
+        allowed_domains: allowed,
+        blocked_domains: blocked,
+      },
+      { skipConfirm: true, timeoutMs: 10000 }
+    );
+    if (res.ok) {
+      setNotice("Saved browser domain access policy.");
+      void refreshBrowserStatus();
+    } else {
+      setNotice(res.error || "Could not save domain policy.");
+    }
+  };
+
+  useEffect(() => {
+    if (helperConnected) {
+      void refreshBrowserStatus();
+    }
+  }, [helperConnected]);
 
   const askConfirm = (step: BrowserWorkflowStep) =>
     new Promise<boolean>((resolve) => {
@@ -181,6 +305,10 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
       confirmResolverRef.current(false);
       confirmResolverRef.current = null;
       setPendingConfirmStep(null);
+    }
+    if (helperConnected) {
+      void callDesktopHelper("/stop", {}, { skipConfirm: true, silent: true, timeoutMs: 5000 });
+      void callDesktopHelper("/browser_task", { action: "stop" }, { skipConfirm: true, silent: true, timeoutMs: 5000 });
     }
     setNotice("Emergency Stop triggered — remaining browser steps halted immediately.");
   };
@@ -288,6 +416,16 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
   const totalCount = runState?.steps.length || 0;
   const progressPct = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
 
+  const automationStatusBadge = pendingConfirmStep
+    ? { label: "Waiting for User Approval", cls: "bg-amber-500/15 text-amber-400" }
+    : runState?.status === "running"
+      ? { label: "Automation Running", cls: "bg-sky-500/15 text-sky-400" }
+      : runState?.status === "completed"
+        ? { label: "Task Completed", cls: "bg-emerald-500/15 text-emerald-400" }
+        : runState?.status === "failed" || runState?.status === "stopped"
+          ? { label: "Automation Failed", cls: "bg-rose-500/15 text-rose-400" }
+          : null;
+
   return (
     <div className="space-y-4">
       {/* Status & Controls Bar */}
@@ -298,26 +436,48 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
             <div className="min-w-0">
               <div className="text-sm font-semibold flex flex-wrap items-center gap-2" style={{ color: "var(--m-text)" }}>
                 <span>Browser Automation Engine</span>
-                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400">
-                  <ShieldCheck className="w-3 h-3 inline mr-1 -mt-0.5" />
-                  Untrusted Web Isolation ON
-                </span>
                 <span
                   className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
-                    helperConnected ? "bg-emerald-500/15 text-emerald-400" : "bg-amber-500/15 text-amber-400"
+                    helperConnected ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"
                   }`}
                 >
-                  {helperConnected ? "Helper Connected" : "Helper Offline (Plan / Form / Record Ready)"}
+                  {helperConnected ? "Browser Connected" : "Browser Disconnected"}
+                </span>
+                {automationStatusBadge && (
+                  <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${automationStatusBadge.cls}`}>
+                    {automationStatusBadge.label}
+                  </span>
+                )}
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400">
+                  <ShieldCheck className="w-3 h-3 inline mr-1 -mt-0.5" />
+                  DOM-First
                 </span>
               </div>
               <div className="text-[11px] truncate" style={{ color: "var(--m-muted)" }}>
-                Active URL: {runState?.activeUrl || "none"} · Page changes: {runState?.pageChangedCount || 0} · Status:{" "}
-                {(runState?.status || "idle").toUpperCase()}
+                Active URL: {runState?.activeUrl || "none"} · Mode: {headlessMode ? "Headless" : "Headed"} · Tabs: {helperMetrics.tabCount} · DOM actions: {helperMetrics.domActions} (avg {helperMetrics.avgLatencyMs}ms) · Screenshots: {helperMetrics.screenshots}
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleToggleHeadless()}
+              className="mayra-panel px-2.5 py-1.5 text-xs font-medium flex items-center gap-1 cursor-pointer"
+              title="Switch between visible Headed window and background Headless mode"
+            >
+              {headlessMode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              {headlessMode ? "Headless" : "Headed"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleReconnectBrowser()}
+              disabled={!helperConnected}
+              className="mayra-panel px-2.5 py-1.5 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              title="Reconnect persistent Playwright Chromium session"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Reconnect
+            </button>
             <button
               type="button"
               onClick={handlePause}
@@ -343,6 +503,61 @@ export const BrowserAutomationPanel: React.FC<BrowserAutomationPanelProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Domain Access Policy & Live Helper Activity */}
+        <div className="pt-2 border-t flex flex-wrap items-center gap-2 text-[11px]" style={{ borderColor: "var(--m-border)" }}>
+          <select
+            value={allowlistMode}
+            onChange={(e) => setAllowlistMode(e.target.value as "all_public" | "allowlist_only")}
+            className="rounded-lg px-2 py-1 border bg-transparent"
+            style={{ borderColor: "var(--m-border)", color: "var(--m-text)" }}
+            aria-label="Domain access mode"
+          >
+            <option value="all_public" className="bg-slate-900">All public domains (except blocked)</option>
+            <option value="allowlist_only" className="bg-slate-900">Allowlist only</option>
+          </select>
+          <input
+            value={allowedDomainsInput}
+            onChange={(e) => setAllowedDomainsInput(e.target.value)}
+            placeholder="Allowed domains (e.g. youtube.com, github.com)"
+            className="flex-1 min-w-[180px] rounded-lg px-2 py-1 border bg-transparent"
+            style={{ borderColor: "var(--m-border)", color: "var(--m-text)" }}
+          />
+          <input
+            value={blockedDomainsInput}
+            onChange={(e) => setBlockedDomainsInput(e.target.value)}
+            placeholder="Blocked domains"
+            className="w-44 rounded-lg px-2 py-1 border bg-transparent"
+            style={{ borderColor: "var(--m-border)", color: "var(--m-text)" }}
+          />
+          <button
+            type="button"
+            onClick={() => void handleSaveDomainPolicy()}
+            disabled={!helperConnected}
+            className="mayra-panel px-2.5 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+          >
+            Save Policy
+          </button>
+          <button
+            type="button"
+            onClick={() => void refreshBrowserStatus()}
+            disabled={!helperConnected}
+            className="mayra-panel px-2.5 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+          >
+            Sync Status
+          </button>
+        </div>
+
+        {helperMetrics.recentActivity.length > 0 && (
+          <div className="rounded-lg border p-2 max-h-28 overflow-y-auto space-y-0.5 text-[11px]" style={{ borderColor: "var(--m-border)" }}>
+            {helperMetrics.recentActivity.slice(-8).map((entry, idx) => (
+              <div key={`${entry.ts}-${idx}`} className={entry.ok ? "" : "text-rose-400"} style={entry.ok ? { color: "var(--m-muted)" } : undefined}>
+                {entry.message}
+                {entry.elapsed_ms > 0 ? ` (${entry.elapsed_ms}ms)` : ""}
+              </div>
+            ))}
+          </div>
+        )}
 
         {notice && (
           <div className="text-xs px-3 py-2 rounded-lg border" style={{ borderColor: "var(--m-border)", color: "var(--m-text)" }}>

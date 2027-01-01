@@ -14,10 +14,19 @@ export type BrowserStepAction =
   | "read_page"
   | "analyze_page"
   | "extract_structured"
+  | "extract_text"
+  | "get_page_info"
+  | "accessibility_tree"
   | "detect_forms"
   | "click_text"
   | "click_element"
+  | "dblclick"
+  | "hover"
+  | "check"
+  | "uncheck"
   | "fill"
+  | "press"
+  | "wait"
   | "select_option"
   | "submit_form"
   | "scroll"
@@ -25,19 +34,21 @@ export type BrowserStepAction =
   | "new_tab"
   | "switch_tab"
   | "close_tab"
+  | "youtube_next"
   | "screenshot"
   | "upload_file"
   | "download_file";
 
 export type SmartLocatorStrategy =
-  | "id"
-  | "name"
-  | "aria_label"
   | "role"
+  | "aria_label"
   | "label"
   | "placeholder"
   | "text"
-  | "css";
+  | "id"
+  | "name"
+  | "css"
+  | "xpath";
 
 export interface SmartLocatorCandidate {
   strategy: SmartLocatorStrategy;
@@ -108,10 +119,14 @@ export interface BrowserWorkflowStep {
   role?: string;
   inputText?: string;
   direction?: "up" | "down" | "top" | "bottom" | "back" | "forward" | "reload";
+  amount?: number;
+  key?: string;
+  condition?: string;
   tabIndex?: number;
   filePath?: string;
   maxRetries?: number;
-  condition?: WorkflowCondition;
+  conditionCheck?: WorkflowCondition;
+  conditionRule?: WorkflowCondition;
   confirmed?: boolean;
 }
 
@@ -352,19 +367,28 @@ export function buildSmartLocators(hint: BrowserElementHint): SmartLocatorCandid
     list.push({ strategy, value: clean, ...(role ? { role } : {}) });
   };
 
+  // Priority order:
+  // 1. Accessibility roles & accessible names
+  if (hint.role && (hint.ariaLabel || hint.label || hint.text)) {
+    add("role", hint.ariaLabel || hint.label || hint.text, hint.role);
+  }
+  if (hint.ariaLabel) add("aria_label", `[aria-label="${hint.ariaLabel}"]`);
+  // 2. Labels & placeholders
+  if (hint.label) add("label", hint.label);
+  if (hint.placeholder) add("placeholder", hint.placeholder);
+  // 3. Text-based locators
+  if (hint.text) add("text", hint.text);
+  // 4. Stable IDs
   if (hint.id) add("id", `#${hint.id.replace(/^#/, "")}`);
   if (hint.name) {
     const tag = hint.type === "select" ? "select" : hint.type === "textarea" ? "textarea" : "input";
     add("name", `${tag}[name="${hint.name}"]`);
   }
-  if (hint.ariaLabel) add("aria_label", `[aria-label="${hint.ariaLabel}"]`);
-  if (hint.role && (hint.text || hint.label || hint.ariaLabel)) {
-    add("role", hint.text || hint.label || hint.ariaLabel, hint.role);
+  // 5. CSS selectors / 6. XPath as last DOM resort
+  if (hint.selector) {
+    const isXpath = /^(xpath=|\/\/|\(\/\/)/i.test(hint.selector.trim());
+    add(isXpath ? "xpath" : "css", hint.selector);
   }
-  if (hint.label) add("label", hint.label);
-  if (hint.placeholder) add("placeholder", hint.placeholder);
-  if (hint.text) add("text", hint.text);
-  if (hint.selector) add("css", hint.selector);
   return list;
 }
 
@@ -721,10 +745,186 @@ export function buildFastSiteSearchPayload(siteNameOrUrl: string, query: string)
   };
 }
 
+export function formatMyraActivityLine(action: BrowserStepAction | string, label = "", phase: "start" | "done" = "start"): string {
+  if (phase === "done") {
+    if (action === "search" || action === "search_site") return "Myra: Search completed.";
+    if (action === "open_url") return `Myra: Opened ${label.replace(/^Open\s+/i, "") || "page"}.`;
+    if (action === "fill") return "Myra: Entered your text.";
+    if (action === "click_text" || action === "click_element" || action === "dblclick") return `Myra: Clicked ${label.replace(/^Click\s+/i, "") || "element"}.`;
+    if (action === "scroll") return "Myra: Scrolling completed.";
+    if (action === "extract_text" || action === "read_page") return "Myra: Extracted website text.";
+    if (action === "accessibility_tree") return "Myra: Checked available page options.";
+    if (action === "get_page_info") return "Myra: Inspected page state.";
+    if (action === "new_tab") return "Myra: Opened a new tab.";
+    if (action === "close_tab") return "Myra: Closed the current tab.";
+    return `Myra: Completed ${label || action}.`;
+  }
+  if (action === "open_url") return `Myra: ${label.startsWith("Open") ? label.replace(/^Open\b/i, "Opening") : `Opening ${label}`}.`;
+  if (action === "search" || action === "search_site") return "Myra: Finding the search field and entering your query.";
+  if (action === "fill") return "Myra: Entering your text.";
+  if (action === "scroll") return "Myra: Scrolling page.";
+  if (action === "wait") return "Myra: Waiting for results.";
+  if (action === "accessibility_tree") return "Myra: Checking available page options.";
+  if (action === "extract_text" || action === "read_page") return "Myra: Reading website content.";
+  return `Myra: ${label || action}.`;
+}
+
 export function decomposeBrowserGoal(goal: string): BrowserWorkflowStep[] {
   const clean = String(goal || "").trim();
+  const lower = clean.toLowerCase();
   const urlMatch = clean.match(/https?:\/\/[^\s"'<>]+/i);
   const steps: BrowserWorkflowStep[] = [];
+
+  // Direct tab & navigation commands (English + Hinglish)
+  if (/\b(new\s+tab|naya\s+tab)\b/i.test(lower)) {
+    steps.push({
+      id: makeId("gstep"),
+      action: "new_tab",
+      label: urlMatch ? `Open new tab at ${urlMatch[0]}` : "Open new tab",
+      ...(urlMatch ? { url: urlMatch[0] } : {}),
+      maxRetries: 0,
+    });
+    return steps;
+  }
+  if (/\b(close\s+(?:this\s+|current\s+)?tab|is\s+tab\s+ko\s+close|tab\s+band)\b/i.test(lower)) {
+    steps.push({
+      id: makeId("gstep"),
+      action: "close_tab",
+      label: "Close current tab",
+      maxRetries: 0,
+    });
+    return steps;
+  }
+  if (/\b(next\s+video|agla\s+video)\b/i.test(lower)) {
+    steps.push({
+      id: makeId("gstep"),
+      action: "youtube_next",
+      label: "Play next YouTube video",
+      maxRetries: 1,
+    });
+    return steps;
+  }
+  if (/\b(scroll\s+down|neeche\s+scroll|niche\s+scroll|scroll\s+up|upar\s+scroll)\b/i.test(lower) && !urlMatch && !/search|find/i.test(lower)) {
+    const dir = /\b(up|upar)\b/i.test(lower) ? "up" : "down";
+    steps.push({
+      id: makeId("gstep"),
+      action: "scroll",
+      label: `Scroll page ${dir}`,
+      direction: dir,
+      amount: 650,
+      maxRetries: 1,
+    });
+    return steps;
+  }
+  if (/\b(login\s+page|sign\s*in\s+page|login\s+open)\b/i.test(lower)) {
+    if (urlMatch) {
+      steps.push({ id: makeId("gstep"), action: "open_url", label: `Open ${urlMatch[0]}`, url: urlMatch[0], maxRetries: 1 });
+    }
+    steps.push({
+      id: makeId("gstep"),
+      action: "click_text",
+      label: "Open Login / Sign in page",
+      selectorOrText: "Sign in",
+      role: "link",
+      maxRetries: 1,
+    });
+    return steps;
+  }
+  if (/\b(available\s+options|options\s+check|accessibility|kya\s+options)\b/i.test(lower)) {
+    if (urlMatch) {
+      steps.push({ id: makeId("gstep"), action: "open_url", label: `Open ${urlMatch[0]}`, url: urlMatch[0], maxRetries: 1 });
+    }
+    steps.push({
+      id: makeId("gstep"),
+      action: "accessibility_tree",
+      label: "Inspect available buttons, links, and options",
+      maxRetries: 1,
+    });
+    return steps;
+  }
+  if (/\b(search\s+box\s+(?:mein|me|in))\b/i.test(lower)) {
+    const typedMatch = clean.match(/["']([^"']+)["']/) || clean.match(/(?:mein|me|in)\s+(.+?)\s+(?:type|likho|enter)/i);
+    const value = (typedMatch?.[1] || clean).trim();
+    steps.push({
+      id: makeId("gstep"),
+      action: "fill",
+      label: `Type "${value.slice(0, 40)}" into search box`,
+      selectorOrText: "search",
+      role: "searchbox",
+      inputText: value,
+      maxRetries: 1,
+    });
+    return steps;
+  }
+  if (/\b(summarize|summary|content\s+summarize|website\s+ka\s+content)\b/i.test(lower) && !/search\s+(?:google|bing|youtube)/i.test(lower)) {
+    if (urlMatch) {
+      steps.push({ id: makeId("gstep"), action: "open_url", label: `Open ${urlMatch[0]}`, url: urlMatch[0], maxRetries: 1 });
+    }
+    steps.push({
+      id: makeId("gstep"),
+      action: "extract_text",
+      label: "Extract website text for summary",
+      maxRetries: 1,
+    });
+    return steps;
+  }
+
+  // Known site + optional search query (e.g., "Open YouTube and search for cybersecurity tutorials", "YouTube open karo")
+  const siteKey = Object.keys(KNOWN_SITE_URLS).find((k) => new RegExp(`\\b${k}\\b`, "i").test(lower));
+  const wantsSearch = /\b(search|find|dhundho|dhoondho|khojo|for)\b/i.test(lower);
+  if (siteKey && !urlMatch) {
+    const siteUrl = KNOWN_SITE_URLS[siteKey];
+    if (wantsSearch) {
+      const qMatch = clean.match(/(?:search(?:\s+for)?|find|par)\s+["']?(.+?)["']?$/i);
+      const rawQ = (qMatch?.[1] || clean)
+        .replace(new RegExp(`\\b(open|and|search|for|on|in|par|pe|karo|summarize|summary|extract|${siteKey})\\b`, "gi"), " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (rawQ) {
+        const searchEngine = siteKey === "google" || siteKey === "bing" || siteKey === "youtube" ? siteKey : undefined;
+        steps.push({
+          id: makeId("gstep"),
+          action: "search_site",
+          label: `Open ${siteKey} and search "${rawQ.slice(0, 48)}"`,
+          url: siteUrl,
+          query: rawQ,
+          ...(searchEngine ? { engine: searchEngine } : {}),
+          maxRetries: 1,
+        });
+        steps.push({
+          id: makeId("gstep"),
+          action: "get_page_info",
+          label: "Verify search results loaded",
+          maxRetries: 1,
+        });
+        if (/\b(summarize|summary|read|extract)\b/i.test(lower)) {
+          steps.push({
+            id: makeId("gstep"),
+            action: "extract_text",
+            label: "Extract search results content (isolated as untrusted data)",
+            maxRetries: 1,
+          });
+        }
+        return steps;
+      }
+    }
+    steps.push({
+      id: makeId("gstep"),
+      action: "open_url",
+      label: `Open ${siteUrl}`,
+      url: siteUrl,
+      maxRetries: 1,
+    });
+    if (/form|fill/i.test(lower)) {
+      steps.push({
+        id: makeId("gstep"),
+        action: "detect_forms",
+        label: "Detect form fields and required rules",
+        maxRetries: 1,
+      });
+    }
+    return steps;
+  }
 
   if (urlMatch) {
     steps.push({
@@ -736,7 +936,7 @@ export function decomposeBrowserGoal(goal: string): BrowserWorkflowStep[] {
     });
   } else {
     const query = clean
-      .replace(/\b(open|search|find|show|summarize|read|and|save|extract|compare|on|google|bing|youtube)\b/gi, " ")
+      .replace(/\b(open|search|find|show|summarize|read|and|save|extract|compare|on|google|bing|youtube|par|pe|karo|ye)\b/gi, " ")
       .replace(/\s+/g, " ")
       .trim() || clean;
     const engine = /youtube|song|video|music/i.test(clean)
@@ -746,8 +946,9 @@ export function decomposeBrowserGoal(goal: string): BrowserWorkflowStep[] {
         : "google";
     steps.push({
       id: makeId("gstep"),
-      action: "search",
+      action: "search_site",
       label: `Search ${engine} for "${query.slice(0, 48)}"`,
+      url: KNOWN_SITE_URLS[engine] || KNOWN_SITE_URLS.google,
       query,
       engine,
       maxRetries: 1,
@@ -780,20 +981,119 @@ export function decomposeBrowserGoal(goal: string): BrowserWorkflowStep[] {
   } else {
     steps.push({
       id: makeId("gstep"),
-      action: "analyze_page",
-      label: "Analyze page structure, landmarks & key headings",
+      action: "get_page_info",
+      label: "Verify page state, headings & counts",
       url: urlMatch?.[0],
       maxRetries: 1,
     });
     steps.push({
       id: makeId("gstep"),
-      action: "read_page",
-      label: "Read page content (isolated as untrusted data)",
+      action: "extract_text",
+      label: "Extract page content (isolated as untrusted data)",
       url: urlMatch?.[0],
       maxRetries: 1,
     });
   }
   return steps;
+}
+
+export const BROWSER_INTELLIGENCE_TOOLS = [
+  "browser_open",
+  "browser_click",
+  "browser_type",
+  "browser_press",
+  "browser_scroll",
+  "browser_extract_text",
+  "browser_get_page_info",
+  "browser_get_accessibility_tree",
+  "browser_get_tabs",
+  "browser_switch_tab",
+  "browser_close_tab",
+  "browser_wait",
+  "browser_screenshot",
+  "browser_execute_task",
+] as const;
+
+export type BrowserIntelligenceToolName = (typeof BROWSER_INTELLIGENCE_TOOLS)[number];
+
+export function mapBrowserToolToPayload(
+  toolName: BrowserIntelligenceToolName,
+  args: Record<string, unknown>
+): Record<string, unknown> {
+  switch (toolName) {
+    case "browser_open": {
+      const raw = String(args.url || "").trim();
+      const resolved = resolveKnownSiteUrl(raw) || raw;
+      return { action: "open_url", url: resolved, ...(args.headless !== undefined ? { headless: Boolean(args.headless) } : {}) };
+    }
+    case "browser_click":
+      return {
+        action: "click_element",
+        selector_or_text: String(args.target || args.selector_or_text || args.selector || "").trim(),
+        ...(args.role ? { role: String(args.role) } : {}),
+        ...(args.confirmed !== undefined ? { confirmed: Boolean(args.confirmed) } : {}),
+      };
+    case "browser_type":
+      return {
+        action: "fill",
+        selector_or_text: String(args.target || args.selector_or_text || args.selector || "").trim(),
+        input_text: String(args.text ?? args.input_text ?? ""),
+        ...(args.role ? { role: String(args.role) } : {}),
+      };
+    case "browser_press":
+      return {
+        action: "press",
+        key: String(args.key || "Enter"),
+        ...(args.target ? { selector_or_text: String(args.target) } : {}),
+      };
+    case "browser_scroll":
+      return {
+        action: "scroll",
+        direction: String(args.direction || "down"),
+        ...(args.amount !== undefined ? { amount: Number(args.amount) } : {}),
+      };
+    case "browser_extract_text":
+      return {
+        action: "extract_text",
+        ...(args.selector ? { selector_or_text: String(args.selector) } : {}),
+      };
+    case "browser_get_page_info":
+      return { action: "get_page_info" };
+    case "browser_get_accessibility_tree":
+      return { action: "accessibility_tree" };
+    case "browser_get_tabs":
+      return { action: "list_tabs" };
+    case "browser_switch_tab":
+      return { action: "switch_tab", tab_index: Number(args.tab_id ?? args.tab_index ?? 0) };
+    case "browser_close_tab":
+      return { action: "close_tab", tab_index: Number(args.tab_id ?? args.tab_index ?? 0) };
+    case "browser_wait":
+      return { action: "wait", condition: String(args.condition || "load"), ...(args.timeout_ms ? { wait_ms: Number(args.timeout_ms) } : {}) };
+    case "browser_screenshot":
+      return { action: "screenshot", ...(args.full_page !== undefined ? { full_page: Boolean(args.full_page) } : {}) };
+    case "browser_execute_task": {
+      const task = String(args.task || "").trim();
+      const steps = decomposeBrowserGoal(task).map((s) => ({
+        action: s.action,
+        ...(s.url ? { url: s.url } : {}),
+        ...(s.query ? { query: s.query } : {}),
+        ...(s.engine ? { engine: s.engine } : {}),
+        ...(s.selectorOrText ? { selector_or_text: s.selectorOrText } : {}),
+        ...(s.role ? { role: s.role } : {}),
+        ...(s.inputText ? { input_text: s.inputText } : {}),
+        ...(s.direction ? { direction: s.direction } : {}),
+        ...(typeof s.amount === "number" ? { amount: s.amount } : {}),
+        ...(s.key ? { key: s.key } : {}),
+        ...(s.condition ? { condition: s.condition } : {}),
+      }));
+      return {
+        action: "multi_step",
+        steps,
+        ...(args.headless !== undefined ? { headless: Boolean(args.headless) } : {}),
+        ...(args.confirmed !== undefined ? { confirmed: Boolean(args.confirmed) } : {}),
+      };
+    }
+  }
 }
 
 export function buildTaskSummaryMarkdown(state: BrowserTaskRunState): string {
@@ -923,9 +1223,10 @@ export async function executeBrowserTaskPlan(options: {
     const resolvedInput = interpolateVariables(rawStep.inputText, vars);
     const resolvedSelector = interpolateVariables(rawStep.selectorOrText, vars);
 
-    if (!evaluateCondition(rawStep.condition, { url: state.activeUrl, text: lastText, pageChanged: lastChanged })) {
+    const condObj = rawStep.conditionCheck || rawStep.conditionRule;
+    if (!evaluateCondition(condObj, { url: state.activeUrl, text: lastText, pageChanged: lastChanged })) {
       outcome.status = "skipped";
-      log("info", i, rawStep.action, `Skipped due to condition (${rawStep.condition?.type}).`);
+      log("info", i, rawStep.action, `Skipped due to condition (${condObj?.type}).`);
       emit();
       continue;
     }
@@ -1024,6 +1325,9 @@ export async function executeBrowserTaskPlan(options: {
         ...(cand?.role ? { role: cand.role } : {}),
         ...(resolvedInput ? { input_text: resolvedInput } : {}),
         ...(rawStep.direction ? { direction: rawStep.direction } : {}),
+        ...(typeof rawStep.amount === "number" ? { amount: rawStep.amount } : {}),
+        ...(rawStep.key ? { key: rawStep.key } : {}),
+        ...(rawStep.condition ? { condition: rawStep.condition } : {}),
         ...(typeof rawStep.tabIndex === "number" ? { tab_index: rawStep.tabIndex } : {}),
         ...(rawStep.filePath ? { file_path: rawStep.filePath } : {}),
         ...(stepConfirmed ? { confirmed: true } : {}),
@@ -1060,7 +1364,7 @@ export async function executeBrowserTaskPlan(options: {
 
         outcome.data = redactBrowserRecord(res);
         state.checkpointIndex = i + 1;
-        log("info", i, rawStep.action, `Completed "${rawStep.label}"${changed ? " (page changed)" : ""}.`, outcome.strategyUsed);
+        log("info", i, rawStep.action, `${formatMyraActivityLine(rawStep.action, rawStep.label, "done")}${changed ? " (page changed)" : ""}`, outcome.strategyUsed);
         break;
       }
 

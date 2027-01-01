@@ -35,6 +35,20 @@ export const DESKTOP_TOOL_NAMES = new Set<string>([
   "desktop_media",
   "desktop_notify",
   "desktop_run_shell",
+  "browser_open",
+  "browser_click",
+  "browser_type",
+  "browser_press",
+  "browser_scroll",
+  "browser_extract_text",
+  "browser_get_page_info",
+  "browser_get_accessibility_tree",
+  "browser_get_tabs",
+  "browser_switch_tab",
+  "browser_close_tab",
+  "browser_wait",
+  "browser_screenshot",
+  "browser_execute_task",
 ]);
 
 export function isDesktopToolName(name: string): boolean {
@@ -639,6 +653,141 @@ export const DESKTOP_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         command: { type: Type.STRING, description: "Shell command to execute." },
       },
       required: ["command"],
+    },
+  },
+  {
+    name: "browser_open",
+    description: "Open a public website URL or known site name (e.g. youtube, google, flipkart, github) directly in Playwright Chromium with persistent session.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: { type: Type.STRING, description: "Website URL or known site name." },
+        headless: { type: Type.BOOLEAN, description: "Optional: true for background headless mode, false (default) for visible window." },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "browser_click",
+    description: "Click a visible, enabled element using DOM/accessibility locator priority (role -> label -> placeholder -> text -> id -> css -> xpath). Never sends screenshots.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target: { type: Type.STRING, description: "Accessible name, label, button text, ID, CSS selector, or XPath." },
+        role: { type: Type.STRING, description: "Optional ARIA role hint (button, link, tab, checkbox)." },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "browser_type",
+    description: "Fill/type text into an input field located by role, label, placeholder, ID, CSS, or XPath. Blocks password/OTP/card fields automatically.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target: { type: Type.STRING, description: "Input accessible name, label, placeholder, ID, CSS selector, or XPath." },
+        text: { type: Type.STRING, description: "Text to enter." },
+        role: { type: Type.STRING, description: "Optional ARIA role hint (searchbox, textbox)." },
+      },
+      required: ["target", "text"],
+    },
+  },
+  {
+    name: "browser_press",
+    description: "Press a keyboard key or shortcut (e.g. Enter, Escape, Tab, Control+l) inside Playwright.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        key: { type: Type.STRING, description: "Key or shortcut name." },
+        target: { type: Type.STRING, description: "Optional target element to focus first." },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "browser_scroll",
+    description: "Scroll the active browser page up, down, to top, or to bottom.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        direction: { type: Type.STRING, description: "'down' (default), 'up', 'top', or 'bottom'." },
+        amount: { type: Type.INTEGER, description: "Pixel scroll distance (default 600)." },
+      },
+    },
+  },
+  {
+    name: "browser_extract_text",
+    description: "Extract visible text from the page or a specific CSS selector (isolated as untrusted web data).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        selector: { type: Type.STRING, description: "Optional CSS selector or accessible target." },
+      },
+    },
+  },
+  {
+    name: "browser_get_page_info",
+    description: "Inspect active page URL, title, readyState, scroll position, tab count, element counts, and CAPTCHA/OTP flags without screenshots or exposing cookies/tokens.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "browser_get_accessibility_tree",
+    description: "Read the page accessibility tree / structured ARIA roles and names for DOM-based navigation.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "browser_get_tabs",
+    description: "List all open browser tabs with index, URL, and title.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "browser_switch_tab",
+    description: "Switch focus to an open browser tab by index.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { tab_id: { type: Type.INTEGER, description: "Zero-based tab index." } },
+      required: ["tab_id"],
+    },
+  },
+  {
+    name: "browser_close_tab",
+    description: "Close an open browser tab by index.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { tab_id: { type: Type.INTEGER, description: "Zero-based tab index." } },
+      required: ["tab_id"],
+    },
+  },
+  {
+    name: "browser_wait",
+    description: "Wait for a load state ('load', 'domcontentloaded', 'networkidle'), 'url:...', 'text:...', or visible CSS selector.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        condition: { type: Type.STRING, description: "Wait condition: load state, url:substring, text:substring, or CSS selector." },
+        timeout_ms: { type: Type.INTEGER, description: "Optional timeout in ms (default 8000)." },
+      },
+      required: ["condition"],
+    },
+  },
+  {
+    name: "browser_screenshot",
+    description: "FALLBACK ONLY: Capture a PNG screenshot of the browser page when DOM-based inspection cannot identify an element.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { full_page: { type: Type.BOOLEAN, description: "Optional: capture full scrollable page." } },
+    },
+  },
+  {
+    name: "browser_execute_task",
+    description: "Plan and execute a natural-language browser task deterministically using DOM-first Playwright actions without per-step screenshot LLM calls.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        task: { type: Type.STRING, description: "Natural language task (English or Hinglish)." },
+        headless: { type: Type.BOOLEAN, description: "Optional: run in headless mode." },
+      },
+      required: ["task"],
     },
   },
 ];

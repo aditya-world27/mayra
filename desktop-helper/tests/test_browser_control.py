@@ -210,6 +210,31 @@ class _FakePage(_ThreadChecked):
                 "ready": "complete",
                 "text": self._body_text[:1200],
             }
+        if "forms_count" in script and "ready_state" in script:
+            return {
+                "url": self.url,
+                "title": self._title,
+                "ready_state": "complete",
+                "scroll_y": self._scroll_y,
+                "scroll_height": self._scroll_height,
+                "viewport_width": 1280,
+                "viewport_height": 800,
+                "forms_count": 0,
+                "inputs_count": sum(1 for e in self._elements if e.get("tag") in ("input", "select", "textarea")),
+                "buttons_count": sum(1 for e in self._elements if e.get("role") == "button"),
+                "links_count": sum(1 for e in self._elements if e.get("role") == "link"),
+            }
+        if "aria-label" in script and "querySelectorAll" in script:
+            return [
+                {
+                    "index": idx,
+                    "role": e.get("role", "button"),
+                    "tag": e.get("tag", "button"),
+                    "name": e.get("name", ""),
+                    "disabled": False,
+                }
+                for idx, e in enumerate(self._elements, start=1)
+            ]
         if "window.scrollY" in script:
             return self._scroll_y
         if "window.scrollTo(0, 0)" in script:
@@ -676,6 +701,179 @@ class TestBrowserControl(unittest.TestCase):
             self.assertTrue(res.get("scroll_changed"))
             actions = self.session.run(lambda s: list(s._ensure_open(False)[0]._actions))
             self.assertFalse(any(a[0] == "wait_for_timeout" for a in actions), actions)
+
+    def test_domain_allowlist_and_origin_permissions_security(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            perm_file = Path(tmpdir) / "browser_permissions.json"
+            sess = self.session
+            old_perm_file = sess._permissions_file
+            sess._permissions_file = perm_file
+            try:
+                with patch.object(mayra_desktop, "BROWSER_SESSION", sess):
+                    # Reject wildcard origin globally
+                    wc = mayra_desktop.action_browser_task({
+                        "action": "grant_origin_permission",
+                        "origin": "*",
+                        "permissions": ["notifications"],
+                    })
+                    self.assertFalse(wc.get("ok"))
+                    self.assertTrue(wc.get("security_blocked"))
+
+                    # Require explicit user_approved=true for sensitive permissions
+                    sens = mayra_desktop.action_browser_task({
+                        "action": "grant_origin_permission",
+                        "origin": "https://www.youtube.com",
+                        "permissions": ["microphone", "camera"],
+                    })
+                    self.assertFalse(sens.get("ok"))
+                    self.assertTrue(sens.get("needs_confirmation"))
+
+                    # Approve explicitly
+                    ok_grant = mayra_desktop.action_browser_task({
+                        "action": "grant_origin_permission",
+                        "origin": "https://www.youtube.com",
+                        "permissions": ["notifications"],
+                        "user_approved": True,
+                    })
+                    self.assertTrue(ok_grant.get("ok"), ok_grant)
+
+                    # Configure allowlist-only mode
+                    pol = mayra_desktop.action_browser_task({
+                        "action": "set_policy",
+                        "allowlist_mode": "allowlist_only",
+                        "allowed_domains": ["youtube.com", "google.com"],
+                        "blocked_domains": ["evil.example.com"],
+                    })
+                    self.assertTrue(pol.get("ok"), pol)
+
+                    blocked = mayra_desktop.action_browser_task({"action": "open_url", "url": "https://evil.example.com"})
+                    self.assertFalse(blocked.get("ok"))
+                    self.assertTrue(blocked.get("security_blocked"))
+
+                    not_listed = mayra_desktop.action_browser_task({"action": "open_url", "url": "https://unlisted.example.org"})
+                    self.assertFalse(not_listed.get("ok"))
+                    self.assertTrue(not_listed.get("security_blocked"))
+
+                    allowed = mayra_desktop.action_browser_task({"action": "open_url", "url": "https://www.youtube.com"})
+                    self.assertTrue(allowed.get("ok"), allowed)
+
+                    # Clear permissions
+                    cleared = mayra_desktop.action_browser_task({"action": "clear_origin_permissions"})
+                    self.assertTrue(cleared.get("ok"))
+                    self.assertEqual(cleared["policy"]["origin_permissions"], {})
+            finally:
+                sess._permissions_file = old_perm_file
+
+    def test_new_dom_actions_aliases_mode_switch_reconnect_and_metrics(self) -> None:
+        with patch.object(mayra_desktop, "BROWSER_SESSION", self.session):
+            opened = mayra_desktop.action_browser_task({"action": "open_url", "url": "https://www.google.com", "headless": True})
+            self.assertTrue(opened.get("ok"), opened)
+            self.assertTrue(opened.get("headless"))
+
+            # Switch to headed mode while preserving profile
+            sw = mayra_desktop.action_browser_task({"action": "set_mode", "headless": False})
+            self.assertTrue(sw.get("ok"), sw)
+            self.assertFalse(sw.get("headless"))
+
+            # Reconnect persistent session
+            rec = mayra_desktop.action_browser_task({"action": "reconnect"})
+            self.assertTrue(rec.get("ok"), rec)
+            self.assertTrue(rec.get("reconnected"))
+
+            # page info, extract_text, accessibility_tree, press, scroll amount alias
+            info = mayra_desktop.action_browser_task({"action": "get_page_info"})
+            self.assertTrue(info.get("ok"), info)
+            self.assertIn("forms_count", info)
+            self.assertNotIn("cookies", info)
+
+            ext = mayra_desktop.action_browser_task({"action": "extract_text"})
+            self.assertTrue(ext.get("ok"), ext)
+            self.assertTrue(ext.get("untrusted_content"))
+
+            ax = mayra_desktop.action_browser_task({"action": "accessibility_tree"})
+            self.assertTrue(ax.get("ok"), ax)
+            self.assertIn("tree", ax)
+
+            pr = mayra_desktop.action_browser_task({"action": "press", "key": "Enter"})
+            self.assertTrue(pr.get("ok"), pr)
+
+            sc = mayra_desktop.action_browser_task({"action": "scroll", "direction": "down", "amount": 400})
+            self.assertTrue(sc.get("ok"), sc)
+            self.assertEqual(sc.get("delta_y"), 400)
+
+            # Tabs using tab_id alias
+            nt = mayra_desktop.action_browser_task({"action": "new_tab", "url": "https://www.wikipedia.org"})
+            self.assertTrue(nt.get("ok"), nt)
+            st = mayra_desktop.action_browser_task({"action": "switch_tab", "tab_id": 0})
+            self.assertTrue(st.get("ok"), st)
+            ct = mayra_desktop.action_browser_task({"action": "close_tab", "tab_id": 1})
+            self.assertTrue(ct.get("ok"), ct)
+
+            # Status reports DOM action count, 0 screenshots, and readable Myra logs
+            stat = mayra_desktop.action_browser_task({"action": "status"})
+            self.assertTrue(stat.get("ok"))
+            self.assertGreaterEqual(stat.get("total_dom_actions", 0), 5)
+            self.assertEqual(stat.get("total_screenshots"), 0)
+            self.assertTrue(any(str(e.get("message", "")).startswith("Myra:") for e in stat.get("recent_activity", [])))
+
+    def test_7_layer_locator_priority_and_visual_fallback(self) -> None:
+        class _PriorityPage:
+            def __init__(self, fail_all: bool = False) -> None:
+                self.calls: List[str] = []
+                self._fail_all = fail_all
+
+            def _mk(self, label: str) -> Any:
+                self.calls.append(label)
+                page_ref = self
+
+                class _L:
+                    first = property(lambda s: s)
+
+                    def count(self) -> int:
+                        if page_ref._fail_all:
+                            return 0
+                        return 1 if label == "role:button" else 0
+
+                    def is_visible(self) -> bool:
+                        return True
+
+                    def is_enabled(self) -> bool:
+                        return True
+
+                return _L()
+
+            def get_by_role(self, role: str, name: str = "") -> Any:
+                return self._mk(f"role:{role}")
+
+            def get_by_label(self, text: str, exact: bool = False) -> Any:
+                return self._mk("label")
+
+            def get_by_placeholder(self, text: str, exact: bool = False) -> Any:
+                return self._mk("placeholder")
+
+            def get_by_text(self, text: str, exact: bool = False) -> Any:
+                return self._mk("text")
+
+            def locator(self, sel: str) -> Any:
+                return self._mk(f"locator:{sel}")
+
+        p_hit = _PriorityPage(fail_all=False)
+        loc, strat = mayra_desktop._playwright_resolve_locator(p_hit, "Search", role="button")
+        self.assertIsNotNone(loc)
+        self.assertEqual(strat, "role:button[name=Search]")
+        self.assertEqual(p_hit.calls[0], "role:button")
+
+        p_miss = _PriorityPage(fail_all=True)
+        loc_none, strat_none = mayra_desktop._playwright_resolve_locator(p_miss, "GhostButton")
+        self.assertIsNone(loc_none)
+        self.assertEqual(strat_none, "visual_fallback")
+        # Confirm fallback order checks role -> label -> placeholder -> text -> id -> css
+        idx_role = p_miss.calls.index("role:button")
+        idx_label = p_miss.calls.index("label")
+        idx_ph = p_miss.calls.index("placeholder")
+        idx_text = p_miss.calls.index("text")
+        idx_id = p_miss.calls.index("locator:#GhostButton")
+        self.assertTrue(idx_role < idx_label < idx_ph < idx_text < idx_id)
 
 
 if __name__ == "__main__":
