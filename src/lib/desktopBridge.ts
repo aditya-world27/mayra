@@ -157,10 +157,14 @@ let activityLogger: ActivityLogger | null = null;
 let authHeadersGetter: AuthHeadersGetter | null = null;
 let activeControllers = new Set<AbortController>();
 const listeners = new Set<(snap: DesktopBridgeSnapshot) => void>();
-const recentToolCalls = new Map<string, number>();
-const DUPLICATE_CALL_WINDOW_MS = 2200;
+const recentToolCallIds = new Map<string, number>();
+export const DUPLICATE_CALL_WINDOW_MS = 2200;
 
-function isDuplicateDesktopCall(endpoint: string, body: Record<string, unknown>): boolean {
+export function isDuplicateDesktopCall(
+  endpoint: string,
+  body: Record<string, unknown>,
+  toolCallId?: string
+): boolean {
   // Never block read-only health/state polling or screenshots
   if (
     endpoint === "/screen_read" ||
@@ -171,22 +175,25 @@ function isDuplicateDesktopCall(endpoint: string, body: Record<string, unknown>)
   ) {
     return false;
   }
-  const cleanPayload = { ...body };
-  delete cleanPayload._agent_task_id;
-  delete cleanPayload._agent_step;
-  const sig = `${endpoint}::${JSON.stringify(cleanPayload)}`;
+  const effectiveId = String(
+    toolCallId || body?._tool_call_id || body?.tool_call_id || ""
+  ).trim();
+  // Only block exact duplicate tool call IDs so repeated actions like pressing Enter twice always work.
+  if (!effectiveId) {
+    return false;
+  }
   const now = Date.now();
-  const prev = recentToolCalls.get(sig);
+  const prev = recentToolCallIds.get(effectiveId);
   // Prune stale entries lightly
-  if (recentToolCalls.size > 40) {
-    for (const [k, ts] of recentToolCalls.entries()) {
-      if (now - ts > DUPLICATE_CALL_WINDOW_MS * 2) recentToolCalls.delete(k);
+  if (recentToolCallIds.size > 40) {
+    for (const [k, ts] of recentToolCallIds.entries()) {
+      if (now - ts > DUPLICATE_CALL_WINDOW_MS * 2) recentToolCallIds.delete(k);
     }
   }
   if (prev && now - prev < DUPLICATE_CALL_WINDOW_MS) {
     return true;
   }
-  recentToolCalls.set(sig, now);
+  recentToolCallIds.set(effectiveId, now);
   return false;
 }
 
@@ -892,14 +899,20 @@ function isDestructiveOrOverwriteAction(path: string, body: Record<string, unkno
 export async function callDesktopHelper<T = Record<string, unknown>>(
   path: string,
   body: Record<string, unknown> = {},
-  options?: { skipConfirm?: boolean; timeoutMs?: number; silent?: boolean; allowDuplicate?: boolean }
+  options?: {
+    skipConfirm?: boolean;
+    timeoutMs?: number;
+    silent?: boolean;
+    allowDuplicate?: boolean;
+    toolCallId?: string;
+  }
 ): Promise<DesktopCallResult<T>> {
   const normPath = path.startsWith("/") ? path : `/${path}`;
   const baseUrl = readUrl();
   const token = readToken();
 
-  if (!options?.allowDuplicate && isDuplicateDesktopCall(normPath, body || {})) {
-    const msg = `Blocked duplicate tool call (${normPath}) within ${DUPLICATE_CALL_WINDOW_MS}ms.`;
+  if (!options?.allowDuplicate && isDuplicateDesktopCall(normPath, body || {}, options?.toolCallId)) {
+    const msg = `Blocked duplicate tool call ID (${options?.toolCallId || body?.tool_call_id || normPath}) within ${DUPLICATE_CALL_WINDOW_MS}ms.`;
     logDesktopEvent(`Duplicate blocked: ${normPath}`, msg, "restricted");
     return { ok: false, duplicate: true, error: msg };
   }
@@ -1571,7 +1584,7 @@ export interface ExecutedDesktopToolOutput {
 export async function executeDesktopToolCall(
   toolName: string,
   args: Record<string, unknown>,
-  agentMeta?: { taskId?: string; stepIndex?: number; skipConfirm?: boolean }
+  agentMeta?: { taskId?: string; stepIndex?: number; skipConfirm?: boolean; toolCallId?: string }
 ): Promise<ExecutedDesktopToolOutput> {
   const endpoint = TOOL_TO_ENDPOINT[toolName];
   if (!endpoint) {
@@ -1726,6 +1739,7 @@ export async function executeDesktopToolCall(
 
   let res = await callDesktopHelper<Record<string, unknown>>(endpoint, payload, {
     skipConfirm: Boolean(agentMeta?.skipConfirm || endpoint === "/scroll"),
+    toolCallId: agentMeta?.toolCallId,
   });
 
   // Compatibility fallback if the user's local Kali PC still runs an older mayra_desktop.py without /scroll, /close_tab, or /close_app
@@ -1912,8 +1926,11 @@ export async function executeDesktopToolCall(
         ? `Removed ${String(data.cleared ?? 0)} local entries`
         : `${String(data.count ?? 0)} non-secret entries`;
   } else if (endpoint === "/type_text") {
+    const isUnverified = data.status === "unverified" || data.unverified === true || data.verified_text === false;
     title = `Typed Text (${String(data.typed_chars ?? 0)} chars)`;
-    subtitle = "Verified via user confirmation";
+    subtitle = isUnverified
+      ? `Unverified (${String(data.verification_method || "not confirmed")}) — not retyped`
+      : `Verified via ${String(data.verification_method || "screen check")}`;
   } else if (endpoint === "/press_key") {
     title = `Pressed Key: ${String(args.key || "")}`;
     subtitle = "Executed on desktop";

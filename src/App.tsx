@@ -4189,7 +4189,7 @@ export default function App() {
                 }
               }
 
-              if (pendingDesktopPayload && depth < 5) {
+              if (pendingDesktopPayload && depth < 25) {
                 const executedResults: Array<{
                   id: string;
                   name: string;
@@ -4203,7 +4203,9 @@ export default function App() {
                   if (controller.signal.aborted) {
                     throw new DOMException("Aborted", "AbortError");
                   }
-                  const execOut = await executePluginToolCall(call.name, call.args || {});
+                  const execOut = await executePluginToolCall(call.name, call.args || {}, {
+                    toolCallId: call.id,
+                  });
                   executedResults.push({
                     id: call.id,
                     name: call.name,

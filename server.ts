@@ -33,6 +33,12 @@ import {
   type SavedContact,
 } from "./server/integrations.ts";
 import {
+  buildAgentSummary,
+  MAX_AGENT_STEPS,
+  recordToolError,
+  type AgentStopReason,
+} from "./server/agentReliability.ts";
+import {
   DESKTOP_TOOL_DECLARATIONS,
   GROQ_DESKTOP_TOOLS,
   isDesktopToolName,
@@ -621,6 +627,7 @@ interface PendingDesktopContinuation {
   groundingSources: GroundingSource[];
   agentTrace: AgentTraceStep[];
   turnCount: number;
+  errorCounts?: Record<string, number>;
   createdAt: number;
   clientPluginToolNames?: string[];
   extraAllowedDirs?: string[];
@@ -859,9 +866,12 @@ async function callGeminiWithTools(params: {
   });
   collectSources(response);
 
-  // Resolve up to 6 rounds of multi-step function calls cleanly
+  // Resolve up to MAX_AGENT_STEPS (25) rounds of multi-step function calls cleanly
   let turnCount = 0;
-  while (response.functionCalls && response.functionCalls.length > 0 && turnCount < 6) {
+  const errorCounts: Record<string, number> = {};
+  let stopReason: AgentStopReason = "completed";
+  let repeatedErrorDetail: string | undefined;
+  while (response.functionCalls && response.functionCalls.length > 0 && turnCount < MAX_AGENT_STEPS) {
     turnCount += 1;
     const modelContent = response.candidates?.[0]?.content;
     if (!modelContent) break;
@@ -873,6 +883,7 @@ async function callGeminiWithTools(params: {
 
     const fnResponseParts: Part[] = [];
     const desktopCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+    let shouldAbortLoop = false;
     for (const fnCall of response.functionCalls) {
       const fnName = fnCall.name || "";
       const fnArgs = (fnCall.args || {}) as Record<string, unknown>;
@@ -904,6 +915,14 @@ async function callGeminiWithTools(params: {
           ...outcome.trace,
         });
       }
+      const errCheck = recordToolError(errorCounts, fnName, outcome.toolResponse as Record<string, unknown>);
+      if (errCheck.shouldAbort) {
+        shouldAbortLoop = true;
+        stopReason = "repeated_error";
+        repeatedErrorDetail = String(
+          (outcome.toolResponse as Record<string, unknown>)?.error || errCheck.signature || fnName
+        ).slice(0, 180);
+      }
 
       fnResponseParts.push({
         functionResponse: {
@@ -912,6 +931,10 @@ async function callGeminiWithTools(params: {
           response: outcome.toolResponse,
         },
       });
+    }
+
+    if (shouldAbortLoop) {
+      break;
     }
 
     if (desktopCalls.length > 0) {
@@ -932,6 +955,7 @@ async function callGeminiWithTools(params: {
         groundingSources,
         agentTrace,
         turnCount,
+        errorCounts,
         createdAt: Date.now(),
         clientPluginToolNames: Array.from(clientToolNamesSet),
         extraAllowedDirs: params.extraAllowedDirs || [],
@@ -964,6 +988,15 @@ async function callGeminiWithTools(params: {
     collectSources(response);
   }
 
+  if (
+    stopReason === "completed" &&
+    response.functionCalls &&
+    response.functionCalls.length > 0 &&
+    turnCount >= MAX_AGENT_STEPS
+  ) {
+    stopReason = "max_steps";
+  }
+
   const mapPlaces = groundingSources.filter((s) => s.kind === "maps");
   if (mapPlaces.length > 0 && !actions.some((a) => a.type === "open_map")) {
     actions.push({
@@ -977,10 +1010,16 @@ async function callGeminiWithTools(params: {
     });
   }
 
-  const text = response.text?.trim();
-  if (!text) {
-    throw new Error("Gemini returned an empty response.");
-  }
+  const rawText = stopReason === "repeated_error" || stopReason === "max_steps" ? "" : response.text?.trim();
+  const text =
+    rawText ||
+    buildAgentSummary({
+      actions,
+      trace: agentTrace,
+      stopReason: rawText ? "completed" : stopReason === "completed" ? "empty_model_response" : stopReason,
+      repeatedErrorDetail,
+      stepsUsed: turnCount,
+    });
 
   const executionPlan = TaskPlanner.reconcilePlanWithTrace(params.executionPlan, agentTrace);
   return { text, actions, autoSavedMemories, groundingSources, agentTrace, executionPlan };
@@ -1096,13 +1135,16 @@ async function callGroqChat(params: {
   let data = await res.json();
   let assistantMsg = data?.choices?.[0]?.message;
 
-  // Execute Groq tool calls up to 6 rounds
+  // Execute Groq tool calls up to MAX_AGENT_STEPS (25) rounds
   let rounds = 0;
+  const errorCounts: Record<string, number> = {};
+  let stopReason: AgentStopReason = "completed";
+  let repeatedErrorDetail: string | undefined;
   while (
     assistantMsg?.tool_calls &&
     Array.isArray(assistantMsg.tool_calls) &&
     assistantMsg.tool_calls.length > 0 &&
-    rounds < 6
+    rounds < MAX_AGENT_STEPS
   ) {
     rounds += 1;
     messages.push({
@@ -1112,6 +1154,7 @@ async function callGroqChat(params: {
     });
 
     const desktopCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+    let shouldAbortLoop = false;
     for (const tc of assistantMsg.tool_calls) {
       const fnName = String(tc?.function?.name || "");
       let fnArgs: Record<string, unknown> = {};
@@ -1148,12 +1191,24 @@ async function callGroqChat(params: {
           ...outcome.trace,
         });
       }
+      const errCheck = recordToolError(errorCounts, fnName, outcome.toolResponse as Record<string, unknown>);
+      if (errCheck.shouldAbort) {
+        shouldAbortLoop = true;
+        stopReason = "repeated_error";
+        repeatedErrorDetail = String(
+          (outcome.toolResponse as Record<string, unknown>)?.error || errCheck.signature || fnName
+        ).slice(0, 180);
+      }
 
       messages.push({
         role: "tool",
         tool_call_id: tc.id,
         content: JSON.stringify(outcome.toolResponse),
       });
+    }
+
+    if (shouldAbortLoop) {
+      break;
     }
 
     if (desktopCalls.length > 0) {
@@ -1174,6 +1229,7 @@ async function callGroqChat(params: {
         groundingSources: [],
         agentTrace,
         turnCount: rounds,
+        errorCounts,
         createdAt: Date.now(),
         clientPluginToolNames: Array.from(clientToolNamesSet),
         extraAllowedDirs: params.extraAllowedDirs || [],
@@ -1201,10 +1257,26 @@ async function callGroqChat(params: {
     assistantMsg = data?.choices?.[0]?.message;
   }
 
-  const text = String(assistantMsg?.content || "").trim();
-  if (!text) {
-    throw new Error("Groq returned an empty response.");
+  if (
+    stopReason === "completed" &&
+    assistantMsg?.tool_calls &&
+    Array.isArray(assistantMsg.tool_calls) &&
+    assistantMsg.tool_calls.length > 0 &&
+    rounds >= MAX_AGENT_STEPS
+  ) {
+    stopReason = "max_steps";
   }
+
+  const rawText = stopReason === "repeated_error" || stopReason === "max_steps" ? "" : String(assistantMsg?.content || "").trim();
+  const text =
+    rawText ||
+    buildAgentSummary({
+      actions,
+      trace: agentTrace,
+      stopReason: rawText ? "completed" : stopReason === "completed" ? "empty_model_response" : stopReason,
+      repeatedErrorDetail,
+      stepsUsed: rounds,
+    });
   const executionPlan = TaskPlanner.reconcilePlanWithTrace(params.executionPlan, agentTrace);
   return { text, actions, autoSavedMemories, agentTrace, executionPlan };
 }
@@ -4481,14 +4553,62 @@ echo "============================================================"
       const contAllowedDirs =
         sess.extraAllowedDirs ?? (await loadUserAllowedDirs(sess.userId, isLocalSocketRequest(req)));
 
+      sess.errorCounts = sess.errorCounts || {};
+      let contStopReason: AgentStopReason = "completed";
+      let contRepeatedErrorDetail: string | undefined;
+
       for (const item of results) {
         if (item.action) sess.actions.push(item.action);
+        const isUnverified =
+          item.toolResponse?.status === "unverified" || item.toolResponse?.unverified === true;
         sess.agentTrace.push({
           step: sess.agentTrace.length + 1,
           tool: item.name,
-          status: item.toolResponse?.ok ? "verified" : "error",
-          detail: String(item.action?.subtitle || item.toolResponse?.error || "Desktop helper executed"),
+          status: item.toolResponse?.ok ? (isUnverified ? "unverified" : "verified") : "error",
+          detail: String(
+            item.action?.subtitle ||
+              item.toolResponse?.verification_detail ||
+              item.toolResponse?.error ||
+              "Desktop helper executed"
+          ),
         });
+        const errCheck = recordToolError(sess.errorCounts, item.name, item.toolResponse || {});
+        if (errCheck.shouldAbort) {
+          contStopReason = "repeated_error";
+          contRepeatedErrorDetail = String(
+            item.toolResponse?.error || errCheck.signature || item.name
+          ).slice(0, 180);
+        }
+      }
+
+      if (contStopReason === "repeated_error") {
+        const replyText = buildAgentSummary({
+          actions: sess.actions,
+          trace: sess.agentTrace,
+          stopReason: contStopReason,
+          repeatedErrorDetail: contRepeatedErrorDetail,
+          stepsUsed: sess.turnCount,
+        });
+        const words = replyText.split(/(\s+)/);
+        const batchSize = Math.max(2, Math.ceil(words.length / 26));
+        for (let i = 0; i < words.length; i += batchSize) {
+          if (aborted) return;
+          writeEvent("delta", { delta: words.slice(i, i + batchSize).join("") });
+          await new Promise((r) => setTimeout(r, 18));
+        }
+        writeEvent("done", {
+          response: replyText,
+          spokenText: sanitizeForSpeech(replyText, sess.language),
+          providerUsed: sess.provider,
+          modelUsed: sess.model,
+          actions: sess.actions,
+          executionPlan: TaskPlanner.reconcilePlanWithTrace(sess.executionPlan, sess.agentTrace),
+          agentTrace: sess.agentTrace,
+          autoSavedMemories: sess.autoSavedMemories,
+          groundingSources: sess.groundingSources,
+        });
+        res.end();
+        return;
       }
 
       if (sess.provider === "gemini" && sess.geminiContents && sess.geminiConfig) {
@@ -4536,7 +4656,7 @@ echo "============================================================"
           config: sess.geminiConfig,
         });
 
-        while (response.functionCalls && response.functionCalls.length > 0 && sess.turnCount < 6) {
+        while (response.functionCalls && response.functionCalls.length > 0 && sess.turnCount < MAX_AGENT_STEPS) {
           sess.turnCount += 1;
           const modelContent = response.candidates?.[0]?.content;
           if (!modelContent) break;
@@ -4545,6 +4665,7 @@ echo "============================================================"
           const nextFnParts: Part[] = [];
           const nextDesktopCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
           const sessPluginSet = new Set(sess.clientPluginToolNames || []);
+          let shouldAbortLoop = false;
           for (const fnCall of response.functionCalls) {
             const fnName = fnCall.name || "";
             const fnArgs = (fnCall.args || {}) as Record<string, unknown>;
@@ -4570,6 +4691,18 @@ echo "============================================================"
             if (outcome.trace) {
               sess.agentTrace.push({ step: sess.agentTrace.length + 1, ...outcome.trace });
             }
+            const errCheck = recordToolError(
+              sess.errorCounts,
+              fnName,
+              outcome.toolResponse as Record<string, unknown>
+            );
+            if (errCheck.shouldAbort) {
+              shouldAbortLoop = true;
+              contStopReason = "repeated_error";
+              contRepeatedErrorDetail = String(
+                (outcome.toolResponse as Record<string, unknown>)?.error || errCheck.signature || fnName
+              ).slice(0, 180);
+            }
             nextFnParts.push({
               functionResponse: {
                 id: fnCall.id,
@@ -4577,6 +4710,10 @@ echo "============================================================"
                 response: outcome.toolResponse,
               },
             });
+          }
+
+          if (shouldAbortLoop) {
+            break;
           }
 
           if (nextDesktopCalls.length > 0) {
@@ -4599,9 +4736,25 @@ echo "============================================================"
           });
         }
 
+        if (
+          contStopReason === "completed" &&
+          response.functionCalls &&
+          response.functionCalls.length > 0 &&
+          sess.turnCount >= MAX_AGENT_STEPS
+        ) {
+          contStopReason = "max_steps";
+        }
+
+        const rawReply = contStopReason === "repeated_error" || contStopReason === "max_steps" ? "" : response.text?.trim();
         const replyText =
-          response.text?.trim() ||
-          (sess.actions.length > 0 ? `Done! ${sess.actions.map((a) => a.title).join(" · ")}` : "Done.");
+          rawReply ||
+          buildAgentSummary({
+            actions: sess.actions,
+            trace: sess.agentTrace,
+            stopReason: rawReply ? "completed" : contStopReason === "completed" ? "empty_model_response" : contStopReason,
+            repeatedErrorDetail: contRepeatedErrorDetail,
+            stepsUsed: sess.turnCount,
+          });
         const words = replyText.split(/(\s+)/);
         const batchSize = Math.max(2, Math.ceil(words.length / 26));
         for (let i = 0; i < words.length; i += batchSize) {
@@ -4672,7 +4825,12 @@ echo "============================================================"
       let gData = await sendGroq();
       let gMsg = gData?.choices?.[0]?.message;
 
-      while (gMsg?.tool_calls && Array.isArray(gMsg.tool_calls) && gMsg.tool_calls.length > 0 && sess.turnCount < 6) {
+      while (
+        gMsg?.tool_calls &&
+        Array.isArray(gMsg.tool_calls) &&
+        gMsg.tool_calls.length > 0 &&
+        sess.turnCount < MAX_AGENT_STEPS
+      ) {
         sess.turnCount += 1;
         sess.groqMessages.push({
           role: "assistant",
@@ -4681,6 +4839,7 @@ echo "============================================================"
         });
         const nextDesktopCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
         const sessPluginSet = new Set(sess.clientPluginToolNames || []);
+        let shouldAbortLoop = false;
         for (const tc of gMsg.tool_calls) {
           const fnName = String(tc?.function?.name || "");
           let fnArgs: Record<string, unknown> = {};
@@ -4711,11 +4870,27 @@ echo "============================================================"
           if (outcome.trace) {
             sess.agentTrace.push({ step: sess.agentTrace.length + 1, ...outcome.trace });
           }
+          const errCheck = recordToolError(
+            sess.errorCounts,
+            fnName,
+            outcome.toolResponse as Record<string, unknown>
+          );
+          if (errCheck.shouldAbort) {
+            shouldAbortLoop = true;
+            contStopReason = "repeated_error";
+            contRepeatedErrorDetail = String(
+              (outcome.toolResponse as Record<string, unknown>)?.error || errCheck.signature || fnName
+            ).slice(0, 180);
+          }
           sess.groqMessages.push({
             role: "tool",
             tool_call_id: tc.id,
             content: JSON.stringify(outcome.toolResponse),
           });
+        }
+
+        if (shouldAbortLoop) {
+          break;
         }
 
         if (nextDesktopCalls.length > 0) {
@@ -4733,9 +4908,26 @@ echo "============================================================"
         gMsg = gData?.choices?.[0]?.message;
       }
 
+      if (
+        contStopReason === "completed" &&
+        gMsg?.tool_calls &&
+        Array.isArray(gMsg.tool_calls) &&
+        gMsg.tool_calls.length > 0 &&
+        sess.turnCount >= MAX_AGENT_STEPS
+      ) {
+        contStopReason = "max_steps";
+      }
+
+      const rawReply = contStopReason === "repeated_error" || contStopReason === "max_steps" ? "" : String(gMsg?.content || "").trim();
       const replyText =
-        String(gMsg?.content || "").trim() ||
-        (sess.actions.length > 0 ? `Done! ${sess.actions.map((a) => a.title).join(" · ")}` : "Done.");
+        rawReply ||
+        buildAgentSummary({
+          actions: sess.actions,
+          trace: sess.agentTrace,
+          stopReason: rawReply ? "completed" : contStopReason === "completed" ? "empty_model_response" : contStopReason,
+          repeatedErrorDetail: contRepeatedErrorDetail,
+          stepsUsed: sess.turnCount,
+        });
       const words = replyText.split(/(\s+)/);
       const batchSize = Math.max(2, Math.ceil(words.length / 26));
       for (let i = 0; i < words.length; i += batchSize) {

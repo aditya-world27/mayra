@@ -88,8 +88,11 @@ const DESKTOP_TOOLS: PluginToolDef[] = DESKTOP_TOOL_DECLARATIONS.map((decl) => {
         destructive: name === "desktop_delete_path" || name === "desktop_run_shell",
       };
     },
-    async execute(args) {
-      const out = await executeDesktopToolCall(name, args, { skipConfirm: true });
+    async execute(args, ctx) {
+      const out = await executeDesktopToolCall(name, args, {
+        skipConfirm: true,
+        toolCallId: ctx?.toolCallId,
+      });
       const maybeAuditId =
         typeof out.toolResponse?.audit_id === "string" ? out.toolResponse.audit_id : undefined;
       return {

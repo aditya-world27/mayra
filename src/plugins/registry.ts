@@ -338,7 +338,8 @@ export function parsePluginMention(rawPrompt: string): {
 
 export async function executePluginToolCall(
   toolName: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  execMeta?: { toolCallId?: string }
 ): Promise<PluginToolExecutionOutcome> {
   const found = findPluginAndTool(toolName);
   if (!found) {
@@ -469,6 +470,7 @@ export async function executePluginToolCall(
     const outcome = await tool.execute(args || {}, {
       pluginId: plugin.id,
       settings,
+      toolCallId: execMeta?.toolCallId,
       requestDomainApproval: async (domain, purpose) => {
         if (isCustomDomainApproved(plugin.id, domain)) return true;
         const ok = await requestPluginConfirm({

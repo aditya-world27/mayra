@@ -68,6 +68,7 @@ export interface PluginToolPreview {
 export interface PluginToolExecutionContext {
   pluginId: string;
   settings: Record<string, unknown>;
+  toolCallId?: string;
   requestDomainApproval: (domain: string, purpose: string) => Promise<boolean>;
 }
 

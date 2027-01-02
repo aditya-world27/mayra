@@ -231,20 +231,30 @@ class TestLinuxDesktopControl(unittest.TestCase):
         self.assertFalse(bad["focus_verified"])
         self.assertIn("Terminal - zsh", bad["error"])
 
-        # Right window focused, but text did NOT appear -> fail honestly
+        # Right window focused, but AT-SPI cannot confirm text -> return "unverified" (NOT "failed") and never retype
+        run_calls: List[List[str]] = []
+
+        def _count_run(cmd: List[str], **_kwargs: Any) -> Dict[str, Any]:
+            run_calls.append(list(cmd))
+            return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
         with (
             patch.object(mayra_desktop, "IS_WINDOWS", False),
             patch.object(mayra_desktop.shutil, "which", side_effect=lambda b: "/usr/bin/xdotool" if b == "xdotool" else None),
             patch.object(mayra_desktop, "action_focus_window", return_value={"ok": True, "verified_focus": True}),
             patch.object(mayra_desktop, "_verify_window_focus", return_value=(True, "Untitled - Mousepad")),
             patch.object(mayra_desktop, "get_active_window_title", return_value="Untitled - Mousepad"),
-            patch.object(mayra_desktop, "_run_cancelable", return_value={"ok": True, "returncode": 0, "stdout": "", "stderr": ""}),
+            patch.object(mayra_desktop, "_run_cancelable", side_effect=_count_run),
             patch.object(mayra_desktop, "_verify_typed_text", return_value={"verified": False, "method": "atspi", "detail": "missing"}),
         ):
             miss = mayra_desktop.action_type_text({"text": "Line 1", "window_title": "Mousepad", "fast_mode": True})
-        self.assertFalse(miss["ok"])
+        self.assertTrue(miss["ok"])
+        self.assertEqual(miss["status"], "unverified")
+        self.assertTrue(miss["unverified"])
         self.assertFalse(miss["verified_text"])
         self.assertEqual(miss["verification_method"], "atspi")
+        self.assertNotIn("error", miss)
+        self.assertEqual(len(run_calls), 1)
 
     def test_simulated_editor_three_lines_save_test_txt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

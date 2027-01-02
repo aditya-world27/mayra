@@ -2054,10 +2054,12 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
         verified_text = bool(verify_res.get("verified"))
         verify_method = str(verify_res.get("method") or "unavailable")
         verify_detail = str(verify_res.get("detail") or "")
-        # If a verifier actually inspected the window/screen and could NOT find the typed text, fail honestly
-        if verify_method in ("atspi", "ocr") and not verified_text:
+        # Never report unverified typing as "failed" and never retype automatically.
+        if not verified_text:
             return {
-                "ok": False,
+                "ok": True,
+                "status": "unverified",
+                "unverified": True,
                 "typed_chars": len(text),
                 "method": method,
                 "fast_mode": fast_mode,
@@ -2066,13 +2068,15 @@ def action_type_text(body: Dict[str, Any]) -> Dict[str, Any]:
                 "verified_enter": enter_ok,
                 "verified_text": False,
                 "verification_method": verify_method,
-                "verification_detail": verify_detail,
+                "verification_detail": verify_detail or "Could not confirm typed text via AT-SPI or OCR.",
+                "unicode_text": has_non_ascii,
                 "active_window_title": active_title,
-                "error": f"Typed text did not appear in '{active_title or 'active window'}' (checked via {verify_method}).",
             }
 
     return {
         "ok": True,
+        "status": "verified" if verified_text else "unverified",
+        "unverified": not verified_text,
         "typed_chars": len(text),
         "method": method,
         "fast_mode": fast_mode,
@@ -7040,6 +7044,222 @@ def classify_shell_command(command: str) -> Tuple[str, str]:
     return "confirm", f"Command '{bin_name}' is not in the safe auto-run allowlist — confirm before running."
 
 
+MAX_SHELL_TIMEOUT_SEC = 120
+
+
+class PersistentBashSession:
+    """Maintains a single persistent bash session so cd and shell variables survive across commands."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._stdout_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._stderr_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._cwd: str = str(Path.home())
+
+    def _start_locked(self, env: Dict[str, str]) -> None:
+        self._kill_locked()
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            raise FileNotFoundError("bash is not installed")
+        self._stdout_q = queue.Queue()
+        self._stderr_q = queue.Queue()
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "bufsize": 1,
+            "cwd": str(Path.home()),
+            "env": env,
+        }
+        if not IS_WINDOWS and hasattr(os, "setsid"):
+            kwargs["preexec_fn"] = os.setsid
+        self._proc = subprocess.Popen([bash_bin, "--norc", "--noprofile"], **kwargs)
+        self._cwd = str(Path.home())
+
+        def _pump(stream: Any, q: "queue.Queue[Optional[str]]") -> None:
+            try:
+                for line in iter(stream.readline, ""):
+                    q.put(line)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        if self._proc.stdout is not None:
+            threading.Thread(target=_pump, args=(self._proc.stdout, self._stdout_q), daemon=True).start()
+        if self._proc.stderr is not None:
+            threading.Thread(target=_pump, args=(self._proc.stderr, self._stderr_q), daemon=True).start()
+
+    def _kill_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                if not IS_WINDOWS and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+                else:
+                    proc.kill()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill_locked()
+
+    def run(self, command: str, env: Dict[str, str], timeout_sec: int) -> Dict[str, Any]:
+        with self._lock:
+            session_reset = False
+            if self._proc is None or self._proc.poll() is not None:
+                if self._proc is not None:
+                    session_reset = True
+                self._start_locked(env)
+
+            proc = self._proc
+            assert proc is not None and proc.stdin is not None
+
+            # Drain any stale buffered lines before dispatching the new command
+            for q in (self._stdout_q, self._stderr_q):
+                while True:
+                    try:
+                        item = q.get_nowait()
+                        if item is None:
+                            break
+                    except queue.Empty:
+                        break
+
+            token = secrets.token_hex(8)
+            out_prefix = f"__MAYRA_OUT_{token}:"
+            err_marker = f"__MAYRA_ERR_{token}__"
+            script = (
+                f"{command}\n"
+                f"__mayra_cmd_rc=$?\n"
+                f"printf '\\n{out_prefix}%s:%s__\\n' \"$__mayra_cmd_rc\" \"$PWD\"\n"
+                f"printf '\\n{err_marker}\\n' >&2\n"
+            )
+            try:
+                proc.stdin.write(script)
+                proc.stdin.flush()
+            except Exception as exc:
+                self._kill_locked()
+                return {
+                    "ok": False,
+                    "timed_out": False,
+                    "session_reset": True,
+                    "error": f"Failed to write to persistent bash session: {exc}",
+                }
+
+            deadline = time.monotonic() + timeout_sec
+            out_chunks: List[str] = []
+            err_chunks: List[str] = []
+            out_done = False
+            err_done = False
+            returncode: Optional[int] = None
+            eof_hit = False
+
+            while not (out_done and err_done):
+                stopped = _check_desktop_stopped()
+                if stopped:
+                    self._kill_locked()
+                    return {**stopped, "session_reset": True}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kill_locked()
+                    return {
+                        "ok": False,
+                        "timed_out": True,
+                        "session_reset": True,
+                        "error": f"Shell command timed out after {timeout_sec} seconds.",
+                    }
+                wait_slice = min(0.15, remaining)
+                if not out_done:
+                    try:
+                        line = self._stdout_q.get(timeout=wait_slice)
+                        if line is None:
+                            out_done = True
+                            eof_hit = True
+                        elif out_prefix in line and line.rstrip("\r\n").endswith("__"):
+                            stripped = line.rstrip("\r\n")
+                            idx = stripped.find(out_prefix)
+                            before = stripped[:idx]
+                            if before:
+                                out_chunks.append(before)
+                            meta = stripped[idx + len(out_prefix) : -2]
+                            rc_str, _, new_cwd = meta.partition(":")
+                            try:
+                                returncode = int(rc_str)
+                            except ValueError:
+                                returncode = 0
+                            if new_cwd:
+                                self._cwd = new_cwd
+                            out_done = True
+                        else:
+                            out_chunks.append(line)
+                    except queue.Empty:
+                        pass
+                if not err_done:
+                    try:
+                        eline = self._stderr_q.get_nowait() if not out_done else self._stderr_q.get(timeout=wait_slice)
+                        if eline is None:
+                            err_done = True
+                            eof_hit = True
+                        elif err_marker in eline:
+                            idx = eline.find(err_marker)
+                            before = eline[:idx]
+                            if before:
+                                err_chunks.append(before)
+                            err_done = True
+                        else:
+                            err_chunks.append(eline)
+                    except queue.Empty:
+                        pass
+
+            raw_out = "".join(out_chunks)
+            raw_err = "".join(err_chunks)
+            # Remove the single separator newline emitted by our printf marker
+            if raw_out.endswith("\n"):
+                raw_out = raw_out[:-1]
+            if raw_err.endswith("\n"):
+                raw_err = raw_err[:-1]
+
+            if eof_hit and returncode is None:
+                rc = proc.poll()
+                returncode = 0 if rc is None else rc
+                self._kill_locked()
+                session_reset = True
+
+            final_rc = 0 if returncode is None else returncode
+            return {
+                "ok": final_rc == 0,
+                "returncode": final_rc,
+                "stdout": raw_out,
+                "stderr": raw_err,
+                "cwd": self._cwd,
+                "persistent_session": True,
+                "session_reset": session_reset,
+            }
+
+
+_PERSISTENT_BASH_SESSION = PersistentBashSession()
+
+
+def _reset_persistent_bash_session() -> None:
+    _PERSISTENT_BASH_SESSION.close()
+
+
 def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
     cfg = ensure_config()
     command = str(body.get("command") or "").strip()
@@ -7093,7 +7313,45 @@ def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
             "pid": proc.pid,
         }
 
-    timeout_sec = max(2, min(60, int(body.get("timeout_sec", 30) or 30)))
+    timeout_sec = max(2, min(MAX_SHELL_TIMEOUT_SEC, int(body.get("timeout_sec", 30) or 30)))
+    env = gui_env(cfg)
+
+    if not IS_WINDOWS and shutil.which("bash"):
+        try:
+            sess_res = _PERSISTENT_BASH_SESSION.run(command, env=env, timeout_sec=timeout_sec)
+        except FileNotFoundError as exc:
+            return {"ok": False, "risk": risk, "error": f"Command not found: {exc}"}
+        if sess_res.get("stopped") or sess_res.get("timed_out") or (
+            not sess_res.get("ok") and "returncode" not in sess_res
+        ):
+            return {
+                "ok": False,
+                "risk": risk,
+                "command": command,
+                "timeout_sec": timeout_sec,
+                **{k: v for k, v in sess_res.items() if k != "ok"},
+            }
+        raw_stdout = str(sess_res.get("stdout") or "")
+        raw_stderr = str(sess_res.get("stderr") or "")
+        stdout = raw_stdout[:MAX_SHELL_CHARS]
+        stderr = raw_stderr[:MAX_SHELL_CHARS]
+        truncated = len(raw_stdout) > MAX_SHELL_CHARS or len(raw_stderr) > MAX_SHELL_CHARS
+        rc = int(sess_res.get("returncode") or 0)
+        return {
+            "ok": rc == 0,
+            "risk": risk,
+            "command": command,
+            "returncode": rc,
+            "stdout": stdout,
+            "stderr": stderr,
+            "cwd": sess_res.get("cwd"),
+            "persistent_session": True,
+            "session_reset": bool(sess_res.get("session_reset")),
+            "timeout_sec": timeout_sec,
+            "truncated": truncated,
+            **({"error": stderr or f"Exited with status {rc}"} if rc != 0 else {}),
+        }
+
     try:
         if risk == "safe":
             tokens = shlex.split(command)
@@ -7101,7 +7359,7 @@ def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
                 tokens,
                 shell=False,
                 cwd=str(Path.home()),
-                env=gui_env(cfg),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
@@ -7111,7 +7369,7 @@ def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
                 command,
                 shell=True,
                 cwd=str(Path.home()),
-                env=gui_env(cfg),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
@@ -7131,6 +7389,7 @@ def action_run_shell(body: Dict[str, Any]) -> Dict[str, Any]:
         "returncode": proc.returncode,
         "stdout": stdout,
         "stderr": stderr,
+        "timeout_sec": timeout_sec,
         "truncated": truncated,
         **({"error": stderr or f"Exited with status {proc.returncode}"} if proc.returncode != 0 else {}),
     }
