@@ -35,9 +35,35 @@ function saveCache(items: LongTermMemoryEntry[]) {
   }
 }
 
+interface ApiMemoryRow {
+  id: string;
+  key: string;
+  text: string;
+  category: string;
+  source: string;
+  confidence?: number;
+  tags?: string[];
+  updatedAt?: string;
+}
+
+function mapApiMemory(m: ApiMemoryRow): LongTermMemoryEntry {
+  return {
+    id: m.id,
+    category: (m.category || "fact").toLowerCase(),
+    title: m.key || m.text.slice(0, 60),
+    content: m.text,
+    source: m.source || "cloud",
+    confidence: typeof m.confidence === "number" ? m.confidence / 100 : 0.9,
+    sensitive: false,
+    approved: true,
+    tags: Array.isArray(m.tags) ? m.tags : [],
+    updated_at: m.updatedAt || new Date().toISOString(),
+  };
+}
+
 export const LongTermMemoryPanel: React.FC = () => {
   const [items, setItems] = useState<LongTermMemoryEntry[]>(() => loadCache());
-  const [helperOnline, setHelperOnline] = useState(false);
+  const [backendLabel, setBackendLabel] = useState<string>("Cloud Sync");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [searchQ, setSearchQ] = useState("");
   const [title, setTitle] = useState("");
@@ -47,23 +73,44 @@ export const LongTermMemoryPanel: React.FC = () => {
   const [status, setStatus] = useState<string | null>(null);
 
   const refresh = async () => {
-    const snap = getDesktopHelperSnapshot();
-    setHelperOnline(snap.status === "connected");
-    if (snap.status !== "connected") return;
     try {
       const qs = categoryFilter !== "all" ? `?category=${encodeURIComponent(categoryFilter)}` : "";
-      const res = await fetch(`${snap.baseUrl}/db/memories${qs}`, {
-        headers: snap.token ? { "X-Mayra-Token": snap.token } : {},
-      });
-      if (!res.ok) return;
-      const json = (await res.json()) as { memories?: LongTermMemoryEntry[] };
-      if (Array.isArray(json.memories)) {
-        setItems(json.memories);
-        saveCache(json.memories);
+      const res = await fetch(`/api/memories${qs}`, { credentials: "include" });
+      if (res.ok) {
+        const json = (await res.json()) as { memories?: ApiMemoryRow[] };
+        if (Array.isArray(json.memories)) {
+          const mapped = json.memories.map(mapApiMemory);
+          setItems(mapped);
+          saveCache(mapped);
+          setBackendLabel("PostgreSQL");
+          return;
+        }
       }
     } catch {
-      // keep cache
+      // Fallback below
     }
+
+    const snap = getDesktopHelperSnapshot();
+    if (snap.status === "connected") {
+      try {
+        const qs = categoryFilter !== "all" ? `?category=${encodeURIComponent(categoryFilter)}` : "";
+        const res = await fetch(`${snap.baseUrl}/db/memories${qs}`, {
+          headers: snap.token ? { "X-Mayra-Token": snap.token } : {},
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { memories?: LongTermMemoryEntry[] };
+          if (Array.isArray(json.memories)) {
+            setItems(json.memories);
+            saveCache(json.memories);
+            setBackendLabel("SQLite WAL");
+            return;
+          }
+        }
+      } catch {
+        // keep cache
+      }
+    }
+    setBackendLabel("Offline Cache");
   };
 
   useEffect(() => {
@@ -74,6 +121,33 @@ export const LongTermMemoryPanel: React.FC = () => {
     e.preventDefault();
     if (!content.trim()) return;
     setStatus(null);
+
+    try {
+      const apiRes = await fetch("/api/memories", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          key: title.trim() || content.trim().slice(0, 60),
+          text: content.trim(),
+          category,
+          source: "mayra_brain_ui",
+          confidence: 92,
+        }),
+      });
+      if (apiRes.ok) {
+        const json = (await apiRes.json()) as { deduplicated?: boolean };
+        setStatus(json.deduplicated ? "Duplicate merged into existing memory." : "Saved to MAYRA PostgreSQL memory.");
+        setTitle("");
+        setContent("");
+        setSensitive(false);
+        await refresh();
+        return;
+      }
+    } catch {
+      // Fall back to desktop helper / offline cache
+    }
+
     const snap = getDesktopHelperSnapshot();
     if (snap.status === "connected") {
       const res = await postDesktopHelper("/db/memories/save", {
@@ -87,7 +161,7 @@ export const LongTermMemoryPanel: React.FC = () => {
       });
       if (res.ok) {
         const deduped = Boolean((res.data?.memory as { deduplicated?: boolean } | undefined)?.deduplicated);
-        setStatus(deduped ? "Duplicate merged into existing SQLite memory." : sensitive ? "Saved as pending approval." : "Saved to local SQLite memory.");
+        setStatus(deduped ? "Duplicate merged into existing memory." : sensitive ? "Saved as pending approval." : "Saved to local SQLite memory.");
         setTitle("");
         setContent("");
         setSensitive(false);
@@ -113,7 +187,7 @@ export const LongTermMemoryPanel: React.FC = () => {
     setTitle("");
     setContent("");
     setSensitive(false);
-    setStatus("Saved to offline cache (will persist in SQLite once helper connects).");
+    setStatus("Saved to offline cache (will sync once signed in or connected).");
   };
 
   const handleApprove = async (id: string) => {
@@ -129,6 +203,18 @@ export const LongTermMemoryPanel: React.FC = () => {
   };
 
   const handleDelete = async (id: string) => {
+    try {
+      const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (res.ok) {
+        await refresh();
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
     const snap = getDesktopHelperSnapshot();
     if (snap.status === "connected") {
       await postDesktopHelper("/db/memories/delete", { id });
@@ -146,6 +232,21 @@ export const LongTermMemoryPanel: React.FC = () => {
       await refresh();
       return;
     }
+    try {
+      const apiRes = await fetch(`/api/memories/search?q=${encodeURIComponent(q)}&limit=15`, {
+        credentials: "include",
+      });
+      if (apiRes.ok) {
+        const json = (await apiRes.json()) as { results?: ApiMemoryRow[] };
+        if (Array.isArray(json.results)) {
+          setItems(json.results.map(mapApiMemory));
+          setStatus(`Retrieved ${json.results.length} relevant memory match(es).`);
+          return;
+        }
+      }
+    } catch {
+      // Fallback below
+    }
     const snap = getDesktopHelperSnapshot();
     if (snap.status === "connected") {
       const res = await postDesktopHelper("/db/memories/search", { query: q, limit: 15 });
@@ -160,18 +261,14 @@ export const LongTermMemoryPanel: React.FC = () => {
   };
 
   const handleExport = async () => {
-    const snap = getDesktopHelperSnapshot();
-    let payload: unknown = { app: "mayra-ai", schema_version: 1, exported_at: new Date().toISOString(), tables: { memories: items } };
-    if (snap.status === "connected") {
-      try {
-        const res = await fetch(`${snap.baseUrl}/db/backup`, { headers: snap.token ? { "X-Mayra-Token": snap.token } : {} });
-        if (res.ok) {
-          const json = (await res.json()) as { backup?: unknown };
-          if (json.backup) payload = json.backup;
-        }
-      } catch {
-        // fallback to cache
+    let payload: unknown = { app: "mayra-ai", schema_version: 2, exported_at: new Date().toISOString(), tables: { memories: items } };
+    try {
+      const apiRes = await fetch("/api/memories/backup", { credentials: "include" });
+      if (apiRes.ok) {
+        payload = await apiRes.json();
       }
+    } catch {
+      // Fallback below
     }
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -187,13 +284,31 @@ export const LongTermMemoryPanel: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text()) as { app?: string; tables?: { memories?: LongTermMemoryEntry[] } };
-      if (parsed.app !== "mayra-ai" || !parsed.tables) {
+      const parsed = JSON.parse(await file.text()) as {
+        app?: string;
+        memories?: ApiMemoryRow[];
+        tables?: { memories?: LongTermMemoryEntry[] };
+      };
+      if (parsed.app !== "mayra-ai") {
         setStatus("Invalid backup JSON.");
         return;
       }
+      if (Array.isArray(parsed.memories)) {
+        const res = await fetch("/api/memories/restore", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ memories: parsed.memories }),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { inserted?: number; updated?: number };
+          setStatus(`Restored ${json.inserted || 0} new and merged ${json.updated || 0} memories.`);
+          await refresh();
+          return;
+        }
+      }
       const snap = getDesktopHelperSnapshot();
-      if (snap.status === "connected") {
+      if (snap.status === "connected" && parsed.tables) {
         const res = await postDesktopHelper("/db/restore", { backup: parsed, merge: true });
         if (res.ok) {
           setStatus("Restored memories into SQLite.");
@@ -201,7 +316,7 @@ export const LongTermMemoryPanel: React.FC = () => {
           return;
         }
       }
-      if (Array.isArray(parsed.tables.memories)) {
+      if (Array.isArray(parsed.tables?.memories)) {
         saveCache(parsed.tables.memories);
         setItems(parsed.tables.memories);
         setStatus("Restored memories into offline cache.");
@@ -219,7 +334,7 @@ export const LongTermMemoryPanel: React.FC = () => {
         <div>
           <h3 className="text-sm font-bold flex items-center gap-2" style={{ color: "var(--m-accent)" }}>
             <Database className="w-4 h-4" />
-            <span>Long-Term Structured Memory ({helperOnline ? "SQLite WAL" : "Offline Cache"})</span>
+            <span>Long-Term Structured Memory ({backendLabel})</span>
           </h3>
           <p className="text-[11px]" style={{ color: "var(--m-muted)" }}>
             Categorized, deduplicated, confidence-scored TF-IDF memory with automatic secret redaction and approval gate for sensitive facts.

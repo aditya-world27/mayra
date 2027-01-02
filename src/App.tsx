@@ -78,6 +78,10 @@ import {
 } from "./lib/voicePlaybackManager";
 import { Clipboard, Crown, Eye, GitBranch, Image as ImageIcon, Maximize2, Megaphone, Monitor, OctagonX, Play, Send, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import {
+  pushWorkspaceSnapshot,
+  writeCachedWorkspaceVersion,
+} from "./lib/workspaceSyncClient";
+import {
   ActivityLogItem,
   AiResponseMode,
   AutomationRunLog,
@@ -384,115 +388,57 @@ const DEFAULT_GF_MODE: GfModeConfig = {
 };
 
 const DEFAULT_MY_LIFE: MyLifeState = {
-  goals: [
-    {
-      id: "goal-1",
-      title: "Build MAYRA AI into complete Kali Linux Personal Assistant",
-      category: "Career",
-      horizon: "Short-Term",
-      progress: 80,
-      completed: false,
-      createdAt: "2026-01-01T00:00:00.000Z",
-    },
-  ],
-  milestones: [
-    {
-      id: "mile-1",
-      phase: "Phase 1 · Systems & AI Automation",
-      title: "Master Python + TypeScript full-stack desktop automation",
-      progress: 70,
-      completed: false,
-    },
-  ],
-  routines: [
-    {
-      id: "rt-1",
-      title: "Evening Coding & System Practice",
-      timeHHMM: "20:00",
-      recurring: "daily",
-      priority: "high",
-      reminderEnabled: true,
-      completionDates: [],
-      streak: 0,
-      createdAt: "2026-01-01T00:00:00.000Z",
-    },
-  ],
+  goals: [],
+  milestones: [],
+  routines: [],
 };
 
 const DEFAULT_PRODUCTIVITY: ProductivityState = {
-  notes: [
-    {
-      id: "note-1",
-      title: "MAYRA Automation Ideas",
-      content: "Voice shortcuts for VS Code, YouTube study music, and Kali Linux diagnostics.",
-      updatedAt: "2026-11-22T09:00:00.000Z",
-    },
-  ],
-  focusMinutesToday: 50,
-  completedPomodoros: 2,
-  agendaEvents: [
-    {
-      id: "ev-1",
-      title: "Python & Cybersecurity Lab",
-      date: new Date().toISOString().slice(0, 10),
-      timeHHMM: "18:30",
-      category: "Study",
-    },
-  ],
+  notes: [],
+  focusMinutesToday: 0,
+  completedPomodoros: 0,
+  agendaEvents: [],
 };
 
 const DEFAULT_LEARNING_SUBJECTS: LearningSubject[] = [
   {
     id: "cybersecurity",
     name: "Cybersecurity",
-    currentModule: "Network Reconnaissance & Linux Hardening",
-    hoursLogged: 14,
+    currentModule: "Linux Hardening & Defensive Fundamentals",
+    hoursLogged: 0,
     targetHours: 40,
     topics: [
-      { id: "cy-1", title: "TCP/IP & Nmap Scanning Fundamentals", done: true },
-      { id: "cy-2", title: "OWASP Top 10 & Web App Auditing", done: false },
-      { id: "cy-3", title: "Kali Linux Privilege & Firewall Auditing", done: false },
+      { id: "cy-1", title: "Linux Account, SSH & File Permission Hardening", done: false },
+      { id: "cy-2", title: "TCP/IP, Ports & Defensive Firewall Auditing", done: false },
+      { id: "cy-3", title: "OWASP Top 10 Defensive Controls", done: false },
     ],
     notes: "Practice in isolated local VMs only.",
   },
   {
     id: "python",
     name: "Python Engineering",
-    currentModule: "FastAPI, Playwright & Desktop Automation",
-    hoursLogged: 22,
+    currentModule: "Automation & Backend APIs",
+    hoursLogged: 0,
     targetHours: 50,
     topics: [
-      { id: "py-1", title: "Asyncio & FastAPI REST APIs", done: true },
-      { id: "py-2", title: "Playwright Browser Automation", done: true },
-      { id: "py-3", title: "PyAutoGUI & Screen Vision Pipelines", done: false },
+      { id: "py-1", title: "Asyncio & FastAPI REST APIs", done: false },
+      { id: "py-2", title: "Playwright Browser Automation", done: false },
+      { id: "py-3", title: "Desktop Helper & Testing", done: false },
     ],
-    notes: "Integrating Python automation bundle with MAYRA.",
+    notes: "",
   },
   {
     id: "japanese",
-    name: "Japanese (JLPT N5/N4)",
-    currentModule: "Hiragana, Katakana & Daily Conversation",
-    hoursLogged: 10,
+    name: "Japanese (JLPT N5)",
+    currentModule: "Hiragana, Katakana & Core Kanji",
+    hoursLogged: 0,
     targetHours: 45,
     topics: [
-      { id: "jp-1", title: "Hiragana & Katakana Fluency", done: true },
-      { id: "jp-2", title: "Essential Polite Verb Conjugation", done: false },
-      { id: "jp-3", title: "100 Core Kanji & Listening Practice", done: false },
+      { id: "jp-1", title: "46 Hiragana & 46 Katakana Fluency", done: false },
+      { id: "jp-2", title: "Minna no Nihongo Grammar & Polite Verbs", done: false },
+      { id: "jp-3", title: "103 JLPT N5 Kanji & Listening Practice", done: false },
     ],
-    notes: "Use Japanese Girl Nanami voice mode to practice listening.",
-  },
-  {
-    id: "bcom",
-    name: "B.Com Studies",
-    currentModule: "Corporate Accounting & Business Finance",
-    hoursLogged: 12,
-    targetHours: 35,
-    topics: [
-      { id: "bc-1", title: "Financial Statements & Balance Sheets", done: true },
-      { id: "bc-2", title: "Cost Accounting & Break-Even Analysis", done: false },
-      { id: "bc-3", title: "Business Law & Taxation Basics", done: false },
-    ],
-    notes: "Review ledger ratios before exams.",
+    notes: "",
   },
 ];
 
@@ -1438,6 +1384,7 @@ export default function App() {
   const outputMeterRafRef = useRef<number | null>(null);
   const workspaceHydratedUidRef = useRef<string | null>(null);
   const workspaceReadyToSyncRef = useRef(false);
+  const workspaceVersionRef = useRef<number | null>(null);
   const voiceInterruptEnabledRef = useRef<boolean>(true);
 
   const lastAudioUiEmitRef = useRef(0);
@@ -1764,6 +1711,11 @@ export default function App() {
         const data = await res.json();
         if (cancelled) return;
 
+        if (typeof data.version === "number" && Number.isFinite(data.version)) {
+          workspaceVersionRef.current = Math.floor(data.version);
+          writeCachedWorkspaceVersion(Math.floor(data.version));
+        }
+
         if (data.profile && typeof data.profile === "object") {
           setProfile((prev) => ({ ...prev, ...data.profile }));
         }
@@ -1801,14 +1753,14 @@ export default function App() {
               activities?: ActivityLogItem[];
             };
             if (ext.productivity) setProductivity(ext.productivity);
-            if (Array.isArray(ext.learningSubjects) && ext.learningSubjects.length > 0) {
+            if (Array.isArray(ext.learningSubjects)) {
               setLearningSubjects(ext.learningSubjects);
             }
-            if (Array.isArray(ext.workflows) && ext.workflows.length > 0) {
+            if (Array.isArray(ext.workflows)) {
               setWorkflows(ext.workflows);
             }
             if (Array.isArray(ext.runLogs)) setRunLogs(ext.runLogs);
-            if (Array.isArray(ext.shortcuts) && ext.shortcuts.length > 0) {
+            if (Array.isArray(ext.shortcuts)) {
               setShortcuts(ext.shortcuts);
             }
             if (Array.isArray(ext.activities)) setActivities(ext.activities);
@@ -1884,29 +1836,29 @@ export default function App() {
         }
         if (data.learning && typeof data.learning === "object") {
           const subj = (data.learning as { subjects?: LearningSubject[] }).subjects;
-          if (Array.isArray(subj) && subj.length > 0) setLearningSubjects(subj);
+          if (Array.isArray(subj)) setLearningSubjects(subj);
         }
-        if (Array.isArray(data.workflows) && data.workflows.length > 0) {
+        if (Array.isArray(data.workflows)) {
           setWorkflows(data.workflows);
         }
         if (Array.isArray(data.runLogs)) setRunLogs(data.runLogs);
-        if (Array.isArray(data.shortcuts) && data.shortcuts.length > 0) {
+        if (Array.isArray(data.shortcuts)) {
           setShortcuts(data.shortcuts);
         }
         if (Array.isArray(data.activities)) setActivities(data.activities);
         if (data.vault && typeof data.vault === "object") {
           setVault((prev) => ({ ...prev, ...(data.vault as Partial<VaultState>) }));
         }
-        if (Array.isArray(data.memories) && data.memories.length > 0) {
+        if (Array.isArray(data.memories)) {
           setMemories(data.memories);
         }
-        if (Array.isArray(data.projects) && data.projects.length > 0) {
+        if (Array.isArray(data.projects)) {
           setProjects(data.projects);
         }
-        if (Array.isArray(data.contacts) && data.contacts.length > 0) {
+        if (Array.isArray(data.contacts)) {
           setIntegrations((prev) => ({ ...prev, contacts: data.contacts }));
         }
-        if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+        if (Array.isArray(data.sessions)) {
           setSessions(data.sessions);
         }
         if (Array.isArray(data.folders)) {
@@ -1944,11 +1896,10 @@ export default function App() {
     const timer = setTimeout(async () => {
       try {
         const headers = await getAuthHeaders();
-        await fetch("/api/workspace", {
-          method: "PUT",
-          credentials: "include",
-          headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({
+        const result = await pushWorkspaceSnapshot({
+          headers,
+          baseVersion: workspaceVersionRef.current,
+          payload: {
             profile,
             studio,
             settings: {
@@ -1984,10 +1935,31 @@ export default function App() {
             contacts: integrations.contacts,
             sessions: sessions.slice(0, 50),
             folders,
-          }),
+          },
         });
+        if (result.status === "synced") {
+          workspaceVersionRef.current = result.version;
+        } else if (result.status === "conflict") {
+          workspaceVersionRef.current = result.currentVersion;
+          const srv = result.serverWorkspace as Record<string, unknown>;
+          // Safely align with newer server state instead of overwriting another device's edits
+          if (Array.isArray(srv.memories)) setMemories(srv.memories as MemoryItem[]);
+          if (Array.isArray(srv.projects)) setProjects(srv.projects as ProjectItem[]);
+          if (Array.isArray(srv.workflows)) setWorkflows(srv.workflows as AutomationWorkflow[]);
+          if (Array.isArray(srv.shortcuts)) setShortcuts(srv.shortcuts as CustomShortcut[]);
+          if (Array.isArray(srv.folders)) setFolders(srv.folders as ConversationFolder[]);
+          if (Array.isArray(srv.sessions)) setSessions(srv.sessions as ChatSession[]);
+          if (srv.myLife && typeof srv.myLife === "object") setMyLife(srv.myLife as MyLifeState);
+          if (srv.productivity && typeof srv.productivity === "object") {
+            setProductivity(srv.productivity as ProductivityState);
+          }
+          if (srv.learning && typeof srv.learning === "object") {
+            const subj = (srv.learning as { subjects?: LearningSubject[] }).subjects;
+            if (Array.isArray(subj)) setLearningSubjects(subj);
+          }
+        }
       } catch {
-        // Silent background sync retry on next change
+        // Offline queue automatically retains latest snapshot inside pushWorkspaceSnapshot
       }
     }, 1200);
 

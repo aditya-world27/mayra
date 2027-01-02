@@ -916,11 +916,43 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
+  const KNOWLEDGE_STORAGE_ROOT = path.resolve(process.cwd(), "data", "knowledge_files");
+
+  function getUserKnowledgeDir(userId: number): string {
+    const dir = path.resolve(KNOWLEDGE_STORAGE_ROOT, `user_${userId}`);
+    if (!dir.startsWith(KNOWLEDGE_STORAGE_ROOT + path.sep)) {
+      throw new Error("Invalid storage path boundary.");
+    }
+    return dir;
+  }
+
+  function resolveUserStorageFile(userId: number, storageKey: string | null | undefined): string | null {
+    if (!storageKey || storageKey.includes("\0") || storageKey.includes("..") || path.isAbsolute(storageKey)) {
+      return null;
+    }
+    const base = getUserKnowledgeDir(userId);
+    const resolved = path.resolve(base, storageKey);
+    if (!resolved.startsWith(base + path.sep)) return null;
+    if (fs.existsSync(resolved)) {
+      try {
+        const realBase = fs.realpathSync(base);
+        const realTarget = fs.realpathSync(resolved);
+        if (!realTarget.startsWith(realBase + path.sep)) return null;
+        return realTarget;
+      } catch {
+        return null;
+      }
+    }
+    return resolved;
+  }
+
   app.get("/api/knowledge/documents", requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const userId = req.dbUserId!;
       const collectionId = req.query.collectionId ? String(req.query.collectionId) : null;
+      const includeTrash = req.query.includeTrash === "true";
       const conds = [eq(knowledgeDocuments.userId, userId)];
+      if (!includeTrash) conds.push(isNull(knowledgeDocuments.deletedAt));
       if (collectionId) conds.push(eq(knowledgeDocuments.collectionClientId, collectionId));
       const rows = await db
         .select()
@@ -935,14 +967,78 @@ export function registerWorkspaceRoutes(app: Express) {
           name: d.name,
           mimeType: d.mimeType,
           sizeBytes: d.sizeBytes,
+          category: d.category || "general",
+          tags: Array.isArray(d.tagsJson) ? d.tagsJson : [],
+          sha256: d.sha256 || null,
+          hasFileBytes: Boolean(d.storageKey),
           previewText: d.previewText,
           summaryShort: d.summaryShort,
           summaryDetailed: d.summaryDetailed,
           keyPoints: d.keyPointsJson || [],
           actionItems: d.actionItemsJson || [],
+          deletedAt: d.deletedAt ? d.deletedAt.toISOString() : null,
           createdAt: d.createdAt.toISOString(),
         })),
       });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get("/api/knowledge/trash", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const rows = await db
+        .select()
+        .from(knowledgeDocuments)
+        .where(and(eq(knowledgeDocuments.userId, req.dbUserId!), isNotNull(knowledgeDocuments.deletedAt)))
+        .orderBy(desc(knowledgeDocuments.deletedAt));
+      res.json({
+        documents: rows.map((d) => ({
+          id: d.clientId,
+          name: d.name,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          category: d.category || "general",
+          deletedAt: d.deletedAt ? d.deletedAt.toISOString() : null,
+          createdAt: d.createdAt.toISOString(),
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get("/api/knowledge/search", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const q = String(req.query.q || "").trim().toLowerCase();
+      if (!q) return res.json({ results: [] });
+      const rows = await db
+        .select()
+        .from(knowledgeDocuments)
+        .where(and(eq(knowledgeDocuments.userId, req.dbUserId!), isNull(knowledgeDocuments.deletedAt)));
+      const tokens = q.split(/\s+/).filter((t) => t.length >= 2);
+      const scored = rows
+        .map((d) => {
+          const hay = `${d.name} ${d.category || ""} ${(d.tagsJson || []).join(" ")} ${d.summaryShort || ""} ${d.contentText || ""}`.toLowerCase();
+          let score = 0;
+          for (const tok of tokens) {
+            if (d.name.toLowerCase().includes(tok)) score += 3;
+            if (hay.includes(tok)) score += 1;
+          }
+          return {
+            id: d.clientId,
+            name: d.name,
+            mimeType: d.mimeType,
+            sizeBytes: d.sizeBytes,
+            category: d.category || "general",
+            snippet: (d.summaryShort || d.previewText || "").slice(0, 220),
+            score,
+          };
+        })
+        .filter((r) => r.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 25);
+      res.json({ results: scored, query: q });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err) });
     }
@@ -958,47 +1054,200 @@ export function registerWorkspaceRoutes(app: Express) {
         base64Data,
         textContent,
         collectionId = null,
+        category = "general",
+        tags = [],
       } = req.body || {};
-      const safeName = path.basename(String(name)).slice(0, 160) || "document.txt";
-      const byteSize = Number(sizeBytes) || (base64Data ? Math.floor((String(base64Data).length * 3) / 4) : 0);
-      if (byteSize > 12 * 1024 * 1024) {
-        res.status(413).json({ error: "File exceeds 12 MB maximum limit." });
+
+      const b64Clean = typeof base64Data === "string"
+        ? base64Data.replace(/^data:[^;]+;base64,/, "").trim()
+        : "";
+      const rawBuf = b64Clean
+        ? Buffer.from(b64Clean, "base64")
+        : typeof textContent === "string"
+          ? Buffer.from(textContent, "utf8")
+          : null;
+      const byteSize = rawBuf ? rawBuf.length : Number(sizeBytes) || 0;
+
+      // Strict MIME/extension/size validation & filename sanitization
+      const { validateUploadMetadata } = await import("./workspaceValidation.ts");
+      const cryptoMod = await import("crypto");
+      const checked = validateUploadMetadata(name, mimeType, byteSize);
+      if (!checked.ok) {
+        res.status(checked.status).json({ error: checked.error });
         return;
       }
 
       const keys = await getUserDecryptedKeys(userId);
       const { contentText, previewText } = await extractTextFromUploadedFile({
-        name: safeName,
-        mimeType: String(mimeType),
-        base64Data: typeof base64Data === "string" ? base64Data : undefined,
+        name: checked.safeName,
+        mimeType: checked.mime,
+        base64Data: b64Clean || undefined,
         textContent: typeof textContent === "string" ? textContent : undefined,
         geminiKey: keys.geminiKey,
       });
 
+      let storageKey: string | null = null;
+      let sha256: string | null = null;
+      if (rawBuf && rawBuf.length > 0) {
+        const userDir = getUserKnowledgeDir(userId);
+        fs.mkdirSync(userDir, { recursive: true, mode: 0o700 });
+        storageKey = `${cryptoMod.randomUUID()}${checked.ext}`;
+        const dest = resolveUserStorageFile(userId, storageKey);
+        if (!dest) {
+          res.status(400).json({ error: "Invalid file storage destination." });
+          return;
+        }
+        fs.writeFileSync(dest, rawBuf, { mode: 0o600 });
+        sha256 = cryptoMod.createHash("sha256").update(rawBuf).digest("hex");
+      }
+
       const clientId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const safeTags = Array.isArray(tags) ? tags.map((t) => String(t).trim().slice(0, 40)).filter(Boolean).slice(0, 12) : [];
+      const safeCategory = String(category || "general").trim().slice(0, 40) || "general";
+
       await db.insert(knowledgeDocuments).values({
         userId,
         clientId,
         collectionClientId: collectionId ? String(collectionId) : null,
-        name: safeName,
-        mimeType: String(mimeType),
+        name: checked.safeName,
+        mimeType: checked.mime,
         sizeBytes: byteSize,
+        storageKey,
+        sha256,
+        category: safeCategory,
+        tagsJson: safeTags,
         contentText,
         previewText,
+        deletedAt: null,
       });
+      await recordAudit(userId, "knowledge.uploaded", `Uploaded "${checked.safeName}" (${byteSize} bytes)`);
 
       res.json({
         ok: true,
         document: {
           id: clientId,
           collectionId: collectionId ? String(collectionId) : null,
-          name: safeName,
-          mimeType: String(mimeType),
+          name: checked.safeName,
+          mimeType: checked.mime,
           sizeBytes: byteSize,
+          category: safeCategory,
+          tags: safeTags,
+          sha256,
+          hasFileBytes: Boolean(storageKey),
           previewText,
           createdAt: new Date().toISOString(),
         },
       });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get("/api/knowledge/documents/:clientId/preview", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const userId = req.dbUserId!;
+      const rows = await db
+        .select()
+        .from(knowledgeDocuments)
+        .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, String(req.params.clientId))))
+        .limit(1);
+      if (!rows[0]) return res.status(404).json({ error: "Document not found." });
+      const doc = rows[0];
+      res.json({
+        id: doc.clientId,
+        name: doc.name,
+        mimeType: doc.mimeType,
+        sizeBytes: doc.sizeBytes,
+        category: doc.category,
+        tags: doc.tagsJson || [],
+        sha256: doc.sha256,
+        hasFileBytes: Boolean(doc.storageKey),
+        previewText: doc.previewText,
+        summaryShort: doc.summaryShort,
+        summaryDetailed: doc.summaryDetailed,
+        keyPoints: doc.keyPointsJson || [],
+        actionItems: doc.actionItemsJson || [],
+      });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get("/api/knowledge/documents/:clientId/download", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const userId = req.dbUserId!;
+      const rows = await db
+        .select()
+        .from(knowledgeDocuments)
+        .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, String(req.params.clientId))))
+        .limit(1);
+      if (!rows[0]) return res.status(404).json({ error: "Document not found." });
+      const doc = rows[0];
+      const safeDownloadName = path.basename(doc.name).replace(/["\r\n]/g, "_");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeDownloadName}"`);
+      if (doc.storageKey) {
+        const resolved = resolveUserStorageFile(userId, doc.storageKey);
+        if (resolved && fs.existsSync(resolved)) {
+          res.setHeader("Content-Type", doc.mimeType || "application/octet-stream");
+          fs.createReadStream(resolved).pipe(res);
+          return;
+        }
+      }
+      // Fallback for legacy extracted-text-only records
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.send(doc.contentText || doc.previewText || "");
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.patch("/api/knowledge/documents/:clientId", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const userId = req.dbUserId!;
+      const clientId = String(req.params.clientId || "");
+      const body = req.body || {};
+      const patch: Record<string, unknown> = { updatedAt: new Date() };
+      if (typeof body.name === "string" && body.name.trim()) {
+        patch.name = path.basename(body.name.trim()).slice(0, 160);
+      }
+      if (body.collectionId !== undefined) {
+        patch.collectionClientId = body.collectionId ? String(body.collectionId).slice(0, 100) : null;
+      }
+      if (typeof body.category === "string") {
+        patch.category = body.category.trim().slice(0, 40) || "general";
+      }
+      if (Array.isArray(body.tags)) {
+        patch.tagsJson = body.tags.map((t: unknown) => String(t).trim().slice(0, 40)).filter(Boolean).slice(0, 12);
+      }
+      const updated = await db
+        .update(knowledgeDocuments)
+        .set(patch)
+        .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, clientId)))
+        .returning({ id: knowledgeDocuments.clientId, name: knowledgeDocuments.name });
+      if (!updated[0]) return res.status(404).json({ error: "Document not found." });
+      res.json({ ok: true, document: updated[0] });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.post("/api/knowledge/documents/:clientId/restore", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const userId = req.dbUserId!;
+      const updated = await db
+        .update(knowledgeDocuments)
+        .set({ deletedAt: null, updatedAt: new Date() })
+        .where(
+          and(
+            eq(knowledgeDocuments.userId, userId),
+            eq(knowledgeDocuments.clientId, String(req.params.clientId)),
+            isNotNull(knowledgeDocuments.deletedAt)
+          )
+        )
+        .returning({ id: knowledgeDocuments.clientId });
+      if (!updated[0]) return res.status(404).json({ error: "Trashed document not found." });
+      res.json({ ok: true, id: updated[0].id });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err) });
     }
@@ -1011,7 +1260,13 @@ export function registerWorkspaceRoutes(app: Express) {
       const rows = await db
         .select()
         .from(knowledgeDocuments)
-        .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, clientId)))
+        .where(
+          and(
+            eq(knowledgeDocuments.userId, userId),
+            eq(knowledgeDocuments.clientId, clientId),
+            isNull(knowledgeDocuments.deletedAt)
+          )
+        )
         .limit(1);
       if (!rows[0]) {
         res.status(404).json({ error: "Document not found." });
@@ -1075,7 +1330,7 @@ export function registerWorkspaceRoutes(app: Express) {
         return;
       }
 
-      const conds = [eq(knowledgeDocuments.userId, userId)];
+      const conds = [eq(knowledgeDocuments.userId, userId), isNull(knowledgeDocuments.deletedAt)];
       if (documentId) conds.push(eq(knowledgeDocuments.clientId, String(documentId)));
       else if (collectionId) conds.push(eq(knowledgeDocuments.collectionClientId, String(collectionId)));
 
@@ -1156,10 +1411,41 @@ export function registerWorkspaceRoutes(app: Express) {
     try {
       const userId = req.dbUserId!;
       const clientId = String(req.params.clientId || "");
-      await db
-        .delete(knowledgeDocuments)
-        .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, clientId)));
-      res.json({ ok: true });
+      const permanent = req.query.permanent === "true";
+      if (permanent) {
+        const rows = await db
+          .select()
+          .from(knowledgeDocuments)
+          .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, clientId)))
+          .limit(1);
+        if (!rows[0]) return res.status(404).json({ error: "Document not found." });
+        if (rows[0].storageKey) {
+          const filePath = resolveUserStorageFile(userId, rows[0].storageKey);
+          if (filePath && fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+          }
+        }
+        await db
+          .delete(knowledgeDocuments)
+          .where(and(eq(knowledgeDocuments.userId, userId), eq(knowledgeDocuments.clientId, clientId)));
+        await recordAudit(userId, "knowledge.deleted_permanent", `Permanently deleted "${rows[0].name}"`);
+        res.json({ ok: true, permanent: true });
+        return;
+      }
+      const updated = await db
+        .update(knowledgeDocuments)
+        .set({ deletedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(knowledgeDocuments.userId, userId),
+            eq(knowledgeDocuments.clientId, clientId),
+            isNull(knowledgeDocuments.deletedAt)
+          )
+        )
+        .returning({ id: knowledgeDocuments.clientId, name: knowledgeDocuments.name });
+      if (!updated[0]) return res.status(404).json({ error: "Document not found." });
+      await recordAudit(userId, "knowledge.trashed", `Moved "${updated[0].name}" to trash`);
+      res.json({ ok: true, trashed: true });
     } catch (err) {
       res.status(500).json({ error: sanitizeErrorMessage(err) });
     }

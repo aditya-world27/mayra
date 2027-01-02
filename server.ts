@@ -95,11 +95,15 @@ import {
   sanitizeErrorMessage,
 } from "./server/authRoutes.ts";
 import { registerWorkspaceRoutes } from "./server/workspaceRoutes.ts";
+import { registerSmartWorkspaceRoutes } from "./server/smartWorkspaceRoutes.ts";
+import { retrieveRelevantMemories } from "./server/memoryService.ts";
+import { validateWorkspacePayload } from "./server/workspaceValidation.ts";
 import { getEmailDeliveryMode } from "./server/mailer.ts";
 import {
   createRateLimiter,
   csrfOriginProtection,
   isTrustedCrossOrigin,
+  recordAudit,
 } from "./server/security.ts";
 import {
   authenticateCompanionToken,
@@ -1270,6 +1274,7 @@ async function startServer() {
   }
   registerPlatformRoutes(app);
   registerWorkspaceRoutes(app);
+  registerSmartWorkspaceRoutes(app);
 
   app.get("/api/health", async (_req: Request, res: Response) => {
     let dbOk = false;
@@ -3072,8 +3077,36 @@ echo "============================================================"
 
   app.put("/api/workspace", requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      await saveUserWorkspace(req.dbUserId!, req.body || {});
-      res.json({ ok: true });
+      const checked = validateWorkspacePayload(req.body);
+      if (!checked.ok) {
+        return res.status(checked.status).json({ error: checked.error });
+      }
+      const result = await saveUserWorkspace(req.dbUserId!, checked.payload, {
+        baseVersion: checked.baseVersion,
+      });
+      if (!result.ok && result.conflict) {
+        return res.status(409).json({
+          ok: false,
+          conflict: true,
+          currentVersion: result.currentVersion,
+          updatedAt: result.updatedAt,
+          serverWorkspace: result.serverWorkspace,
+          error: "Workspace was updated on another device. Latest server state returned.",
+        });
+      }
+      if (result.ok) {
+        await recordAudit(
+          req.dbUserId!,
+          "workspace.saved",
+          `Saved workspace v${result.version}${result.deduplicatedMemories ? ` (${result.deduplicatedMemories} memory dupes merged)` : ""}`
+        ).catch(() => {});
+        res.json({
+          ok: true,
+          version: result.version,
+          updatedAt: result.updatedAt,
+          deduplicatedMemories: result.deduplicatedMemories,
+        });
+      }
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : "Failed to save workspace";
       res.status(500).json({ error: msg });
@@ -3454,6 +3487,26 @@ echo "============================================================"
     const safeLang: LanguageId =
       language === "Hindi" || language === "Japanese" ? language : "English";
 
+    let mergedMemories: string[] = Array.isArray(memories)
+      ? memories.map((m) => String(m)).filter(Boolean)
+      : [];
+    if (userContext?.userId) {
+      try {
+        const recalled = await retrieveRelevantMemories(userContext.userId, effectiveMessage, 6);
+        const seen = new Set(mergedMemories.map((s) => s.toLowerCase().trim()));
+        for (const rm of recalled) {
+          const formatted = `[${rm.category}] ${rm.key}: ${rm.text}`;
+          if (!seen.has(formatted.toLowerCase().trim())) {
+            seen.add(formatted.toLowerCase().trim());
+            mergedMemories.push(formatted);
+          }
+        }
+        mergedMemories = mergedMemories.slice(0, 24);
+      } catch {
+        // Non-fatal fallback to client-supplied memories
+      }
+    }
+
     const rawSystemInstruction = buildStructuredSystemPrompt({
       aiName: profile?.aiName || "MAYRA AI",
       userName: profile?.name || "Aditya",
@@ -3463,7 +3516,7 @@ echo "============================================================"
         "Loyal, intelligent, warm, calm, and highly structured personal AI assistant.",
       systemInstructions: profile?.systemInstructions || "",
       responseStyle: (profile?.responseStyle || "adaptive") as ResponseStyleMode,
-      memories: Array.isArray(memories) ? memories : [],
+      memories: mergedMemories,
       contactsSummary,
       permissionsSummary,
       osSummary,

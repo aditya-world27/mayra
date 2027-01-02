@@ -399,7 +399,12 @@ function cleanupUserSandboxDir(userId: number) {
   }
 }
 
-async function issueSession(req: AuthRequest, res: Response, userId: number) {
+function shouldIssueBearerToken(req: AuthRequest): boolean {
+  const clientHeader = String(req.headers["x-mayra-client"] || "").toLowerCase();
+  return clientHeader === "android" || clientHeader === "mobile";
+}
+
+async function issueSession(req: AuthRequest, res: Response, userId: number): Promise<string> {
   const rawToken = generateSecureToken(32);
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
@@ -413,6 +418,7 @@ async function issueSession(req: AuthRequest, res: Response, userId: number) {
     expiresAt,
   });
   setSessionCookie(req, res, rawToken, SESSION_TTL_MS);
+  return rawToken;
 }
 
 export async function getUserDecryptedKeys(userId?: number): Promise<{
@@ -617,7 +623,7 @@ export function registerPlatformRoutes(app: Express) {
         .returning();
 
       const user = inserted[0];
-      await issueSession(req, res, user.id);
+      const rawSessionToken = await issueSession(req, res, user.id);
       await recordAudit(user.id, "auth.register", `Registered account ${cleanEmail}`, getClientIp(req));
 
       const mailRes = await sendVerificationEmail(cleanEmail, cleanName, verifyCode);
@@ -627,6 +633,9 @@ export function registerPlatformRoutes(app: Express) {
         verificationRequired: true,
         deliveryMode: mailRes.mode,
         emailDelivered: mailRes.delivered,
+        ...(shouldIssueBearerToken(req)
+          ? { sessionToken: rawSessionToken, expiresInMs: SESSION_TTL_MS }
+          : {}),
       });
     } catch (err: unknown) {
       console.error("[Auth Register] Error:", err);
@@ -825,10 +834,15 @@ export function registerPlatformRoutes(app: Express) {
         .where(eq(users.id, user.id))
         .returning();
 
-      await issueSession(req, res, user.id);
+      const rawSessionToken = await issueSession(req, res, user.id);
       await recordAudit(user.id, "auth.login", `Logged in via password`, getClientIp(req));
 
-      res.json({ user: serializeUser(updated[0] || user) });
+      res.json({
+        user: serializeUser(updated[0] || user),
+        ...(shouldIssueBearerToken(req)
+          ? { sessionToken: rawSessionToken, expiresInMs: SESSION_TTL_MS }
+          : {}),
+      });
     } catch (err: unknown) {
       console.error("[Auth Login] Error:", err);
       const friendly = formatFriendlyAuthError(err, "Login failed.");
@@ -865,6 +879,33 @@ export function registerPlatformRoutes(app: Express) {
       console.error("[Auth Google] Error:", err);
       const friendly = formatFriendlyAuthError(err, "Google verification failed.");
       res.status(friendly.status === 503 ? 503 : 401).json({ error: friendly.message });
+    }
+  });
+
+  // Extend/refresh current session (supports both web cookie & Android Bearer session)
+  app.post("/api/auth/refresh", requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+      if (req.sessionId) {
+        await db
+          .update(authSessions)
+          .set({ expiresAt, lastActiveAt: new Date() })
+          .where(eq(authSessions.id, req.sessionId));
+      }
+      const nextToken = shouldIssueBearerToken(req)
+        ? await issueSession(req, res, req.dbUserId!)
+        : undefined;
+      if (nextToken && req.sessionId) {
+        await db.delete(authSessions).where(eq(authSessions.id, req.sessionId)).catch(() => {});
+      }
+      res.json({
+        ok: true,
+        user: serializeUser(req.dbUser!),
+        expiresAt: expiresAt.toISOString(),
+        ...(nextToken ? { sessionToken: nextToken, expiresInMs: SESSION_TTL_MS } : {}),
+      });
+    } catch (err) {
+      res.status(500).json({ error: sanitizeErrorMessage(err) });
     }
   });
 

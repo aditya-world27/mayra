@@ -319,6 +319,65 @@ const BOOTSTRAP_STATEMENTS: string[] = [
     "rig_metadata_json" jsonb,
     "created_at" timestamp DEFAULT now() NOT NULL
   )`,
+
+  // Additive workspace upgrade columns (safe & idempotent; preserves existing user data)
+  `ALTER TABLE "user_extended_data" ADD COLUMN IF NOT EXISTS "workspace_version" integer DEFAULT 1 NOT NULL`,
+  `ALTER TABLE "user_extended_data" ADD COLUMN IF NOT EXISTS "sync_updated_at" timestamp DEFAULT now() NOT NULL`,
+
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "normalized_key" text`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "tags_json" jsonb`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "pinned" boolean DEFAULT false NOT NULL`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "archived" boolean DEFAULT false NOT NULL`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "confidence" integer DEFAULT 90 NOT NULL`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "ephemeral" boolean DEFAULT false NOT NULL`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "last_retrieved_at" timestamp`,
+  `ALTER TABLE "memories" ADD COLUMN IF NOT EXISTS "updated_at" timestamp DEFAULT now() NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS "memories_user_active_idx" ON "memories" ("user_id", "deleted_at")`,
+  `CREATE INDEX IF NOT EXISTS "memories_user_normkey_idx" ON "memories" ("user_id", "normalized_key")`,
+
+  `ALTER TABLE "knowledge_documents" ADD COLUMN IF NOT EXISTS "storage_key" text`,
+  `ALTER TABLE "knowledge_documents" ADD COLUMN IF NOT EXISTS "sha256" text`,
+  `ALTER TABLE "knowledge_documents" ADD COLUMN IF NOT EXISTS "category" text DEFAULT 'general' NOT NULL`,
+  `ALTER TABLE "knowledge_documents" ADD COLUMN IF NOT EXISTS "tags_json" jsonb`,
+  `ALTER TABLE "knowledge_documents" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp`,
+  `CREATE INDEX IF NOT EXISTS "knowledge_documents_user_deleted_idx" ON "knowledge_documents" ("user_id", "deleted_at")`,
+
+  `CREATE TABLE IF NOT EXISTS "reminders" (
+    "id" serial PRIMARY KEY NOT NULL,
+    "user_id" integer NOT NULL REFERENCES "users"("id") ON DELETE cascade,
+    "client_id" text NOT NULL,
+    "title" text NOT NULL,
+    "notes" text DEFAULT '' NOT NULL,
+    "kind" text DEFAULT 'reminder' NOT NULL,
+    "due_at" text NOT NULL,
+    "timezone" text DEFAULT 'UTC' NOT NULL,
+    "recurrence" text DEFAULT 'none' NOT NULL,
+    "priority" text DEFAULT 'medium' NOT NULL,
+    "completed" boolean DEFAULT false NOT NULL,
+    "completed_at" timestamp,
+    "linked_module" text,
+    "linked_ref_id" text,
+    "dedupe_key" text,
+    "last_notified_at" timestamp,
+    "version" integer DEFAULT 1 NOT NULL,
+    "deleted_at" timestamp,
+    "created_at" timestamp DEFAULT now() NOT NULL,
+    "updated_at" timestamp DEFAULT now() NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "reminders_user_client_uidx" ON "reminders" ("user_id", "client_id")`,
+  `CREATE INDEX IF NOT EXISTS "reminders_user_due_idx" ON "reminders" ("user_id", "completed", "deleted_at")`,
+
+  `CREATE TABLE IF NOT EXISTS "mentor_progress" (
+    "id" serial PRIMARY KEY NOT NULL,
+    "user_id" integer NOT NULL REFERENCES "users"("id") ON DELETE cascade,
+    "track" text NOT NULL,
+    "state_json" jsonb NOT NULL,
+    "weekly_minutes" integer DEFAULT 0 NOT NULL,
+    "last_studied_at" timestamp,
+    "updated_at" timestamp DEFAULT now() NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "mentor_progress_user_track_uidx" ON "mentor_progress" ("user_id", "track")`,
 ];
 
 let schemaBootstrapped = false;
@@ -332,8 +391,12 @@ export async function ensureDatabaseSchema(force = false): Promise<{ ok: boolean
     await pool.query('SELECT 1 FROM "conversation_folders" LIMIT 1');
     await pool.query('SELECT 1 FROM "conversation_messages" LIMIT 1');
     await pool.query('SELECT 1 FROM "knowledge_collections" LIMIT 1');
-    await pool.query('SELECT 1 FROM "knowledge_documents" LIMIT 1');
+    await pool.query('SELECT "storage_key", "deleted_at" FROM "knowledge_documents" LIMIT 1');
     await pool.query('SELECT 1 FROM "background_jobs" LIMIT 1');
+    await pool.query('SELECT "workspace_version" FROM "user_extended_data" LIMIT 1');
+    await pool.query('SELECT "normalized_key", "deleted_at" FROM "memories" LIMIT 1');
+    await pool.query('SELECT 1 FROM "reminders" LIMIT 1');
+    await pool.query('SELECT 1 FROM "mentor_progress" LIMIT 1');
     schemaBootstrapped = true;
     return { ok: true };
   } catch (probeErr: unknown) {

@@ -8,6 +8,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 export const users = pgTable("users", {
@@ -86,6 +87,8 @@ export const userExtendedData = pgTable("user_extended_data", {
   shortcutsJson: jsonb("shortcuts_json").$type<Array<Record<string, unknown>>>(),
   activitiesJson: jsonb("activities_json").$type<Array<Record<string, unknown>>>(),
   vaultJson: jsonb("vault_json").$type<Record<string, unknown>>(),
+  workspaceVersion: integer("workspace_version").default(1).notNull(),
+  syncUpdatedAt: timestamp("sync_updated_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
@@ -100,18 +103,34 @@ export const userProfiles = pgTable("user_profiles", {
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
-export const memories = pgTable("memories", {
-  id: serial("id").primaryKey(),
-  userId: integer("user_id")
-    .references(() => users.id, { onDelete: "cascade" })
-    .notNull(),
-  clientId: text("client_id").notNull(),
-  key: text("key").notNull(),
-  text: text("text").notNull(),
-  category: text("category").notNull(),
-  source: text("source").notNull(),
-  createdAt: text("created_at").notNull(),
-});
+export const memories = pgTable(
+  "memories",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id")
+      .references(() => users.id, { onDelete: "cascade" })
+      .notNull(),
+    clientId: text("client_id").notNull(),
+    key: text("key").notNull(),
+    normalizedKey: text("normalized_key"),
+    text: text("text").notNull(),
+    category: text("category").notNull(),
+    source: text("source").notNull(),
+    tagsJson: jsonb("tags_json").$type<string[]>(),
+    pinned: boolean("pinned").default(false).notNull(),
+    archived: boolean("archived").default(false).notNull(),
+    confidence: integer("confidence").default(90).notNull(),
+    ephemeral: boolean("ephemeral").default(false).notNull(),
+    deletedAt: timestamp("deleted_at"),
+    lastRetrievedAt: timestamp("last_retrieved_at"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("memories_user_active_idx").on(table.userId, table.deletedAt),
+    index("memories_user_normkey_idx").on(table.userId, table.normalizedKey),
+  ]
+);
 
 export const projects = pgTable("projects", {
   id: serial("id").primaryKey(),
@@ -250,6 +269,10 @@ export const knowledgeDocuments = pgTable(
     name: text("name").notNull(),
     mimeType: text("mime_type").notNull(),
     sizeBytes: integer("size_bytes").default(0).notNull(),
+    storageKey: text("storage_key"),
+    sha256: text("sha256"),
+    category: text("category").default("general").notNull(),
+    tagsJson: jsonb("tags_json").$type<string[]>(),
     contentText: text("content_text").default("").notNull(),
     previewText: text("preview_text").default("").notNull(),
     summaryShort: text("summary_short"),
@@ -257,10 +280,62 @@ export const knowledgeDocuments = pgTable(
     keyPointsJson: jsonb("key_points_json").$type<string[]>(),
     actionItemsJson: jsonb("action_items_json").$type<string[]>(),
     qaJson: jsonb("qa_json").$type<Array<{ q: string; a: string }>>(),
+    deletedAt: timestamp("deleted_at"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
-  (table) => [index("knowledge_documents_user_idx").on(table.userId, table.collectionClientId)]
+  (table) => [
+    index("knowledge_documents_user_idx").on(table.userId, table.collectionClientId),
+    index("knowledge_documents_user_deleted_idx").on(table.userId, table.deletedAt),
+  ]
+);
+
+export const reminders = pgTable(
+  "reminders",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id")
+      .references(() => users.id, { onDelete: "cascade" })
+      .notNull(),
+    clientId: text("client_id").notNull(),
+    title: text("title").notNull(),
+    notes: text("notes").default("").notNull(),
+    kind: text("kind").default("reminder").notNull(),
+    dueAt: text("due_at").notNull(),
+    timezone: text("timezone").default("UTC").notNull(),
+    recurrence: text("recurrence").default("none").notNull(),
+    priority: text("priority").default("medium").notNull(),
+    completed: boolean("completed").default(false).notNull(),
+    completedAt: timestamp("completed_at"),
+    linkedModule: text("linked_module"),
+    linkedRefId: text("linked_ref_id"),
+    dedupeKey: text("dedupe_key"),
+    lastNotifiedAt: timestamp("last_notified_at"),
+    version: integer("version").default(1).notNull(),
+    deletedAt: timestamp("deleted_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("reminders_user_client_uidx").on(table.userId, table.clientId),
+    index("reminders_user_due_idx").on(table.userId, table.completed, table.deletedAt),
+  ]
+);
+
+export const mentorProgress = pgTable(
+  "mentor_progress",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id")
+      .references(() => users.id, { onDelete: "cascade" })
+      .notNull(),
+    track: text("track").notNull(),
+    stateJson: jsonb("state_json").$type<Record<string, unknown>>().notNull(),
+    weeklyMinutes: integer("weekly_minutes").default(0).notNull(),
+    lastStudiedAt: timestamp("last_studied_at"),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex("mentor_progress_user_track_uidx").on(table.userId, table.track)]
 );
 
 export const backgroundJobs = pgTable(

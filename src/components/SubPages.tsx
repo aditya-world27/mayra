@@ -2985,13 +2985,15 @@ export const SubPages: React.FC<SubPagesProps> = (props) => {
                       </button>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveServerUrl(DEFAULT_HOSTED_SERVER_URL)}
-                        className="mayra-card px-2.5 py-1 text-[11px] font-medium cursor-pointer"
-                      >
-                        Use Hosted Cloud
-                      </button>
+                      {DEFAULT_HOSTED_SERVER_URL && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveServerUrl(DEFAULT_HOSTED_SERVER_URL)}
+                          className="mayra-card px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                        >
+                          Use Hosted Cloud
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleSaveServerUrl("")}

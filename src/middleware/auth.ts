@@ -63,26 +63,54 @@ export async function resolveRequestUser(req: AuthRequest): Promise<DbUserRow | 
     }
   }
 
-  // 2. Fallback to Firebase Bearer ID token
+  // 2. Fallback to Authorization Bearer token (supports both server-issued session tokens for Android/mobile & Firebase ID tokens)
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith("Bearer ")) {
-    const token = authHeader.split("Bearer ")[1];
-    try {
-      const decodedToken = await adminAuth.verifyIdToken(token);
-      req.user = decodedToken;
-      const dbUser = await getOrCreateUser(
-        decodedToken.uid,
-        decodedToken.email || `${decodedToken.uid}@firebase.local`,
-        decodedToken.name || undefined,
-        decodedToken.picture || undefined,
-        Boolean(decodedToken.email_verified ?? true)
-      );
-      req.dbUserId = dbUser.id;
-      req.dbUser = dbUser;
-      req.authSource = "firebase";
-      return dbUser;
-    } catch {
-      return null;
+    const token = authHeader.slice(7).trim();
+    if (token) {
+      // 2a. Server-issued opaque session token stored hashed in auth_sessions
+      if (/^[a-f0-9]{48,128}$/i.test(token)) {
+        const tokenHash = hashToken(token);
+        try {
+          const rows = await db
+            .select({
+              session: authSessions,
+              user: users,
+            })
+            .from(authSessions)
+            .innerJoin(users, eq(authSessions.userId, users.id))
+            .where(and(eq(authSessions.tokenHash, tokenHash), gt(authSessions.expiresAt, new Date())))
+            .limit(1);
+          if (rows[0]) {
+            req.dbUserId = rows[0].user.id;
+            req.dbUser = rows[0].user;
+            req.sessionId = rows[0].session.id;
+            req.authSource = "session";
+            return rows[0].user;
+          }
+        } catch {
+          // Fall through to Firebase check
+        }
+      }
+
+      // 2b. Firebase ID token verification
+      try {
+        const decodedToken = await adminAuth.verifyIdToken(token);
+        req.user = decodedToken;
+        const dbUser = await getOrCreateUser(
+          decodedToken.uid,
+          decodedToken.email || `${decodedToken.uid}@firebase.local`,
+          decodedToken.name || undefined,
+          decodedToken.picture || undefined,
+          Boolean(decodedToken.email_verified ?? true)
+        );
+        req.dbUserId = dbUser.id;
+        req.dbUser = dbUser;
+        req.authSource = "firebase";
+        return dbUser;
+      } catch {
+        return null;
+      }
     }
   }
 

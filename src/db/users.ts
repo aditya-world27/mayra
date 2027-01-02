@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "./index.ts";
 import {
   chatSessions,
@@ -12,7 +12,26 @@ import {
   users,
 } from "./schema.ts";
 
+export interface WorkspaceMemoryItem {
+  id: string;
+  key: string;
+  text: string;
+  category: string;
+  source: string;
+  createdAt: string;
+  updatedAt?: string;
+  tags?: string[];
+  pinned?: boolean;
+  archived?: boolean;
+  confidence?: number;
+  ephemeral?: boolean;
+}
+
 export interface WorkspacePayload {
+  version?: number;
+  updatedAt?: string;
+  baseVersion?: number;
+  initialized?: boolean;
   profile?: Record<string, unknown>;
   studio?: Record<string, unknown>;
   settings?: Record<string, unknown>;
@@ -25,14 +44,7 @@ export interface WorkspacePayload {
   shortcuts?: Array<Record<string, unknown>>;
   activities?: Array<Record<string, unknown>>;
   vault?: Record<string, unknown>;
-  memories?: Array<{
-    id: string;
-    key: string;
-    text: string;
-    category: string;
-    source: string;
-    createdAt: string;
-  }>;
+  memories?: WorkspaceMemoryItem[];
   projects?: Array<{
     id: string;
     title: string;
@@ -76,6 +88,29 @@ export interface WorkspacePayload {
     messageCount?: number;
     lastMessagePreview?: string;
   }>;
+}
+
+export type SaveWorkspaceResult =
+  | {
+      ok: true;
+      version: number;
+      updatedAt: string;
+      deduplicatedMemories: number;
+    }
+  | {
+      ok: false;
+      conflict: true;
+      currentVersion: number;
+      updatedAt: string;
+      serverWorkspace: WorkspacePayload;
+    };
+
+export function normalizeMemoryKey(key: string, text = ""): string {
+  const base = (key || text.slice(0, 60)).toLowerCase().trim();
+  return base
+    .replace(/[^a-z0-9\u0900-\u097f\u3040-\u30ff\u4e00-\u9faf]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 80) || "saved_fact";
 }
 
 export async function getOrCreateUser(
@@ -164,7 +199,10 @@ export async function getUserWorkspace(userId: number): Promise<WorkspacePayload
       db.select().from(userProfiles).where(eq(userProfiles.userId, userId)).limit(1),
       db.select().from(userSettings).where(eq(userSettings.userId, userId)).limit(1),
       db.select().from(userExtendedData).where(eq(userExtendedData.userId, userId)).limit(1),
-      db.select().from(memories).where(eq(memories.userId, userId)),
+      db
+        .select()
+        .from(memories)
+        .where(and(eq(memories.userId, userId), isNull(memories.deletedAt), eq(memories.ephemeral, false))),
       db.select().from(projects).where(eq(projects.userId, userId)),
       db.select().from(contacts).where(eq(contacts.userId, userId)),
       db.select().from(conversationFolders).where(eq(conversationFolders.userId, userId)),
@@ -177,19 +215,34 @@ export async function getUserWorkspace(userId: number): Promise<WorkspacePayload
       delete sanitizedSettings.__serverProviderVaultEnc;
     }
 
+    const ext = extendedRow[0];
+    const hasAnyRow = Boolean(
+      profileRow[0] ||
+        settingsRow[0] ||
+        ext ||
+        memoryRows.length > 0 ||
+        projectRows.length > 0 ||
+        contactRows.length > 0 ||
+        folderRows.length > 0 ||
+        sessionRows.length > 0
+    );
+
     return {
+      version: ext?.workspaceVersion ?? 1,
+      updatedAt: (ext?.syncUpdatedAt || ext?.updatedAt || new Date()).toISOString(),
+      initialized: hasAnyRow,
       profile: profileRow[0]?.profileJson || undefined,
       studio: profileRow[0]?.studioJson || undefined,
       settings: sanitizedSettings,
       permissions: settingsRow[0]?.permissionsJson || undefined,
-      myLife: extendedRow[0]?.myLifeJson || undefined,
-      productivity: extendedRow[0]?.productivityJson || undefined,
-      learning: extendedRow[0]?.learningJson || undefined,
-      workflows: extendedRow[0]?.workflowsJson || undefined,
-      runLogs: extendedRow[0]?.runLogsJson || undefined,
-      shortcuts: extendedRow[0]?.shortcutsJson || undefined,
-      activities: extendedRow[0]?.activitiesJson || undefined,
-      vault: extendedRow[0]?.vaultJson || undefined,
+      myLife: ext?.myLifeJson || undefined,
+      productivity: ext?.productivityJson || undefined,
+      learning: ext?.learningJson || undefined,
+      workflows: ext?.workflowsJson !== null && ext?.workflowsJson !== undefined ? ext.workflowsJson : undefined,
+      runLogs: ext?.runLogsJson !== null && ext?.runLogsJson !== undefined ? ext.runLogsJson : undefined,
+      shortcuts: ext?.shortcutsJson !== null && ext?.shortcutsJson !== undefined ? ext.shortcutsJson : undefined,
+      activities: ext?.activitiesJson !== null && ext?.activitiesJson !== undefined ? ext.activitiesJson : undefined,
+      vault: ext?.vaultJson || undefined,
       memories: memoryRows.map((m) => ({
         id: m.clientId,
         key: m.key,
@@ -197,6 +250,12 @@ export async function getUserWorkspace(userId: number): Promise<WorkspacePayload
         category: m.category,
         source: m.source,
         createdAt: m.createdAt,
+        updatedAt: m.updatedAt ? m.updatedAt.toISOString() : undefined,
+        tags: Array.isArray(m.tagsJson) ? m.tagsJson : [],
+        pinned: Boolean(m.pinned),
+        archived: Boolean(m.archived),
+        confidence: typeof m.confidence === "number" ? m.confidence : 90,
+        ephemeral: Boolean(m.ephemeral),
       })),
       projects: projectRows.map((p) => ({
         id: p.clientId,
@@ -248,9 +307,44 @@ export async function getUserWorkspace(userId: number): Promise<WorkspacePayload
   }
 }
 
-export async function saveUserWorkspace(userId: number, payload: WorkspacePayload) {
+export async function saveUserWorkspace(
+  userId: number,
+  payload: WorkspacePayload,
+  options: { baseVersion?: number } = {}
+): Promise<SaveWorkspaceResult> {
   try {
+    const requestedBase =
+      typeof options.baseVersion === "number" && Number.isFinite(options.baseVersion)
+        ? Math.floor(options.baseVersion)
+        : typeof payload.baseVersion === "number" && Number.isFinite(payload.baseVersion)
+          ? Math.floor(payload.baseVersion)
+          : undefined;
+
+    let conflictInfo: { currentVersion: number; updatedAt: string } | null = null;
+    let nextVersion = 1;
+    let nextUpdatedAt = new Date();
+    let deduplicatedMemories = 0;
+
     await db.transaction(async (tx) => {
+      const existingExtRows = await tx
+        .select()
+        .from(userExtendedData)
+        .where(eq(userExtendedData.userId, userId))
+        .limit(1);
+      const prevExt = existingExtRows[0];
+      const currentVersion = prevExt?.workspaceVersion ?? 1;
+
+      if (requestedBase !== undefined && prevExt && requestedBase < currentVersion) {
+        conflictInfo = {
+          currentVersion,
+          updatedAt: (prevExt.syncUpdatedAt || prevExt.updatedAt || new Date()).toISOString(),
+        };
+        return;
+      }
+
+      nextVersion = prevExt ? currentVersion + 1 : 1;
+      nextUpdatedAt = new Date();
+
       if (payload.profile || payload.studio) {
         const existingProfile = await tx
           .select()
@@ -265,14 +359,14 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
             userId,
             profileJson: nextProfile,
             studioJson: nextStudio,
-            updatedAt: new Date(),
+            updatedAt: nextUpdatedAt,
           })
           .onConflictDoUpdate({
             target: userProfiles.userId,
             set: {
               profileJson: nextProfile,
               studioJson: nextStudio,
-              updatedAt: new Date(),
+              updatedAt: nextUpdatedAt,
             },
           });
       }
@@ -284,13 +378,17 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
           .where(eq(userSettings.userId, userId))
           .limit(1);
         const prevSettings = existingSettings[0]?.settingsJson || {};
-        const nextSettings = payload.settings
+        const incomingClean = payload.settings ? { ...payload.settings } : undefined;
+        if (incomingClean) {
+          delete incomingClean.__serverProviderVaultEnc;
+        }
+        const nextSettings = incomingClean
           ? {
-              ...payload.settings,
+              ...incomingClean,
               ...(prevSettings.__serverProviderVaultEnc !== undefined
                 ? { __serverProviderVaultEnc: prevSettings.__serverProviderVaultEnc }
                 : {}),
-              ...(prevSettings.allowedDirectories !== undefined && payload.settings.allowedDirectories === undefined
+              ...(prevSettings.allowedDirectories !== undefined && incomingClean.allowedDirectories === undefined
                 ? { allowedDirectories: prevSettings.allowedDirectories }
                 : {}),
             }
@@ -305,76 +403,142 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
             userId,
             settingsJson: nextSettings,
             permissionsJson: nextPerms,
-            updatedAt: new Date(),
+            updatedAt: nextUpdatedAt,
           })
           .onConflictDoUpdate({
             target: userSettings.userId,
             set: {
               settingsJson: nextSettings,
               permissionsJson: nextPerms,
-              updatedAt: new Date(),
+              updatedAt: nextUpdatedAt,
             },
           });
       }
 
-      const hasExtended =
-        payload.myLife !== undefined ||
-        payload.productivity !== undefined ||
-        payload.learning !== undefined ||
-        payload.workflows !== undefined ||
-        payload.runLogs !== undefined ||
-        payload.shortcuts !== undefined ||
-        payload.activities !== undefined ||
-        payload.vault !== undefined;
+      // Always upsert userExtendedData to advance workspaceVersion & preserve intentional empty arrays
+      const nextExt = {
+        myLifeJson: payload.myLife !== undefined ? payload.myLife : prevExt?.myLifeJson ?? null,
+        productivityJson:
+          payload.productivity !== undefined ? payload.productivity : prevExt?.productivityJson ?? null,
+        learningJson: payload.learning !== undefined ? payload.learning : prevExt?.learningJson ?? null,
+        workflowsJson: payload.workflows !== undefined ? payload.workflows : prevExt?.workflowsJson ?? null,
+        runLogsJson: payload.runLogs !== undefined ? payload.runLogs : prevExt?.runLogsJson ?? null,
+        shortcutsJson: payload.shortcuts !== undefined ? payload.shortcuts : prevExt?.shortcutsJson ?? null,
+        activitiesJson: payload.activities !== undefined ? payload.activities : prevExt?.activitiesJson ?? null,
+        vaultJson: payload.vault !== undefined ? payload.vault : prevExt?.vaultJson ?? null,
+        workspaceVersion: nextVersion,
+        syncUpdatedAt: nextUpdatedAt,
+        updatedAt: nextUpdatedAt,
+      };
+      await tx
+        .insert(userExtendedData)
+        .values({
+          userId,
+          ...nextExt,
+        })
+        .onConflictDoUpdate({
+          target: userExtendedData.userId,
+          set: nextExt,
+        });
 
-      if (hasExtended) {
-        const existingExt = await tx
-          .select()
-          .from(userExtendedData)
-          .where(eq(userExtendedData.userId, userId))
-          .limit(1);
-        const prev = existingExt[0];
-        const nextExt = {
-          myLifeJson: payload.myLife !== undefined ? payload.myLife : prev?.myLifeJson || null,
-          productivityJson:
-            payload.productivity !== undefined ? payload.productivity : prev?.productivityJson || null,
-          learningJson: payload.learning !== undefined ? payload.learning : prev?.learningJson || null,
-          workflowsJson: payload.workflows !== undefined ? payload.workflows : prev?.workflowsJson || null,
-          runLogsJson: payload.runLogs !== undefined ? payload.runLogs : prev?.runLogsJson || null,
-          shortcutsJson: payload.shortcuts !== undefined ? payload.shortcuts : prev?.shortcutsJson || null,
-          activitiesJson: payload.activities !== undefined ? payload.activities : prev?.activitiesJson || null,
-          vaultJson: payload.vault !== undefined ? payload.vault : prev?.vaultJson || null,
-        };
-        await tx
-          .insert(userExtendedData)
-          .values({
-            userId,
-            ...nextExt,
-            updatedAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: userExtendedData.userId,
-            set: {
-              ...nextExt,
-              updatedAt: new Date(),
-            },
-          });
-      }
-
+      // Deduplicated memory sync with soft-delete for removed items (never drops unrelated ephemeral rows)
       if (Array.isArray(payload.memories)) {
-        await tx.delete(memories).where(eq(memories.userId, userId));
-        if (payload.memories.length > 0) {
-          await tx.insert(memories).values(
-            payload.memories.slice(0, 300).map((m) => ({
-              userId,
-              clientId: String(m.id || `mem-${Date.now()}`),
-              key: String(m.key || "saved_fact"),
-              text: String(m.text || ""),
-              category: String(m.category || "Personal"),
-              source: String(m.source || "manual"),
-              createdAt: String(m.createdAt || new Date().toISOString().slice(0, 10)),
-            }))
-          );
+        const existingMemRows = await tx
+          .select()
+          .from(memories)
+          .where(and(eq(memories.userId, userId), eq(memories.ephemeral, false)));
+
+        const byClientId = new Map<string, (typeof existingMemRows)[number]>();
+        const byNormKey = new Map<string, (typeof existingMemRows)[number]>();
+        for (const row of existingMemRows) {
+          byClientId.set(row.clientId, row);
+          const nk = row.normalizedKey || normalizeMemoryKey(row.key, row.text);
+          if (!row.deletedAt && !byNormKey.has(nk)) {
+            byNormKey.set(nk, row);
+          }
+        }
+
+        const keptIds = new Set<number>();
+        const seenNormKeys = new Set<string>();
+
+        for (const m of payload.memories.slice(0, 300)) {
+          const clientId = String(m.id || `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).slice(0, 120);
+          const key = String(m.key || "saved_fact").slice(0, 120);
+          const text = String(m.text || "").trim().slice(0, 4000);
+          if (!text) continue;
+          const normKey = normalizeMemoryKey(key, text);
+          const category = String(m.category || "Personal").slice(0, 60);
+          const source = String(m.source || "manual").slice(0, 80);
+          const createdAt = String(m.createdAt || nextUpdatedAt.toISOString().slice(0, 10)).slice(0, 40);
+          const tags = Array.isArray(m.tags) ? m.tags.map((t) => String(t).slice(0, 40)).slice(0, 12) : [];
+          const pinned = Boolean(m.pinned);
+          const archived = Boolean(m.archived);
+          const confidence =
+            typeof m.confidence === "number" && Number.isFinite(m.confidence)
+              ? Math.max(0, Math.min(100, Math.round(m.confidence)))
+              : 90;
+
+          if (seenNormKeys.has(normKey) && !byClientId.has(clientId)) {
+            deduplicatedMemories += 1;
+            continue;
+          }
+          seenNormKeys.add(normKey);
+
+          const existing = byClientId.get(clientId) || byNormKey.get(normKey);
+          if (existing) {
+            if (!byClientId.has(clientId)) deduplicatedMemories += 1;
+            keptIds.add(existing.id);
+            await tx
+              .update(memories)
+              .set({
+                clientId,
+                key,
+                normalizedKey: normKey,
+                text,
+                category,
+                source,
+                tagsJson: tags,
+                pinned,
+                archived,
+                confidence,
+                ephemeral: Boolean(m.ephemeral),
+                deletedAt: null,
+                updatedAt: nextUpdatedAt,
+              })
+              .where(eq(memories.id, existing.id));
+          } else {
+            const [inserted] = await tx
+              .insert(memories)
+              .values({
+                userId,
+                clientId,
+                key,
+                normalizedKey: normKey,
+                text,
+                category,
+                source,
+                tagsJson: tags,
+                pinned,
+                archived,
+                confidence,
+                ephemeral: Boolean(m.ephemeral),
+                deletedAt: null,
+                createdAt,
+                updatedAt: nextUpdatedAt,
+              })
+              .returning({ id: memories.id });
+            if (inserted) keptIds.add(inserted.id);
+          }
+        }
+
+        // Soft-delete any active durable memories intentionally removed from the synced array
+        for (const row of existingMemRows) {
+          if (!keptIds.has(row.id) && !row.deletedAt) {
+            await tx
+              .update(memories)
+              .set({ deletedAt: nextUpdatedAt, updatedAt: nextUpdatedAt })
+              .where(eq(memories.id, row.id));
+          }
         }
       }
 
@@ -385,12 +549,12 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
             payload.projects.slice(0, 200).map((p) => ({
               userId,
               clientId: String(p.id || `proj-${Date.now()}`),
-              title: String(p.title || "Untitled"),
-              description: String(p.description || ""),
-              stack: String(p.stack || ""),
-              status: String(p.status || "Active"),
-              instructions: p.instructions ? String(p.instructions) : null,
-              memoryNotes: p.memoryNotes ? String(p.memoryNotes) : null,
+              title: String(p.title || "Untitled").slice(0, 160),
+              description: String(p.description || "").slice(0, 4000),
+              stack: String(p.stack || "").slice(0, 200),
+              status: String(p.status || "Active").slice(0, 40),
+              instructions: p.instructions ? String(p.instructions).slice(0, 8000) : null,
+              memoryNotes: p.memoryNotes ? String(p.memoryNotes).slice(0, 8000) : null,
               filesJson: Array.isArray(p.files) ? p.files : null,
             }))
           );
@@ -404,9 +568,9 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
             payload.contacts.slice(0, 200).map((c) => ({
               userId,
               clientId: String(c.id || `c-${Date.now()}`),
-              name: String(c.name || "Contact"),
-              phone: String(c.phone || ""),
-              notes: c.notes ? String(c.notes) : null,
+              name: String(c.name || "Contact").slice(0, 120),
+              phone: String(c.phone || "").slice(0, 40),
+              notes: c.notes ? String(c.notes).slice(0, 1000) : null,
               trusted: Boolean(c.trusted),
             }))
           );
@@ -424,7 +588,7 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
               icon: String(f.icon || "Folder").slice(0, 40),
               color: String(f.color || "#d4af37").slice(0, 30),
               sortOrder: typeof f.sortOrder === "number" ? f.sortOrder : idx,
-              updatedAt: new Date(),
+              updatedAt: nextUpdatedAt,
             }))
           );
         }
@@ -439,14 +603,14 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
               const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
               const preview =
                 typeof s.lastMessagePreview === "string"
-                  ? s.lastMessagePreview
+                  ? s.lastMessagePreview.slice(0, 200)
                   : lastMsg && typeof lastMsg.content === "string"
                     ? String(lastMsg.content).slice(0, 140)
                     : "";
               return {
                 userId,
                 clientId: String(s.id || `session-${Date.now()}`),
-                title: String(s.title || "Conversation"),
+                title: String(s.title || "Conversation").slice(0, 200),
                 messagesJson: msgs,
                 pinned: Boolean(s.pinned),
                 archived: Boolean(s.archived),
@@ -458,16 +622,34 @@ export async function saveUserWorkspace(userId: number, payload: WorkspacePayloa
                 branchLabel: s.branchLabel ? String(s.branchLabel) : null,
                 memoryEnabled: s.memoryEnabled !== false,
                 includeProjectContext: s.includeProjectContext !== false,
-                responseMode: String(s.responseMode || "balanced"),
+                responseMode: String(s.responseMode || "balanced").slice(0, 40),
                 messageCount: msgs.length,
                 lastMessagePreview: preview,
-                updatedAt: String(s.updatedAt || new Date().toISOString()),
+                updatedAt: String(s.updatedAt || nextUpdatedAt.toISOString()),
               };
             })
           );
         }
       }
     });
+
+    if (conflictInfo) {
+      const serverWorkspace = await getUserWorkspace(userId);
+      return {
+        ok: false,
+        conflict: true,
+        currentVersion: (conflictInfo as { currentVersion: number; updatedAt: string }).currentVersion,
+        updatedAt: (conflictInfo as { currentVersion: number; updatedAt: string }).updatedAt,
+        serverWorkspace,
+      };
+    }
+
+    return {
+      ok: true,
+      version: nextVersion,
+      updatedAt: nextUpdatedAt.toISOString(),
+      deduplicatedMemories,
+    };
   } catch (error) {
     console.error("Database workspace save failed:", error);
     throw new Error("Database save failed. Please try again later.", { cause: error });

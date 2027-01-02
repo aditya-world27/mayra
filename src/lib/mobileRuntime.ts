@@ -5,9 +5,47 @@ import { StatusBar, Style } from "@capacitor/status-bar";
 import { MobileDeviceSettings, MobilePerformancePreset, VoiceModelId, YouTubeTrack } from "../types/mayra";
 
 const STORAGE_KEY = "mayra_mobile_device_settings_v1";
+const MOBILE_TOKEN_PREF_KEY = "mayra_mobile_session_token_v1";
 
-export const DEFAULT_HOSTED_SERVER_URL =
-  "https://ais-dev-rkxwe64htapgkofvt5qpte-1004550813922.asia-southeast1.run.app";
+// Env-driven API URL (set VITE_API_BASE_URL in production builds; never hardcode localhost in production)
+const ENV_SERVER_URL =
+  typeof import.meta !== "undefined" && import.meta.env?.VITE_API_BASE_URL
+    ? String(import.meta.env.VITE_API_BASE_URL).trim().replace(/\/+$/, "")
+    : "";
+
+export const DEFAULT_HOSTED_SERVER_URL = ENV_SERVER_URL;
+
+let mobileSessionTokenMemory: string | null = null;
+
+export async function setMobileSessionToken(token: string | null): Promise<void> {
+  mobileSessionTokenMemory = token ? token.trim() : null;
+  if (!isCapacitorNative()) return;
+  try {
+    if (mobileSessionTokenMemory) {
+      await Preferences.set({ key: MOBILE_TOKEN_PREF_KEY, value: mobileSessionTokenMemory });
+    } else {
+      await Preferences.remove({ key: MOBILE_TOKEN_PREF_KEY });
+    }
+  } catch {
+    // ignore native Preferences error
+  }
+}
+
+export async function loadMobileSessionToken(): Promise<string | null> {
+  if (mobileSessionTokenMemory) return mobileSessionTokenMemory;
+  if (!isCapacitorNative()) return null;
+  try {
+    const res = await Preferences.get({ key: MOBILE_TOKEN_PREF_KEY });
+    mobileSessionTokenMemory = res.value ? res.value.trim() : null;
+    return mobileSessionTokenMemory;
+  } catch {
+    return null;
+  }
+}
+
+export function getMobileSessionTokenMemory(): string | null {
+  return mobileSessionTokenMemory;
+}
 
 const DEFAULT_SETTINGS: MobileDeviceSettings = {
   geminiApiKey: "",
@@ -112,6 +150,7 @@ export async function initMobileRuntime(): Promise<MobileDeviceSettings> {
   if (typeof window === "undefined") return cachedSettings;
 
   installCapacitorFetchBridge();
+  await loadMobileSessionToken().catch(() => null);
 
   try {
     const res = await Preferences.get({ key: STORAGE_KEY });
@@ -266,26 +305,81 @@ export function installCapacitorFetchBridge(): void {
   fetchBridgeInstalled = true;
 
   const originalFetch = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  let refreshInFlight: Promise<boolean> | null = null;
+
+  const buildHeaders = (init?: RequestInit): Headers => {
+    const headers = new Headers(init?.headers || undefined);
+    if (!headers.has("X-Mayra-Client")) {
+      headers.set("X-Mayra-Client", isCapacitorAndroid() ? "android" : "mobile");
+    }
+    if (mobileSessionTokenMemory && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${mobileSessionTokenMemory}`);
+    }
+    return headers;
+  };
+
+  const tryRefresh = async (base: string): Promise<boolean> => {
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
+      try {
+        const res = await originalFetch(`${base}/api/auth/refresh`, {
+          method: "POST",
+          mode: "cors",
+          credentials: "include",
+          headers: buildHeaders(),
+        });
+        if (!res.ok) return false;
+        const json = (await res.json()) as { sessionToken?: string };
+        if (json.sessionToken) {
+          await setMobileSessionToken(json.sessionToken);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+    return refreshInFlight;
+  };
+
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     if (typeof input === "string" && input.startsWith("/api/")) {
-      const base = normalizeServerUrl(cachedSettings.serverBaseUrl);
+      const base = normalizeServerUrl(cachedSettings.serverBaseUrl || ENV_SERVER_URL);
       if (base) {
-        return originalFetch(`${base}${input}`, {
+        const reqInit: RequestInit = {
           ...init,
           mode: "cors",
-        });
-      }
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({
-            error: "Standalone Android mode (no MAYRA Server URL configured).",
-            standaloneMode: true,
-          }),
-          {
-            status: 503,
-            headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers: buildHeaders(init),
+        };
+        const res = await originalFetch(`${base}${input}`, reqInit);
+        if (
+          res.status === 401 &&
+          input !== "/api/auth/refresh" &&
+          input !== "/api/auth/login" &&
+          input !== "/api/auth/register" &&
+          input !== "/api/auth/logout"
+        ) {
+          const refreshed = await tryRefresh(base);
+          if (refreshed) {
+            return originalFetch(`${base}${input}`, {
+              ...reqInit,
+              headers: buildHeaders(init),
+            });
           }
-        )
+        }
+        return res;
+      }
+      return new Response(
+        JSON.stringify({
+          error: "Standalone Android mode (set VITE_API_BASE_URL or Server URL in Settings).",
+          standaloneMode: true,
+        }),
+        {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        }
       );
     }
     return originalFetch(input, init);
